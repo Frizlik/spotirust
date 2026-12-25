@@ -148,6 +148,7 @@ window.__spDeck = window.__spDeck || (function() {
     let iframeReady = false;
     let pendingCmds = [];
     let lastActiveLyricIdx = -1;
+    let currentReqId = 0;
 
     function frameWin() {
         const f = document.getElementById('sp-yt-frame');
@@ -248,8 +249,13 @@ window.__spDeck = window.__spDeck || (function() {
     });
 
     return {
-        playNow(ids) {
+        beginRequest(reqId) {
+            const id = Number(reqId) || (currentReqId + 1);
+            if (id < currentReqId) return;
+            currentReqId = id;
             lastActiveLyricIdx = -1;
+            // Отменяем любые устаревшие команды playNow / preloadNext из очереди
+            pendingCmds = pendingCmds.filter(m => m.cmd !== 'playNow' && m.cmd !== 'preloadNext' && m.cmd !== 'beginRequest');
             const s = document.getElementById('pb-scrub');
             const ms = document.getElementById('mob-scrub');
             const c = document.getElementById('pb-cur');
@@ -258,9 +264,28 @@ window.__spDeck = window.__spDeck || (function() {
             if (ms) { ms.value = 0; ms.style.setProperty('--pct', '0%'); }
             if (c) c.textContent = '0:00';
             if (mf) mf.style.width = '0%';
-            send({ cmd: 'playNow', ids });
+            send({ cmd: 'beginRequest', reqId: currentReqId });
         },
-        preloadNext(ids) { send({ cmd: 'preloadNext', ids }); },
+        playNow(ids, reqId) {
+            const id = reqId != null ? Number(reqId) : (currentReqId + 1);
+            if (id < currentReqId) return;
+            currentReqId = id;
+            lastActiveLyricIdx = -1;
+            pendingCmds = pendingCmds.filter(m => m.cmd !== 'playNow' && m.cmd !== 'preloadNext');
+            const s = document.getElementById('pb-scrub');
+            const ms = document.getElementById('mob-scrub');
+            const c = document.getElementById('pb-cur');
+            const mf = document.getElementById('mob-mini-fill');
+            if (s) { s.value = 0; s.style.setProperty('--pct', '0%'); }
+            if (ms) { ms.value = 0; ms.style.setProperty('--pct', '0%'); }
+            if (c) c.textContent = '0:00';
+            if (mf) mf.style.width = '0%';
+            send({ cmd: 'playNow', ids, reqId: currentReqId });
+        },
+        preloadNext(ids, reqId) {
+            if (reqId != null && Number(reqId) !== currentReqId) return;
+            send({ cmd: 'preloadNext', ids, reqId: currentReqId });
+        },
         toggle() { send({ cmd: 'toggle' }); },
         seek(pct) { send({ cmd: 'seek', pct: Number(pct) }); },
         seekToSec(sec) { send({ cmd: 'seekToSec', sec: Number(sec) }); },
@@ -615,11 +640,11 @@ window.__spDeck = window.__spDeck || (function() {
 
                             if let Some(after_tr) = list.get(idx + 2).cloned() {
                                 spawn(async move {
-                                    if let Ok(ids) = youtube::resolve_video_ids(
+                                    if let Ok(ids) = youtube::resolve_audio_url(
                                         &after_tr.id,
                                         &after_tr.artist,
                                         &after_tr.title,
-                                        after_tr.duration_ms / 1000,
+                                        after_tr.duration_ms,
                                     )
                                     .await
                                     {
@@ -628,7 +653,7 @@ window.__spDeck = window.__spDeck || (function() {
                                         }
                                         if let Ok(j) = serde_json::to_string(&ids) {
                                             let _ = document::eval(&format!(
-                                                "window.__spDeck?.preloadNext({j})"
+                                                "window.__spDeck?.preloadNext({j}, {gen})"
                                             ));
                                         }
                                     }
@@ -646,11 +671,11 @@ window.__spDeck = window.__spDeck || (function() {
                                             let mut q = queue.read().clone();
                                             q.extend(more);
                                             queue.set(q);
-                                            if let Ok(ids) = youtube::resolve_video_ids(
+                                            if let Ok(ids) = youtube::resolve_audio_url(
                                                 &first_more.id,
                                                 &first_more.artist,
                                                 &first_more.title,
-                                                first_more.duration_ms / 1000,
+                                                first_more.duration_ms,
                                             )
                                             .await
                                             {
@@ -659,7 +684,7 @@ window.__spDeck = window.__spDeck || (function() {
                                                 }
                                                 if let Ok(j) = serde_json::to_string(&ids) {
                                                     let _ = document::eval(&format!(
-                                                        "window.__spDeck?.preloadNext({j})"
+                                                        "window.__spDeck?.preloadNext({j}, {gen})"
                                                     ));
                                                 }
                                             }

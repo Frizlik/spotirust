@@ -53,6 +53,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   let deckCandidates = [[], []];
   let deckCandIdx = [0, 0];
   let pendingPlayIds = null;
+  let activeReqId = 0;
 
   let loadWatchdog = null;
   let wantPlaying = false;
@@ -234,17 +235,33 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     return false;
   }
 
-  function applyPreload(ids) {
+  function hardResetDeck(idx) {
+    deckCandidates[idx] = [];
+    deckCandIdx[idx] = 0;
+    const p = players[idx];
+    if (!p || !readyFlags[idx]) return;
+    try {
+      p.mute();
+      p.setVolume(0);
+      p.pauseVideo();
+      p.stopVideo();
+      if (typeof p.clearVideo === 'function') p.clearVideo();
+    } catch (_) {}
+  }
+
+  function applyPreload(ids, reqId) {
     if (!ids || !ids.length) return;
+    if (reqId && reqId !== activeReqId) return;
     const othIdx = 1 - active;
     const oth = players[othIdx];
     if (!oth || !readyFlags[othIdx]) {
-      pendingNextIds = ids;
+      pendingNextIds = { ids: ids.slice(), reqId: reqId || activeReqId };
       return;
     }
     deckCandidates[othIdx] = ids.slice();
     deckCandIdx[othIdx] = 0;
     try {
+      oth.mute();
       oth.setVolume(0);
       oth.cueVideoById({ videoId: ids[0], startSeconds: 0 });
       nextReady = true;
@@ -256,28 +273,30 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     const cur = players[active];
     const nxt = players[1 - active];
     clearFade();
-    try { if (cur) { cur.pauseVideo(); cur.setVolume(0); } } catch (_) {}
+    hardResetDeck(active);
     active = 1 - active;
     lastGoodTime = 0;
     stallTicks = 0;
     stallNudged = false;
-    try { if (nxt) nxt.setVolume(masterVol); } catch (_) {}
-    if (pendingNextIds) {
-      const ids = pendingNextIds;
+    try { if (nxt) { nxt.unMute(); nxt.setVolume(masterVol); } } catch (_) {}
+    if (pendingNextIds && pendingNextIds.reqId === activeReqId) {
+      const nextObj = pendingNextIds;
       pendingNextIds = null;
-      applyPreload(ids);
+      applyPreload(nextObj.ids, nextObj.reqId);
+    } else {
+      pendingNextIds = null;
     }
   }
 
-  function loadOnDeck(deckIdx, ids, startPlaying) {
+  function loadOnDeck(deckIdx, ids, startPlaying, reqId) {
     if (!ids || !ids.length) {
       emit({ event: 'error', reason: 'Трек не найден на YouTube Music.' });
       return;
     }
     const p = players[deckIdx];
     if (!p || !readyFlags[deckIdx]) {
-      if (startPlaying) pendingPlayIds = ids;
-      else pendingNextIds = ids;
+      if (startPlaying) pendingPlayIds = { ids: ids.slice(), reqId: reqId || activeReqId };
+      else pendingNextIds = { ids: ids.slice(), reqId: reqId || activeReqId };
       return;
     }
     deckCandidates[deckIdx] = ids.slice();
@@ -300,15 +319,34 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     } catch (_) {}
   }
 
-  function playNow(ids) {
+  function beginRequest(reqId) {
+    if (reqId && reqId < activeReqId) return;
+    activeReqId = reqId || (activeReqId + 1);
+    wantPlaying = false;
     stopFallbackAudio();
     clearWatchdog();
     clearFade();
     nextReady = false;
     pendingNextIds = null;
-    const oth = players[1 - active];
-    try { if (oth) { oth.pauseVideo(); oth.setVolume(0); } } catch (_) {}
-    loadOnDeck(active, ids, true);
+    pendingPlayIds = null;
+    hardResetDeck(active);
+    hardResetDeck(1 - active);
+  }
+
+  function playNow(ids, reqId) {
+    if (reqId && reqId < activeReqId) return;
+    activeReqId = reqId || (activeReqId + 1);
+    stopFallbackAudio();
+    clearWatchdog();
+    clearFade();
+    nextReady = false;
+    pendingNextIds = null;
+    hardResetDeck(1 - active);
+    try {
+      const cur = players[active];
+      if (cur && readyFlags[active]) cur.pauseVideo();
+    } catch (_) {}
+    loadOnDeck(active, ids, true, activeReqId);
   }
 
   function startCrossfade() {
@@ -411,14 +449,14 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
             if (readyFlags[0] && readyFlags[1]) {
               emit({ event: 'ready' });
               if (pendingPlayIds) {
-                const ids = pendingPlayIds;
+                const pObj = pendingPlayIds;
                 pendingPlayIds = null;
-                playNow(ids);
+                playNow(pObj.ids, pObj.reqId);
               }
-              if (pendingNextIds) {
-                const nids = pendingNextIds;
+              if (pendingNextIds && pendingNextIds.reqId === activeReqId) {
+                const nObj = pendingNextIds;
                 pendingNextIds = null;
-                applyPreload(nids);
+                applyPreload(nObj.ids, nObj.reqId);
               }
             }
           },
@@ -477,12 +515,16 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     const d = ev.data;
     if (!d || d.type !== 'spCmd') return;
     switch (d.cmd) {
+      case 'beginRequest':
+        beginRequest(d.reqId);
+        break;
       case 'playNow':
-        playNow(d.ids);
+        playNow(d.ids, d.reqId);
         break;
       case 'preloadNext':
-        if (fading) pendingNextIds = d.ids;
-        else applyPreload(d.ids);
+        if (d.reqId && d.reqId !== activeReqId) break;
+        if (fading) pendingNextIds = { ids: d.ids, reqId: d.reqId || activeReqId };
+        else applyPreload(d.ids, d.reqId || activeReqId);
         break;
       case 'toggle': {
         if (fbActive) {
@@ -1172,7 +1214,63 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
     }
 }
 
+fn translit_ru_to_lat(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'е' | 'ё' | 'э' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' => out.push('z'),
+            'и' | 'й' | 'ы' => out.push('i'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push_str("kh"),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' => out.push_str("sh"),
+            'щ' => out.push_str("shch"),
+            'ю' => out.push_str("yu"),
+            'я' => out.push_str("ya"),
+            'ь' | 'ъ' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn contains_token_or_translit(haystack_norm: &str, haystack_lat: &str, token: &str) -> bool {
+    let short = token.chars().count() <= 2;
+    if short {
+        let exact = format!(" {token} ");
+        if haystack_norm.contains(&exact) {
+            return true;
+        }
+        let tok_lat = translit_ru_to_lat(token);
+        return !tok_lat.is_empty() && haystack_lat.contains(&format!(" {tok_lat} "));
+    }
+    if haystack_norm.contains(token) {
+        return true;
+    }
+    let tok_lat = translit_ru_to_lat(token);
+    tok_lat.len() >= 3 && haystack_lat.contains(&tok_lat)
+}
+
 /// Строгий скоринг оригинальной версии:
+/// - Жёстко ОТБРАСЫВАЕТ кандидата (`Err(reason)`), если нет ключевых слов трека ИЛИ нет имени артиста
 /// - `+60` если канал заканчивается на `- Topic`, содержит `VEVO` или совпадает с именем артиста
 /// - `+100` если кандидат из официального каталога YouTube Music (Songs) при совпадении трека и артиста
 /// - `+40` за совпадение длительности ±5с, `+20` за ±15с, `-100` если разница > 30с
@@ -1182,87 +1280,101 @@ fn score_candidate(
     expected_duration_sec: u64,
     artist: &str,
     track_title: &str,
-) -> i32 {
+) -> Result<i32, &'static str> {
     let mut score: i32 = 0;
 
     let Some(dur) = cand.duration_sec else {
-        return -600;
+        return Err("no_duration_or_live");
     };
 
     let clean_target_title = crate::lyrics::clean_track_title(track_title);
     let title_tokens = extract_tokens(&clean_target_title);
-    let artist_tokens = extract_tokens(artist);
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let primary_artist_tokens = extract_tokens(&primary_artist);
+    let all_artist_tokens = extract_tokens(artist);
 
     let cand_title_norm = format!(" {} ", normalize_text(&cand.title));
     let cand_channel_norm = format!(" {} ", normalize_text(&cand.channel));
     let cand_combined_norm = format!("{cand_title_norm}{cand_channel_norm}");
+    let cand_title_lat = format!(" {} ", translit_ru_to_lat(&cand_title_norm));
+    let cand_combined_lat = format!(" {} ", translit_ru_to_lat(&cand_combined_norm));
+
     let query_combined_norm = format!(
         " {} {} ",
         normalize_text(artist),
         normalize_text(track_title)
     );
 
-    // 1. Проверка совпадения названия трека
+    // 1. Жёсткая проверка совпадения названия трека
     let mut title_matched = 0usize;
     for tok in &title_tokens {
-        if cand_title_norm.contains(tok) {
+        if contains_token_or_translit(&cand_title_norm, &cand_title_lat, tok) {
             title_matched += 1;
         }
     }
     if !title_tokens.is_empty() {
+        if title_matched == 0 {
+            return Err("no_title_match");
+        }
         if title_matched == title_tokens.len() {
             score += 140;
+            if normalize_text(&cand.title) == normalize_text(&clean_target_title) {
+                score += 35;
+            }
         } else if title_matched * 2 >= title_tokens.len() {
-            score += 70;
-        } else if title_matched == 0 {
-            return -450;
+            score += 75;
         } else {
-            score -= 80;
+            return Err("weak_title_match");
         }
     }
 
-    // 2. Проверка совпадения канала / исполнителя (+60 за Topic / VEVO / точный артист)
-    let mut artist_matched = 0usize;
-    for tok in &artist_tokens {
-        if cand_combined_norm.contains(tok) {
-            artist_matched += 1;
-        }
+    // 2. Жёсткая проверка совпадения основного или любого из исполнителей
+    let primary_artist_matched = primary_artist_tokens
+        .iter()
+        .any(|tok| contains_token_or_translit(&cand_combined_norm, &cand_combined_lat, tok));
+    let any_artist_matched = primary_artist_matched
+        || all_artist_tokens
+            .iter()
+            .any(|tok| contains_token_or_translit(&cand_combined_norm, &cand_combined_lat, tok));
+
+    if !all_artist_tokens.is_empty() && !any_artist_matched {
+        return Err("no_artist_match");
     }
+
     let ch_lc = cand.channel.to_lowercase();
     let is_official_channel = ch_lc.ends_with("- topic")
         || ch_lc.contains(" - topic")
         || ch_lc.contains("vevo")
-        || artist_tokens
+        || primary_artist_tokens
             .first()
-            .map(|a| cand_channel_norm.contains(a))
+            .map(|a| contains_token_or_translit(&cand_channel_norm, &translit_ru_to_lat(&cand_channel_norm), a))
             .unwrap_or(false);
 
-    if is_official_channel && (artist_matched > 0 || !artist_tokens.is_empty() && cand_title_norm.contains(&artist_tokens[0])) {
+    if is_official_channel && primary_artist_matched {
         score += 60;
-    } else if artist_matched > 0 {
-        score += 40;
-    } else if !artist_tokens.is_empty() {
-        score -= 90;
+    } else if primary_artist_matched {
+        score += 45;
+    } else if any_artist_matched {
+        score += 20;
     }
 
     // 3. Официальный каталог YouTube Music (Songs)
-    if cand.is_ytm_song && title_matched > 0 && artist_matched > 0 {
+    if cand.is_ytm_song && title_matched > 0 && any_artist_matched {
         score += 100;
     }
 
-    // 4. Проверка длительности (±5с => +40, ±15с => +20, >30с => -100, Shorts => -400)
+    // 4. Проверка длительности (±5с => +40, ±15с => +20, >30с => -100, Shorts => отсеиваем)
     if expected_duration_sec > 0 {
         if expected_duration_sec >= 90 && dur < 55 {
-            score -= 400;
-        } else {
-            let diff = dur.abs_diff(expected_duration_sec);
-            if diff <= 5 {
-                score += 40;
-            } else if diff <= 15 {
-                score += 20;
-            } else if diff > 30 {
-                score -= 100;
-            }
+            return Err("short_teaser");
+        }
+        let diff = dur.abs_diff(expected_duration_sec);
+        if diff <= 5 {
+            score += 40;
+        } else if diff <= 15 {
+            score += 20;
+        } else if diff > 30 {
+            score -= 100;
         }
     } else if dur < 55 {
         score -= 160;
@@ -1312,64 +1424,80 @@ fn score_candidate(
         } else {
             vt_raw.contains(kw) || cand_combined_norm.contains(kw)
         };
-        let in_orig = if kw.starts_with(' ') || kw.ends_with(' ') {
-            query_combined_norm.contains(kw)
-        } else {
-            query_combined_norm.contains(kw)
-        };
+        let in_orig = query_combined_norm.contains(kw);
         if in_cand && !in_orig {
             score -= 90;
         }
     }
 
-    score
+    Ok(score)
 }
 
+#[derive(Clone, Debug)]
+struct EvaluatedCandidate {
+    cand: YtCandidate,
+    result: Result<i32, &'static str>,
+    order: usize,
+}
+
+fn evaluate_and_rank_candidates(
+    candidates: Vec<YtCandidate>,
+    expected_duration_sec: u64,
+    artist: &str,
+    track_title: &str,
+) -> (Vec<String>, Vec<EvaluatedCandidate>) {
+    let mut best_by_id: HashMap<String, EvaluatedCandidate> = HashMap::new();
+
+    for (idx, c) in candidates.into_iter().enumerate() {
+        let res = score_candidate(&c, expected_duration_sec, artist, track_title);
+        let entry = EvaluatedCandidate {
+            cand: c.clone(),
+            result: res,
+            order: idx,
+        };
+        best_by_id
+            .entry(c.video_id)
+            .and_modify(|existing| {
+                let replace = match (existing.result, res) {
+                    (Err(_), Ok(_)) => true,
+                    (Ok(old), Ok(new)) => new > old,
+                    _ => false,
+                };
+                if replace {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert(entry);
+    }
+
+    let mut evaluated: Vec<EvaluatedCandidate> = best_by_id.into_values().collect();
+    evaluated.sort_by(|a, b| match (a.result, b.result) {
+        (Ok(sa), Ok(sb)) => sb.cmp(&sa).then_with(|| a.order.cmp(&b.order)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.order.cmp(&b.order),
+    });
+
+    // СТРОГО: возвращаем ТОЛЬКО прошедших фильтр кандидатов (`Ok(sc)` с `sc > -150`)!
+    // Отброшенных (`Err` — чужой артист/чужое название) НИКОГДА не подставляем!
+    let accepted: Vec<String> = evaluated
+        .iter()
+        .filter(|e| matches!(e.result, Ok(sc) if sc > -150))
+        .take(8)
+        .map(|e| e.cand.video_id.clone())
+        .collect();
+
+    (accepted, evaluated)
+}
+
+#[cfg(test)]
 fn rank_candidates(
     candidates: Vec<YtCandidate>,
     expected_duration_sec: u64,
     artist: &str,
     track_title: &str,
 ) -> Vec<String> {
-    let mut best_by_id: HashMap<String, i32> = HashMap::new();
-    let mut order_idx: HashMap<String, usize> = HashMap::new();
-
-    for (idx, c) in candidates.into_iter().enumerate() {
-        let sc = score_candidate(&c, expected_duration_sec, artist, track_title);
-        order_idx.entry(c.video_id.clone()).or_insert(idx);
-        best_by_id
-            .entry(c.video_id)
-            .and_modify(|e| {
-                if sc > *e {
-                    *e = sc;
-                }
-            })
-            .or_insert(sc);
-    }
-
-    let mut ranked: Vec<(String, i32, usize)> = best_by_id
-        .into_iter()
-        .map(|(id, sc)| {
-            let ord = order_idx.get(&id).copied().unwrap_or(usize::MAX);
-            (id, sc, ord)
-        })
-        .collect();
-
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-
-    // Возвращаем до 8 лучших отсортированных кандидатов (отсекая явный мусор < -250)
-    let good: Vec<String> = ranked
-        .iter()
-        .filter(|(_, sc, _)| *sc > -250)
-        .take(8)
-        .map(|(id, _, _)| id.clone())
-        .collect();
-
-    if !good.is_empty() {
-        good
-    } else {
-        ranked.into_iter().take(4).map(|(id, _, _)| id).collect()
-    }
+    evaluate_and_rank_candidates(candidates, expected_duration_sec, artist, track_title).0
 }
 
 async fn search_ytm_songs(query: &str) -> Vec<YtCandidate> {
@@ -1479,29 +1607,35 @@ async fn search_piped_candidates(base: &str, query: &str) -> Vec<YtCandidate> {
     out
 }
 
-/// Быстрый многопоточный резолвер (JoinSet + кэш на 2 часа + строгий скоринг оригиналов + умный фолбэк).
-pub async fn resolve_video_ids(
+/// Быстрый многопоточный резолвер (JoinSet + строгий кэш по track_id + подробный eprintln! лог + жёсткая фильтрация оригиналов).
+pub async fn resolve_audio_url(
     track_id: &str,
     artist: &str,
     title: &str,
-    expected_duration_sec: u64,
+    duration_ms: u64,
 ) -> Result<Vec<String>, String> {
+    let expected_duration_sec = duration_ms / 1000;
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
 
-    let cache_key = if !track_id.trim().is_empty() {
-        format!("id:{}", track_id.trim())
+    // Кэш привязан СТРОГО к track_id (Spotify/Deezer ID), никогда к голому названию!
+    let clean_id = track_id.trim();
+    let cache_key = if !clean_id.is_empty() {
+        Some(format!("track_id:{clean_id}"))
     } else {
-        format!(
-            "q:{}|{}",
-            primary_artist.to_lowercase(),
-            clean_title.to_lowercase()
-        )
+        None
     };
 
-    if let Some((cached_ids, ts)) = resolve_cache().read().await.get(&cache_key).cloned() {
-        if ts.elapsed() < RESOLVE_TTL && !cached_ids.is_empty() {
-            return Ok(cached_ids);
+    if let Some(ref key) = cache_key {
+        if let Some((cached_ids, ts)) = resolve_cache().read().await.get(key).cloned() {
+            if ts.elapsed() < RESOLVE_TTL && !cached_ids.is_empty() {
+                eprintln!(
+                    "[SpotiRust][YT] CACHE HIT track_id=\"{clean_id}\" | \"{artist} - {title}\" ({duration_ms}ms) -> selected={} (total={})",
+                    cached_ids[0],
+                    cached_ids.len()
+                );
+                return Ok(cached_ids);
+            }
         }
     }
 
@@ -1514,6 +1648,10 @@ pub async fn resolve_video_ids(
         .clone()
         .filter(|m| m.contains("piped"))
         .unwrap_or_else(|| PIPED_INSTANCES[0].to_string());
+
+    eprintln!(
+        "[SpotiRust][YT] RESOLVE track_id=\"{clean_id}\" | \"{artist} - {title}\" ({duration_ms}ms) | queries: ytm=\"{ytm_q}\", yt=\"{yt_q}\""
+    );
 
     // Параллельная гонка 4 источников с жёстким общим лимитом 6 сек
     let mut set = JoinSet::new();
@@ -1542,7 +1680,6 @@ pub async fn resolve_video_ids(
         match tokio::time::timeout(rem, set.join_next()).await {
             Ok(Some(Ok(batch))) => {
                 all_cands.extend(batch);
-                // Если уже получили официальный YTM + резервы YouTube (>= 10 кандидатов), не ждём медленный Piped!
                 if all_cands.len() >= 10 && all_cands.iter().any(|c| c.is_ytm_song) {
                     set.abort_all();
                     break;
@@ -1556,25 +1693,69 @@ pub async fn resolve_video_ids(
         }
     }
 
-    let mut ranked = rank_candidates(all_cands, expected_duration_sec, artist, title);
+    let (mut ranked, mut evaluated) =
+        evaluate_and_rank_candidates(all_cands, expected_duration_sec, artist, title);
 
-    // Умный фолбэк: если поиск не нашёл хороших кандидатов, очищаем пунктуацию и ищем на обычном YouTube
+    // Умный фолбэк: очищаем пунктуацию/скобки и ищем на обычном YouTube без фильтра music_songs
     if ranked.is_empty() {
-        let clean_q = format!("{} {}", normalize_text(&primary_artist), normalize_text(&clean_title));
+        let clean_q = format!(
+            "{} {}",
+            normalize_text(&primary_artist),
+            normalize_text(&clean_title)
+        );
+        eprintln!("[SpotiRust][YT] FALLBACK query=\"{clean_q}\"");
         let fb_cands = search_youtube_candidates(&clean_q).await;
-        ranked = rank_candidates(fb_cands, expected_duration_sec, artist, title);
+        let (fb_ranked, fb_eval) =
+            evaluate_and_rank_candidates(fb_cands, expected_duration_sec, artist, title);
+        ranked = fb_ranked;
+        if !fb_eval.is_empty() {
+            evaluated = fb_eval;
+        }
+    }
+
+    // Логируем топ-5 кандидатов (название, канал, длительность, баллы/причина отсева)
+    for (idx, ev) in evaluated.iter().take(5).enumerate() {
+        let dur_s = ev
+            .cand
+            .duration_sec
+            .map(|d| format!("{d}s"))
+            .unwrap_or_else(|| "LIVE".into());
+        let score_str = match ev.result {
+            Ok(sc) => format!("score={sc}"),
+            Err(why) => format!("REJECTED({why})"),
+        };
+        eprintln!(
+            "[SpotiRust][YT]   #{} {} | {} | {} | ch=\"{}\" | title=\"{}\"",
+            idx + 1,
+            ev.cand.video_id,
+            dur_s,
+            score_str,
+            ev.cand.channel,
+            ev.cand.title
+        );
     }
 
     if ranked.is_empty() {
+        eprintln!(
+            "[SpotiRust][YT] SELECTED=NONE for track_id=\"{clean_id}\" (\"{artist} - {title}\")"
+        );
         return Err(format!(
-            "Трек «{artist} — {title}» не найден на YouTube Music."
+            "Точный оригинал «{artist} — {title}» не найден на YouTube Music."
         ));
     }
 
-    resolve_cache()
-        .write()
-        .await
-        .insert(cache_key, (ranked.clone(), Instant::now()));
+    eprintln!(
+        "[SpotiRust][YT] SELECTED video_id={} (fallbacks={:?})",
+        ranked[0],
+        &ranked[1..]
+    );
+
+    if let Some(key) = cache_key {
+        resolve_cache()
+            .write()
+            .await
+            .insert(key, (ranked.clone(), Instant::now()));
+    }
     Ok(ranked)
 }
 
@@ -1639,9 +1820,33 @@ mod tests {
             duration_sec: Some(200),
             is_ytm_song: true,
         };
-        let sc_orig_acoustic = score_candidate(&acoustic_cand, 200, "Artist", "Song Name (Acoustic)");
-        let sc_orig_studio = score_candidate(&acoustic_cand, 200, "Artist", "Song Name");
+        let sc_orig_acoustic =
+            score_candidate(&acoustic_cand, 200, "Artist", "Song Name (Acoustic)").unwrap();
+        let sc_orig_studio = score_candidate(&acoustic_cand, 200, "Artist", "Song Name").unwrap();
         assert!(sc_orig_acoustic > sc_orig_studio + 70);
+    }
+
+    #[test]
+    fn strictly_rejects_unrelated_artist_even_if_first_result() {
+        let cands = vec![
+            YtCandidate {
+                video_id: "other111111".into(),
+                title: "Лирика".into(),
+                channel: "Совершенно Другой Артист - Topic".into(),
+                duration_sec: Some(173),
+                is_ytm_song: true,
+            },
+            YtCandidate {
+                video_id: "wrong222222".into(),
+                title: "Другая песня".into(),
+                channel: "Вектор А - Topic".into(),
+                duration_sec: Some(173),
+                is_ytm_song: true,
+            },
+        ];
+        // Ни один не совпадает по ОБА критерия (артист + название) => должен вернуть пусто!
+        let ranked = rank_candidates(cands, 173, "Вектор А", "Лирика");
+        assert!(ranked.is_empty());
     }
 
     #[test]
@@ -1675,14 +1880,14 @@ mod tests {
             ("sp:weeknd1", "The Weeknd", "Blinding Lights", 200u64),
         ] {
             let t0 = std::time::Instant::now();
-            let ids = super::resolve_video_ids(tid, art, title, dur)
+            let ids = super::resolve_audio_url(tid, art, title, dur * 1000)
                 .await
                 .expect("track must resolve");
             let ms = t0.elapsed().as_millis();
             assert!(!ids.is_empty());
 
             let t1 = std::time::Instant::now();
-            let ids_cached = super::resolve_video_ids(tid, art, title, dur)
+            let ids_cached = super::resolve_audio_url(tid, art, title, dur * 1000)
                 .await
                 .expect("cached track must resolve");
             let cached_ms = t1.elapsed().as_millis();

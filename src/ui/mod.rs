@@ -430,6 +430,8 @@ impl AppState {
 
         let gen = play_gen.read().wrapping_add(1);
         play_gen.set(gen);
+        // Немедленно отменяем устаревший preloadNext и очищаем вторую деку до начала резолва
+        let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
         current_idx.set(Some(idx));
         current_track.set(Some(track.clone()));
         current_lyrics.set(None);
@@ -475,15 +477,15 @@ impl AppState {
             }
         });
 
-        // Официальный трек из YouTube Music (с кэшем 2ч + параллельной гонкой) + предзагрузка следующего
-        let expected_dur_sec = track.duration_ms / 1000;
+        // Официальный трек из YouTube Music (с кэшем по track_id + логом + жёстким фильтром) + предзагрузка следующего
+        let track_dur_ms = track.duration_ms;
         let track_id_for_yt = track.id.clone();
         spawn(async move {
-            match youtube::resolve_video_ids(
+            match youtube::resolve_audio_url(
                 &track_id_for_yt,
                 &track.artist,
                 &track.title,
-                expected_dur_sec,
+                track_dur_ms,
             )
             .await
             {
@@ -492,7 +494,8 @@ impl AppState {
                         return;
                     }
                     if let Ok(ids_json) = serde_json::to_string(&ids) {
-                        let _ = document::eval(&format!("window.__spDeck?.playNow({ids_json})"));
+                        let _ =
+                            document::eval(&format!("window.__spDeck?.playNow({ids_json}, {gen})"));
                         is_playing.set(true);
                         status.set(String::new());
                     }
@@ -500,11 +503,11 @@ impl AppState {
                     let next_list = queue_sig.read().clone();
                     if let Some(next_tr) = next_list.get(idx + 1).cloned() {
                         spawn(async move {
-                            if let Ok(next_ids) = youtube::resolve_video_ids(
+                            if let Ok(next_ids) = youtube::resolve_audio_url(
                                 &next_tr.id,
                                 &next_tr.artist,
                                 &next_tr.title,
-                                next_tr.duration_ms / 1000,
+                                next_tr.duration_ms,
                             )
                             .await
                             {
@@ -513,7 +516,7 @@ impl AppState {
                                 }
                                 if let Ok(njson) = serde_json::to_string(&next_ids) {
                                     let _ = document::eval(&format!(
-                                        "window.__spDeck?.preloadNext({njson})"
+                                        "window.__spDeck?.preloadNext({njson}, {gen})"
                                     ));
                                 }
                             }
