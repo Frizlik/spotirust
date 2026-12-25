@@ -1,5 +1,5 @@
-use crate::auth::WEB_UA;
-use crate::spotify::{Album, Track};
+use crate::auth::{SpotifySession, WEB_UA};
+use crate::spotify::{self, Album, Track};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 pub struct ArtistTrack {
     pub track: Track,
     pub play_count: u64,
+    pub explicit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,8 +66,8 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(WEB_UA)
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(7))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -77,8 +78,8 @@ fn ssr_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent("curl/8.5.0")
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(7))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -97,6 +98,24 @@ fn summary_cache() -> &'static RwLock<HashMap<String, ArtistSummary>> {
 fn spotify_public_cache() -> &'static RwLock<HashMap<String, Option<SpotifyPublicArtist>>> {
     static CACHE: OnceLock<RwLock<HashMap<String, Option<SpotifyPublicArtist>>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Безопасная нижняя граница UTF-8 символа (никогда не паникует на кириллице и эмодзи)
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Безопасная верхняя граница UTF-8 символа
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 /// Проверяет, что ID похож на настоящий Spotify ID (22 символа base62, не `dz:...`)
@@ -140,7 +159,6 @@ fn decode_html_entities(s: &str) -> String {
 }
 
 fn parse_monthly_listeners_from_html(html: &str) -> u64 {
-    // 1. Точное число: "9,384,847 monthly listeners" или "452 120 monthly listeners"
     static RE_EXACT: OnceLock<Regex> = OnceLock::new();
     let re_exact = RE_EXACT
         .get_or_init(|| Regex::new(r"(?i)([0-9]{1,3}(?:[,\s\u{00A0}][0-9]{3})+)\s+monthly listeners").unwrap());
@@ -153,7 +171,6 @@ fn parse_monthly_listeners_from_html(html: &str) -> u64 {
         }
     }
 
-    // 2. Простое целое без разделителей: "85420 monthly listeners"
     static RE_PLAIN: OnceLock<Regex> = OnceLock::new();
     let re_plain =
         RE_PLAIN.get_or_init(|| Regex::new(r"(?i)([0-9]{3,})\s+monthly listeners").unwrap());
@@ -165,7 +182,6 @@ fn parse_monthly_listeners_from_html(html: &str) -> u64 {
         }
     }
 
-    // 3. Компактный формат в og:description: "9.4M monthly listeners", "842.1K monthly listeners"
     static RE_COMPACT: OnceLock<Regex> = OnceLock::new();
     let re_compact = RE_COMPACT
         .get_or_init(|| Regex::new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*([KMB])\s+monthly listeners").unwrap());
@@ -204,13 +220,14 @@ fn parse_spotify_bio(html: &str) -> String {
     let Some(pos) = html.find("expandable-description") else {
         return String::new();
     };
-    let slice = &html[pos..html.len().min(pos + 6000)];
+    let end = ceil_char_boundary(html, pos.saturating_add(6000));
+    let slice = &html[pos..end];
     static RE_SPAN: OnceLock<Regex> = OnceLock::new();
     let re = RE_SPAN.get_or_init(|| Regex::new(r#"(?s)<span[^>]*>(.*?)</span>"#).unwrap());
+    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
+    let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let mut best = String::new();
     for cap in re.captures_iter(slice) {
-        static RE_TAGS: OnceLock<Regex> = OnceLock::new();
-        let re_tags = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
         let clean = decode_html_entities(&re_tags.replace_all(&cap[1], " "))
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -241,20 +258,25 @@ fn parse_spotify_top_tracks(
 
     let mut out = Vec::new();
     for cap in re_row.captures_iter(html) {
-        let m = cap.get(0).unwrap();
+        let Some(m) = cap.get(0) else {
+            continue;
+        };
         let track_id = cap[1].to_string();
         let title = decode_html_entities(&cap[2]).trim().to_string();
         let digits: String = cap[3].chars().filter(|c| c.is_ascii_digit()).collect();
         let play_count = digits.parse::<u64>().unwrap_or(0);
 
-        // Ищем ближайшую обложку трека в пределах 1500 байт до заголовка
-        let start = m.start().saturating_sub(1500);
+        let start = floor_char_boundary(html, m.start().saturating_sub(1500));
         let before = &html[start..m.start()];
         let cover_url = re_img
             .captures_iter(before)
             .last()
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| fallback_cover.to_string());
+
+        let after_end = ceil_char_boundary(html, m.end().saturating_add(400));
+        let row_snippet = &html[m.start()..after_end];
+        let explicit = row_snippet.contains("Explicit") || row_snippet.contains(">E<");
 
         out.push(ArtistTrack {
             track: Track {
@@ -267,6 +289,7 @@ fn parse_spotify_top_tracks(
                 duration_ms: 0,
             },
             play_count,
+            explicit,
         });
         if out.len() >= 10 {
             break;
@@ -304,19 +327,23 @@ async fn fetch_spotify_artist_public(spotify_id: &str) -> Option<SpotifyPublicAr
     }
 
     let url = format!("https://open.spotify.com/artist/{spotify_id}");
-    let parsed = match ssr_client()
-        .get(&url)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
+    let req = async {
+        let resp = ssr_client()
+            .get(&url)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
             .await
-            .ok()
-            .and_then(|html| parse_spotify_artist_html(&html, spotify_id)),
-        _ => None,
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let html = resp.text().await.ok()?;
+        parse_spotify_artist_html(&html, spotify_id)
     };
+    let parsed = tokio::time::timeout(Duration::from_secs(7), req)
+        .await
+        .ok()
+        .flatten();
 
     spotify_public_cache()
         .write()
@@ -326,11 +353,17 @@ async fn fetch_spotify_artist_public(spotify_id: &str) -> Option<SpotifyPublicAr
 }
 
 async fn get_json(url: &str) -> Option<serde_json::Value> {
-    let resp = http_client().get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json::<serde_json::Value>().await.ok()
+    let req = async {
+        let resp = http_client().get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<serde_json::Value>().await.ok()
+    };
+    tokio::time::timeout(Duration::from_secs(7), req)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub async fn fetch_artist_summary(
@@ -431,17 +464,38 @@ pub async fn fetch_artist_summary(
     Some(summary)
 }
 
-pub async fn fetch_artist_profile(
+/// Мгновенная проверка кэша профиля артиста по Spotify ID или имени
+pub async fn get_cached_artist_profile(
     raw_artist: &str,
     spotify_artist_id: Option<&str>,
+) -> Option<ArtistProfile> {
+    let cache = profile_cache().read().await;
+    if let Some(id) = spotify_artist_id.filter(|id| is_valid_spotify_id(id)) {
+        if let Some(prof) = cache.get(&format!("id:{id}")).cloned() {
+            return Some(prof);
+        }
+    }
+    let name_q = primary_artist_name(raw_artist);
+    if !name_q.is_empty() {
+        if let Some(prof) = cache.get(&format!("name:{}", name_q.to_lowercase())).cloned() {
+            return Some(prof);
+        }
+    }
+    None
+}
+
+pub async fn fetch_artist_profile_with_session(
+    raw_artist: &str,
+    spotify_artist_id: Option<&str>,
+    oauth_sess: Option<&SpotifySession>,
 ) -> Result<ArtistProfile, String> {
     let name_q = primary_artist_name(raw_artist);
     if name_q.is_empty() {
         return Err("Пустое имя исполнителя.".into());
     }
     let sp_id = spotify_artist_id.filter(|id| is_valid_spotify_id(id));
-    let cache_key = format!("{}|{}", name_q.to_lowercase(), sp_id.unwrap_or(""));
-    if let Some(cached) = profile_cache().read().await.get(&cache_key).cloned() {
+
+    if let Some(cached) = get_cached_artist_profile(&name_q, sp_id).await {
         return Ok(cached);
     }
 
@@ -449,21 +503,36 @@ pub async fn fetch_artist_profile(
         "https://api.deezer.com/search/artist?q={}&limit=1",
         urlencoding::encode(&name_q)
     );
-    let sp_fut = async {
+    let sp_pub_fut = async {
         match sp_id {
             Some(id) => fetch_spotify_artist_public(id).await,
             None => None,
         }
     };
-    let (sp_opt, search_json) = tokio::join!(sp_fut, get_json(&search_url));
+    let sp_api_fut = async {
+        match (sp_id, oauth_sess) {
+            (Some(id), Some(sess)) => Some(spotify::get_artist_bundle(id, sess).await),
+            _ => None,
+        }
+    };
+
+    let (sp_opt, sp_bundle_opt, search_json) =
+        tokio::join!(sp_pub_fut, sp_api_fut, get_json(&search_url));
 
     let artist_obj = search_json
         .as_ref()
         .and_then(|j| j["data"].as_array())
         .and_then(|arr| arr.first());
 
-    if sp_opt.is_none() && artist_obj.is_none() {
-        return Err(format!("Исполнитель «{name_q}» не найден."));
+    let has_sp_bundle = sp_bundle_opt
+        .as_ref()
+        .map(|(d, t, a)| d.is_some() || !t.is_empty() || !a.is_empty())
+        .unwrap_or(false);
+
+    if sp_opt.is_none() && artist_obj.is_none() && !has_sp_bundle {
+        return Err(format!(
+            "Не удалось загрузить профиль «{name_q}» — проверь интернет или VPN."
+        ));
     }
 
     let mut dz_top_tracks = Vec::new();
@@ -487,7 +556,7 @@ pub async fn fetch_artist_profile(
 
         if let Some(dz_id) = a_obj["id"].as_u64() {
             let top_url = format!("https://api.deezer.com/artist/{dz_id}/top?limit=10");
-            let alb_url = format!("https://api.deezer.com/artist/{dz_id}/albums?limit=16");
+            let alb_url = format!("https://api.deezer.com/artist/{dz_id}/albums?limit=20");
             let rel_url = format!("https://api.deezer.com/artist/{dz_id}/related?limit=10");
 
             let (top_json, alb_json, rel_json) = tokio::join!(
@@ -525,6 +594,7 @@ pub async fn fetch_artist_profile(
                         .to_string();
                     let duration_ms = t["duration"].as_u64().unwrap_or(0) * 1000;
                     let play_count = t["rank"].as_u64().unwrap_or(0);
+                    let explicit = t["explicit_lyrics"].as_bool().unwrap_or(false);
 
                     dz_top_tracks.push(ArtistTrack {
                         track: Track {
@@ -539,6 +609,7 @@ pub async fn fetch_artist_profile(
                             duration_ms,
                         },
                         play_count,
+                        explicit,
                     });
                 }
             }
@@ -598,39 +669,86 @@ pub async fn fetch_artist_profile(
         }
     }
 
-    // Объединяем данные: если есть настоящие данные Spotify (слушатели в месяц + реальные прослушивания),
-    // отдаём приоритет им, а длительности/дискографию дополняем из Deezer!
+    // Если есть официальные данные Spotify Web API (OAuth), дополняем дискографию и треки
+    let mut oauth_name = String::new();
+    let mut oauth_img = String::new();
+    let mut oauth_followers = 0u64;
+    let mut oauth_tracks: Vec<ArtistTrack> = Vec::new();
+    if let Some((details_opt, tracks_api, albums_api)) = sp_bundle_opt {
+        if let Some(d) = details_opt {
+            oauth_name = d.name;
+            oauth_img = d.image_url;
+            oauth_followers = d.followers;
+        }
+        for (tr, explicit) in tracks_api {
+            oauth_tracks.push(ArtistTrack {
+                track: tr,
+                play_count: 0,
+                explicit,
+            });
+        }
+        if !albums_api.is_empty() {
+            discography = albums_api
+                .into_iter()
+                .map(|(album, release_year, record_type)| ArtistAlbum {
+                    album,
+                    release_year,
+                    record_type,
+                })
+                .collect();
+            albums_count = albums_count.max(discography.len() as u64);
+        }
+    }
+
+    // Сортируем дискографию по году выхода по убыванию (самый свежий релиз первым!)
+    discography.sort_by(|a, b| b.release_year.cmp(&a.release_year));
+
     let (artist_name, image_url, fans_count, listeners_label, bio, verified, top_tracks) =
         if let Some(sp) = sp_opt {
-            let final_name = if !sp.name.is_empty() { sp.name } else { dz_name };
+            let final_name = if !sp.name.is_empty() {
+                sp.name
+            } else if !oauth_name.is_empty() {
+                oauth_name
+            } else {
+                dz_name
+            };
             let final_img = if !sp.image_url.is_empty() {
                 sp.image_url
+            } else if !oauth_img.is_empty() {
+                oauth_img
             } else {
                 dz_image
             };
             let (final_fans, final_label) = if sp.monthly_listeners > 0 {
                 (sp.monthly_listeners, "слушателей в месяц".to_string())
+            } else if oauth_followers > 0 {
+                (oauth_followers, "подписчиков в Spotify".to_string())
             } else {
                 (dz_fans, "подписчиков (Deezer)".to_string())
             };
 
             let merged_tracks = if !sp.top_tracks.is_empty() {
-                let mut dz_dur_by_title: HashMap<String, (u64, String)> = HashMap::new();
-                for dt in &dz_top_tracks {
-                    dz_dur_by_title.insert(
+                let mut meta_by_title: HashMap<String, (u64, String, bool)> = HashMap::new();
+                for dt in dz_top_tracks.iter().chain(oauth_tracks.iter()) {
+                    meta_by_title.insert(
                         dt.track.title.to_lowercase(),
-                        (dt.track.duration_ms, dt.track.album_name.clone()),
+                        (dt.track.duration_ms, dt.track.album_name.clone(), dt.explicit),
                     );
                 }
                 let mut merged: Vec<ArtistTrack> = sp
                     .top_tracks
                     .into_iter()
                     .map(|mut st| {
-                        if let Some((dur, alb)) = dz_dur_by_title.get(&st.track.title.to_lowercase()) {
-                            st.track.duration_ms = *dur;
+                        if let Some((dur, alb, exp)) =
+                            meta_by_title.get(&st.track.title.to_lowercase())
+                        {
+                            if st.track.duration_ms == 0 {
+                                st.track.duration_ms = *dur;
+                            }
                             if st.track.album_name.is_empty() {
                                 st.track.album_name = alb.clone();
                             }
+                            st.explicit = st.explicit || *exp;
                         }
                         if st.track.artist.is_empty() {
                             st.track.artist = final_name.clone();
@@ -638,19 +756,20 @@ pub async fn fetch_artist_profile(
                         st
                     })
                     .collect();
-                // Если Spotify SSR вернул 5 треков, дополняем до 10 уникальными из Deezer
-                for dt in dz_top_tracks {
+                for extra in oauth_tracks.into_iter().chain(dz_top_tracks.into_iter()) {
                     if merged.len() >= 10 {
                         break;
                     }
                     let exists = merged
                         .iter()
-                        .any(|m| m.track.title.eq_ignore_ascii_case(&dt.track.title));
+                        .any(|m| m.track.title.eq_ignore_ascii_case(&extra.track.title));
                     if !exists {
-                        merged.push(dt);
+                        merged.push(extra);
                     }
                 }
                 merged
+            } else if !oauth_tracks.is_empty() {
+                oauth_tracks
             } else {
                 dz_top_tracks
             };
@@ -665,14 +784,34 @@ pub async fn fetch_artist_profile(
                 merged_tracks,
             )
         } else {
+            let final_name = if !oauth_name.is_empty() {
+                oauth_name
+            } else {
+                dz_name
+            };
+            let final_img = if !oauth_img.is_empty() {
+                oauth_img
+            } else {
+                dz_image
+            };
+            let (final_fans, final_label) = if oauth_followers > 0 {
+                (oauth_followers, "подписчиков в Spotify".to_string())
+            } else {
+                (dz_fans, "подписчиков (Deezer)".to_string())
+            };
+            let tracks = if !oauth_tracks.is_empty() {
+                oauth_tracks
+            } else {
+                dz_top_tracks
+            };
             (
-                dz_name,
-                dz_image,
-                dz_fans,
-                "подписчиков (Deezer)".to_string(),
+                final_name,
+                final_img,
+                final_fans,
+                final_label,
                 String::new(),
-                dz_fans >= 1000,
-                dz_top_tracks,
+                final_fans >= 1000,
+                tracks,
             )
         };
 
@@ -689,10 +828,11 @@ pub async fn fetch_artist_profile(
         related,
     };
 
+    let sum_key = format!("{}|{}", name_q.to_lowercase(), sp_id.unwrap_or(""));
     summary_cache().write().await.insert(
-        cache_key.clone(),
+        sum_key,
         ArtistSummary {
-            name: artist_name,
+            name: artist_name.clone(),
             image_url,
             fans_count,
             listeners_label,
@@ -700,7 +840,17 @@ pub async fn fetch_artist_profile(
             albums_count,
         },
     );
-    profile_cache().write().await.insert(cache_key, profile.clone());
+
+    let mut pcache = profile_cache().write().await;
+    pcache.insert(format!("name:{}", name_q.to_lowercase()), profile.clone());
+    pcache.insert(
+        format!("name:{}", artist_name.to_lowercase()),
+        profile.clone(),
+    );
+    if let Some(id) = sp_id {
+        pcache.insert(format!("id:{id}"), profile.clone());
+    }
+
     Ok(profile)
 }
 
@@ -860,7 +1010,7 @@ pub async fn find_album_for_track(artist: &str, album_name: &str) -> Option<Arti
 #[cfg(test)]
 mod tests {
     use super::{
-        format_count, is_valid_spotify_id, parse_monthly_listeners_from_html,
+        format_count, is_valid_spotify_id, parse_monthly_listeners_from_html, parse_spotify_bio,
         parse_spotify_top_tracks, primary_artist_name,
     };
 
@@ -875,7 +1025,7 @@ mod tests {
     #[test]
     fn extracts_primary_artist() {
         assert_eq!(primary_artist_name("MiyaGi & Endspiel, Rem Digga"), "MiyaGi");
-        assert_eq!(primary_artist_name("Santiz"), "Santiz");
+        assert_eq!(primary_artist_name("YASMI"), "YASMI");
     }
 
     #[test]
@@ -904,6 +1054,53 @@ mod tests {
         assert_eq!(
             tracks[0].track.cover_url,
             "https://i.scdn.co/image/ab67616d000048510143f3a3fdce907232ec9f94"
+        );
+    }
+
+    #[test]
+    fn cyrillic_html_slicing_never_panics_on_utf8_boundaries() {
+        // Симулируем длинный кириллический HTML (> 1500 и > 6000 байт), как на странице YASMI
+        let cyr_pad = "Я".repeat(1200);
+        let bio_html = format!(
+            r#"<div data-testid="expandable-description"><span>YASMI — российский хип-хоп исполнитель. {cyr_pad}</span></div>"#
+        );
+        let bio = parse_spotify_bio(&bio_html);
+        assert!(bio.contains("YASMI"));
+
+        let track_html = format!(
+            r#"{cyr_pad}<img src="https://i.scdn.co/image/ab67616d000048511234"/><p id="listrow-title-track-spotify:track:1234567890123456789012-0"><span>Давай заново 2</span></p><div><span>Explicit</span><span data-encore-id="text">4,812,300</span></div>{cyr_pad}"#
+        );
+        let tracks = parse_spotify_top_tracks(&track_html, "YASMI", "1234567890123456789012", "");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].track.title, "Давай заново 2");
+        assert_eq!(tracks[0].play_count, 4_812_300);
+        assert!(tracks[0].explicit);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_yasmi_profile_loads_fast_and_caches() {
+        let t0 = std::time::Instant::now();
+        let prof = super::fetch_artist_profile_with_session("YASMI", None, None)
+            .await
+            .expect("YASMI profile must load");
+        let first_ms = t0.elapsed().as_millis();
+        assert_eq!(prof.name.to_uppercase(), "YASMI");
+        assert!(!prof.top_tracks.is_empty());
+        assert!(!prof.discography.is_empty());
+
+        let t1 = std::time::Instant::now();
+        let cached = super::fetch_artist_profile_with_session("YASMI", None, None)
+            .await
+            .expect("Cached YASMI profile must load");
+        let cached_ms = t1.elapsed().as_millis();
+        assert_eq!(cached.name, prof.name);
+        println!(
+            "LIVE YASMI OK: first={}ms, cached={}ms, tracks={}, disco={}",
+            first_ms,
+            cached_ms,
+            prof.top_tracks.len(),
+            prof.discography.len()
         );
     }
 }

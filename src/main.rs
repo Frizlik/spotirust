@@ -28,8 +28,8 @@ use ui::sidebar::Sidebar;
 use ui::styles::STYLE;
 use ui::topbar::Topbar;
 use ui::{
-    build_artist_id_map, AlbumViewData, AppState, LeftFilter, LeftSort, Page, RightView,
-    TrackMenuState,
+    build_artist_id_map, AlbumViewData, AppState, LeftFilter, LeftSort, Page, RecentItem,
+    RightView, TrackMenuState,
 };
 use updater::UpdateInfo;
 
@@ -105,6 +105,7 @@ fn App() -> Element {
         playlists: use_signal(Vec::<Playlist>::new),
         saved_albums: use_signal(Vec::<Album>::new),
         recent_tracks: use_signal(Vec::<Track>::new),
+        recent_items: use_signal(Vec::<RecentItem>::new),
 
         search_query: use_signal(String::new),
         search_loading: use_signal(|| false),
@@ -122,6 +123,9 @@ fn App() -> Element {
 
         artist_profile: use_signal(|| Option::<ArtistProfile>::None),
         artist_loading: use_signal(|| false),
+        artist_error: use_signal(|| Option::<String>::None),
+        artist_gen: use_signal(|| 0u64),
+        last_artist_req: use_signal(|| (String::new(), None)),
         followed_artists: use_signal(HashSet::<String>::new),
         current_artist_summary: use_signal(|| Option::<ArtistSummary>::None),
 
@@ -131,9 +135,7 @@ fn App() -> Element {
         current_lyrics: use_signal(|| Option::<LyricsData>::None),
         lyrics_loading: use_signal(|| false),
 
-        status: use_signal(|| {
-            String::from("Нажми «Войти» справа сверху, чтобы подключить свою медиатеку Spotify")
-        }),
+        status: use_signal(String::new),
         is_err: use_signal(|| false),
     };
     use_context_provider(|| state);
@@ -237,8 +239,11 @@ window.__spDeck = window.__spDeck || (function() {
             const btn = document.getElementById('sp-ended-trigger');
             if (btn) btn.click();
         } else if (d.event === 'error') {
-            const btn = document.getElementById('sp-audio-error');
-            if (btn) btn.click();
+            const inp = document.getElementById('sp-audio-error-input');
+            if (inp) {
+                inp.value = d.reason || ('Ошибка воспроизведения (код ' + (d.code || 'сети') + ')');
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+            }
         }
     });
 
@@ -609,6 +614,7 @@ window.__spDeck = window.__spDeck || (function() {
                             if let Some(after_tr) = list.get(idx + 2).cloned() {
                                 spawn(async move {
                                     if let Ok(ids) = youtube::resolve_video_ids(
+                                        &after_tr.id,
                                         &after_tr.artist,
                                         &after_tr.title,
                                         after_tr.duration_ms / 1000,
@@ -639,6 +645,7 @@ window.__spDeck = window.__spDeck || (function() {
                                             q.extend(more);
                                             queue.set(q);
                                             if let Ok(ids) = youtube::resolve_video_ids(
+                                                &first_more.id,
                                                 &first_more.artist,
                                                 &first_more.title,
                                                 first_more.duration_ms / 1000,
@@ -662,19 +669,21 @@ window.__spDeck = window.__spDeck || (function() {
                     }
                 }
             }
-            button {
-                id: "sp-audio-error",
+            input {
+                id: "sp-audio-error-input",
                 style: "display:none;",
-                onclick: move |_| {
+                oninput: move |ev| {
                     let mut p = state.is_playing;
                     let mut e = state.is_err;
                     let mut s = state.status;
                     p.set(false);
                     e.set(true);
-                    s.set(
-                        "Ошибка воспроизведения видео на YouTube — попробуй следующий трек или проверь VPN."
-                            .into(),
-                    );
+                    let msg = ev.value();
+                    s.set(if msg.trim().is_empty() {
+                        "Не удалось воспроизвести трек (источники не ответили).".into()
+                    } else {
+                        msg
+                    });
                 }
             }
             button {

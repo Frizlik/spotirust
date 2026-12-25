@@ -70,6 +70,29 @@ pub struct TrackMenuState {
     pub y: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecentItem {
+    Playlist(Playlist),
+    Artist {
+        name: String,
+        sp_id: Option<String>,
+        image_url: String,
+    },
+    Album(Album),
+    Track(Track),
+}
+
+impl RecentItem {
+    pub fn dedup_key(&self) -> String {
+        match self {
+            RecentItem::Playlist(p) => format!("pl:{}", p.id),
+            RecentItem::Artist { name, .. } => format!("ar:{}", name.to_lowercase()),
+            RecentItem::Album(a) => format!("al:{}", a.id),
+            RecentItem::Track(t) => format!("tr:{}", t.id),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     // Навигация с историей < и >
@@ -120,6 +143,7 @@ pub struct AppState {
     pub playlists: Signal<Vec<Playlist>>,
     pub saved_albums: Signal<Vec<Album>>,
     pub recent_tracks: Signal<Vec<Track>>,
+    pub recent_items: Signal<Vec<RecentItem>>,
 
     // Поиск
     pub search_query: Signal<String>,
@@ -140,6 +164,9 @@ pub struct AppState {
     // Страница артиста
     pub artist_profile: Signal<Option<ArtistProfile>>,
     pub artist_loading: Signal<bool>,
+    pub artist_error: Signal<Option<String>>,
+    pub artist_gen: Signal<u64>,
+    pub last_artist_req: Signal<(String, Option<String>)>,
     pub followed_artists: Signal<HashSet<String>>,
     pub current_artist_summary: Signal<Option<ArtistSummary>>,
 
@@ -326,6 +353,16 @@ impl AppState {
         q_sig.set(q);
     }
 
+    pub fn push_recent(&self, item: RecentItem) {
+        let mut sig = self.recent_items;
+        let key = item.dedup_key();
+        let mut list = sig.read().clone();
+        list.retain(|x| x.dedup_key() != key);
+        list.insert(0, item);
+        list.truncate(16);
+        sig.set(list);
+    }
+
     pub fn sync_all(&self, tok: library::Session) {
         let mut is_err = self.is_err;
         let mut status = self.status;
@@ -338,7 +375,7 @@ impl AppState {
         let mut liked_ids = self.liked_ids;
         spawn(async move {
             is_err.set(false);
-            status.set("Подключаю медиатеку Spotify...".into());
+            status.set("Синхронизирую медиатеку Spotify...".into());
             user_name.set(library::get_profile_name(&tok).await);
 
             if let Ok(pls) = library::get_all_user_playlists(&tok).await {
@@ -357,12 +394,12 @@ impl AppState {
             .await
             {
                 Ok(all_liked) => {
-                    let count = all_liked.len();
                     let ids: HashSet<String> = all_liked.iter().map(|t| t.id.clone()).collect();
                     liked_ids.set(ids);
                     liked_cache.set(all_liked);
                     is_err.set(false);
-                    status.set(format!("Медиатека подключена • {count} любимых треков"));
+                    // Убираем зелёную плашку статуса, когда всё уже загружено
+                    status.set(String::new());
                 }
                 Err(e) => {
                     is_err.set(true);
@@ -400,12 +437,13 @@ impl AppState {
         is_err.set(false);
         status.set(format!("Загружаю: {} — {}...", track.artist, track.title));
 
-        // Добавляем в «Недавно прослушанные»
+        // Добавляем в «Недавно прослушанные» и «Недавние»
         let mut rec = recent_tracks.read().clone();
         rec.retain(|t| t.id != track.id);
         rec.insert(0, track.clone());
         rec.truncate(20);
         recent_tracks.set(rec);
+        self.push_recent(RecentItem::Track(track.clone()));
 
         // Карточка «Об исполнителе» с реальными слушателями Spotify
         let artist_for_card = track.artist.clone();
@@ -437,10 +475,18 @@ impl AppState {
             }
         });
 
-        // Официальный трек из YouTube Music + фоновая предзагрузка следующего трека
+        // Официальный трек из YouTube Music (с кэшем 2ч + параллельной гонкой) + предзагрузка следующего
         let expected_dur_sec = track.duration_ms / 1000;
+        let track_id_for_yt = track.id.clone();
         spawn(async move {
-            match youtube::resolve_video_ids(&track.artist, &track.title, expected_dur_sec).await {
+            match youtube::resolve_video_ids(
+                &track_id_for_yt,
+                &track.artist,
+                &track.title,
+                expected_dur_sec,
+            )
+            .await
+            {
                 Ok(ids) => {
                     if *play_gen.read() != gen {
                         return;
@@ -455,6 +501,7 @@ impl AppState {
                     if let Some(next_tr) = next_list.get(idx + 1).cloned() {
                         spawn(async move {
                             if let Ok(next_ids) = youtube::resolve_video_ids(
+                                &next_tr.id,
                                 &next_tr.artist,
                                 &next_tr.title,
                                 next_tr.duration_ms / 1000,
@@ -547,6 +594,7 @@ impl AppState {
         let mut status = self.status;
         let mut is_err = self.is_err;
         let state = *self;
+        self.push_recent(RecentItem::Playlist(pl.clone()));
         if let Some(t) = self.token.read().clone() {
             let pid = pl.id.clone();
             let pname = pl.name.clone();
@@ -592,6 +640,7 @@ impl AppState {
         let mut queue_cover = self.queue_cover;
         let state = *self;
 
+        self.push_recent(RecentItem::Album(alb.clone()));
         self.navigate(Page::Album);
         album_loading.set(true);
         is_err.set(false);
@@ -656,8 +705,13 @@ impl AppState {
     pub fn open_artist(&self, artist_name: String, sp_id_hint: Option<String>) {
         let mut artist_loading = self.artist_loading;
         let mut artist_profile = self.artist_profile;
+        let mut artist_error = self.artist_error;
+        let mut artist_gen = self.artist_gen;
+        let mut last_artist_req = self.last_artist_req;
         let mut is_err = self.is_err;
         let mut status = self.status;
+        let state = *self;
+
         let clean = artist_api::primary_artist_name(&artist_name);
         if clean.is_empty() {
             return;
@@ -667,16 +721,45 @@ impl AppState {
             let map = build_artist_id_map(&self.liked_cache.read(), &self.queue.read());
             resolved_sp_id = map.get(&clean.to_lowercase()).cloned();
         }
+        let gen = artist_gen.read().wrapping_add(1);
+        artist_gen.set(gen);
+        last_artist_req.set((clean.clone(), resolved_sp_id.clone()));
+
         let tok_opt = self.token.read().clone();
         self.navigate(Page::Artist);
+        artist_error.set(None);
         artist_loading.set(true);
         is_err.set(false);
-        status.set(format!("Открываю профиль артиста «{clean}»..."));
+        status.set(String::new());
+
         spawn(async move {
+            // 1. Мгновенная проверка кэша (0 мс!)
+            if let Some(cached) =
+                artist_api::get_cached_artist_profile(&clean, resolved_sp_id.as_deref()).await
+            {
+                if *artist_gen.read() == gen {
+                    state.push_recent(RecentItem::Artist {
+                        name: cached.name.clone(),
+                        sp_id: resolved_sp_id.clone(),
+                        image_url: cached.image_url.clone(),
+                    });
+                    artist_profile.set(Some(cached));
+                    artist_error.set(None);
+                    artist_loading.set(false);
+                }
+                return;
+            }
+
+            // 2. Если Spotify artist_id неизвестен — быстрый поиск (жёсткий таймаут 4с, чтобы никогда не виснуть)
             let mut sp_id = resolved_sp_id;
             if sp_id.is_none() {
-                if let Some(tok) = tok_opt {
-                    if let Ok(found) = library::search_tracks(&clean, &tok).await {
+                if let Some(ref tok) = tok_opt {
+                    if let Ok(Ok(found)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        library::search_tracks(&clean, tok),
+                    )
+                    .await
+                    {
                         let clean_lc = clean.to_lowercase();
                         sp_id = found
                             .iter()
@@ -695,16 +778,42 @@ impl AppState {
                 }
             }
 
-            match artist_api::fetch_artist_profile(&clean, sp_id.as_deref()).await {
-                Ok(prof) => {
+            let oauth_sess = tok_opt.as_ref().and_then(|s| s.oauth());
+            let fetch_res = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                artist_api::fetch_artist_profile_with_session(
+                    &clean,
+                    sp_id.as_deref(),
+                    oauth_sess,
+                ),
+            )
+            .await;
+
+            if *artist_gen.read() != gen {
+                return;
+            }
+
+            match fetch_res {
+                Ok(Ok(prof)) => {
+                    state.push_recent(RecentItem::Artist {
+                        name: prof.name.clone(),
+                        sp_id: sp_id.clone(),
+                        image_url: prof.image_url.clone(),
+                    });
                     artist_profile.set(Some(prof));
+                    artist_error.set(None);
                     artist_loading.set(false);
                     status.set(String::new());
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     artist_loading.set(false);
-                    is_err.set(true);
-                    status.set(e);
+                    artist_error.set(Some(e));
+                }
+                Err(_) => {
+                    artist_loading.set(false);
+                    artist_error.set(Some(format!(
+                        "Превышено время ожидания загрузки профиля «{clean}». Проверь интернет/VPN и нажми «Повторить»."
+                    )));
                 }
             }
         });

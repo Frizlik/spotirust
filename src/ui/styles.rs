@@ -110,7 +110,8 @@ html, body { background: #000000; color: #FFFFFF; user-select: none; -webkit-tap
 
 /* === ГЛАВНАЯ: ГРАДИЕНТ + БЫСТРАЯ СЕТКА 2x4 === */
 .home-grad { padding: 14px 24px 8px; background: linear-gradient(180deg, rgba(29, 185, 84, 0.22) 0%, rgba(18, 18, 18, 0) 240px); }
-.home-pills { display: flex; gap: 8px; margin-bottom: 16px; }
+.home-pills { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+.home-eyebrow { font-size: 12px; font-weight: 600; color: #b3b3b3; margin-bottom: 2px; }
 .quick-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
 .quick-tile { display: flex; align-items: center; gap: 12px; background: rgba(255,255,255,0.07); border-radius: 4px; overflow: hidden; cursor: pointer; position: relative; height: 56px; padding-right: 46px; transition: background 0.16s; }
 .quick-tile:hover { background: rgba(255,255,255,0.18); }
@@ -173,15 +174,28 @@ html, body { background: #000000; color: #FFFFFF; user-select: none; -webkit-tap
 .pl-filter-input { margin-left: auto; background: rgba(255,255,255,0.09); border: 1px solid transparent; border-radius: 6px; padding: 7px 12px; color: #fff; font-size: 13px; outline: none; width: 210px; }
 .pl-filter-input:focus { border-color: rgba(255,255,255,0.35); background: rgba(255,255,255,0.14); }
 
-/* === ПРОФИЛЬ АРТИСТА === */
-.artist-hero { position: relative; min-height: 290px; padding: 28px 28px 24px; display: flex; flex-direction: column; justify-content: flex-end; background: #242424; overflow: hidden; }
-.artist-hero-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; filter: brightness(0.62); }
-.artist-hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,0.12) 0%, rgba(18,18,18,0.68) 68%, #121212 100%); }
-.artist-hero-content { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; }
+/* === ПРОФИЛЬ АРТИСТА 1-В-1 SPOTIFY === */
+.artist-sticky-bar { position: sticky; top: 0; z-index: 25; height: 0; overflow: hidden; opacity: 0; padding: 0 24px; display: flex; align-items: center; gap: 14px; transition: opacity 0.18s ease, height 0.18s ease; box-shadow: 0 8px 20px rgba(0,0,0,0.45); pointer-events: none; }
+.artist-sticky-bar.visible { height: 64px; opacity: 1; pointer-events: auto; }
+.artist-hero-spotify { display: flex; align-items: flex-end; gap: 28px; padding: 34px 28px 28px; min-height: 280px; }
+.artist-hero-avatar { width: 220px; height: 220px; border-radius: 999px; object-fit: cover; flex-shrink: 0; box-shadow: 0 12px 42px rgba(0,0,0,0.62); background: #282828; }
+.artist-hero-avatar-fallback { display: flex; align-items: center; justify-content: center; font-size: 84px; font-weight: 900; color: #fff; background: linear-gradient(135deg,#1DB954,#1e3264); }
+.artist-hero-info { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.artist-hero-name-xl { font-size: 74px; font-weight: 900; letter-spacing: -2.6px; line-height: 1.02; color: #fff; text-shadow: 0 4px 24px rgba(0,0,0,0.45); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .verified-row { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: #fff; }
-.artist-hero-name { font-size: 60px; font-weight: 900; letter-spacing: -2px; line-height: 1.03; text-shadow: 0 4px 24px rgba(0,0,0,0.65); }
 .artist-hero-stats { font-size: 15px; font-weight: 500; color: #ececec; margin-top: 4px; }
+.latest-release-thumb { width: 38px; height: 48px; border-radius: 6px; overflow: hidden; border: 2px solid rgba(255,255,255,0.45); cursor: pointer; flex-shrink: 0; transition: transform 0.14s, border-color 0.14s; }
+.latest-release-thumb:hover { transform: scale(1.07); border-color: #fff; }
+.latest-release-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.explicit-badge { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 2px; background: rgba(255,255,255,0.62); color: #121212; font-size: 10px; font-weight: 900; flex-shrink: 0; }
+.this-is-cover, .artist-radio-cover { position: relative; width: 148px; height: 148px; border-radius: 6px; overflow: hidden; background: linear-gradient(135deg, #1DB954 0%, #191414 100%); box-shadow: 0 8px 24px rgba(0,0,0,0.5); }
+.artist-radio-cover { background: linear-gradient(135deg, #2e77d0 0%, #5038a0 55%, #121212 100%); }
+.this-is-cover img, .artist-radio-cover img { width: 100%; height: 100%; object-fit: cover; opacity: 0.72; }
+.this-is-tag { position: absolute; top: 10px; left: 10px; font-size: 10px; font-weight: 900; letter-spacing: 1px; background: #1DB954; color: #000; padding: 2px 6px; border-radius: 3px; }
+.artist-radio-cover .this-is-tag { background: #fff; color: #000; }
+.this-is-name { position: absolute; left: 10px; right: 10px; bottom: 10px; font-size: 16px; font-weight: 900; color: #fff; text-shadow: 0 2px 10px rgba(0,0,0,0.85); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .artist-bio-card { background: #1f1f1f; border-radius: 8px; padding: 18px 20px; margin-top: 10px; max-width: 760px; color: #d6d6d6; font-size: 14px; line-height: 1.62; }
+.artist-error-box { background: #181818; border: 1px solid rgba(255,107,107,0.3); border-radius: 10px; padding: 22px; max-width: 480px; display: flex; flex-direction: column; gap: 12px; }
 
 /* === ТАБЛИЦА ТРЕКОВ 1-В-1 SPOTIFY === */
 .track-table-head { display: grid; grid-template-columns: 36px minmax(200px, 2.4fr) minmax(120px, 1.3fr) 96px 118px; gap: 12px; align-items: center; padding: 8px 16px; border-bottom: 1px solid rgba(255,255,255,0.1); color: #b3b3b3; font-size: 12px; font-weight: 600; letter-spacing: 0.4px; margin: 0 12px 6px; }
@@ -323,7 +337,9 @@ html, body { background: #000000; color: #FFFFFF; user-select: none; -webkit-tap
   .pl-hero { flex-direction: column; align-items: flex-start; padding: 20px 16px; }
   .pl-hero-cover, .pl-hero-liked { width: 140px; height: 140px; }
   .pl-hero-title { font-size: 28px; }
-  .artist-hero-name { font-size: 38px; }
+  .artist-hero-spotify { flex-direction: column; align-items: flex-start; gap: 16px; padding: 22px 16px; min-height: auto; }
+  .artist-hero-avatar { width: 140px; height: 140px; }
+  .artist-hero-name-xl { font-size: 38px; letter-spacing: -1px; }
   .track-table-head, .track-row, .track-table-head.compact, .track-row.compact { grid-template-columns: 28px 1fr 78px; }
   .track-album, .track-date, .track-plays { display: none; }
   .lyrics-stage { padding: 24px 18px 90px; }

@@ -1,11 +1,27 @@
 use crate::auth::WEB_UA;
-use reqwest::header::{CONTENT_TYPE, ORIGIN, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinSet;
+
+const RESOLVE_TTL: Duration = Duration::from_secs(2 * 3600);
+
+const PIPED_INSTANCES: &[&str] = &[
+    "https://api.piped.private.coffee",
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.adminforge.de",
+];
+
+const INVIDIOUS_INSTANCES: &[&str] = &[
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+    "https://invidious.nerdvpn.de",
+];
 
 const YT_PLAYER_HTML: &str = r##"<!doctype html>
 <html>
@@ -19,6 +35,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 <body>
 <div id="yt-deck-0" class="deck"></div>
 <div id="yt-deck-1" class="deck"></div>
+<audio id="yt-fallback-audio" preload="auto" style="display:none;"></audio>
 <script>
 (function() {
   let players = [null, null];
@@ -43,10 +60,117 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   let stallTicks = 0;
   let stallNudged = false;
   let lastReportedTime = -1;
+  let lastErrCode = 0;
+
+  // Резервный HTML5 <audio> через локальный Rust-прокси /stream?vid=... (если все IFrame-кандидаты дали 101/150/таймаут)
+  const fbAudio = document.getElementById('yt-fallback-audio');
+  let fbActive = false;
+  let fbCandIdx = 0;
+  let fbList = [];
 
   function emit(payload) {
     try { window.parent.postMessage(Object.assign({ type: 'spDeck' }, payload), '*'); } catch (_) {}
   }
+
+  function errorReasonText(code) {
+    switch (code) {
+      case 101:
+      case 150:
+        return 'Видео запрещено для встраивания правообладателем (код ' + code + '), резервный поток тоже недоступен.';
+      case 100:
+        return 'Видео удалено или скрыто на YouTube (код 100).';
+      case 2:
+        return 'Некорректный ID видео YouTube (код 2).';
+      case 5:
+        return 'Ошибка HTML5-декодера YouTube (код 5).';
+      case 198:
+        return 'Поток завис при буферизации (таймаут сети).';
+      case 199:
+        return 'Таймаут загрузки видео (YouTube не ответил за 6с).';
+      default:
+        return 'Не удалось воспроизвести ни одного кандидата (код ' + (code || 'сети') + ').';
+    }
+  }
+
+  function stopFallbackAudio() {
+    fbActive = false;
+    fbList = [];
+    fbCandIdx = 0;
+    try {
+      fbAudio.pause();
+      fbAudio.removeAttribute('src');
+      fbAudio.load();
+    } catch (_) {}
+  }
+
+  function startFallbackStream(ids, startSec, code) {
+    lastErrCode = code || lastErrCode;
+    fbList = (ids || []).slice(0, 3);
+    fbCandIdx = 0;
+    if (!fbList.length) {
+      wantPlaying = false;
+      emit({ event: 'error', code: lastErrCode, reason: errorReasonText(lastErrCode) });
+      return;
+    }
+    fbActive = true;
+    try {
+      const p = players[active];
+      if (p && readyFlags[active]) p.pauseVideo();
+    } catch (_) {}
+    loadFallbackIdx(startSec || 0);
+  }
+
+  function loadFallbackIdx(startSec) {
+    if (!fbActive || fbCandIdx >= fbList.length) {
+      stopFallbackAudio();
+      wantPlaying = false;
+      emit({ event: 'error', code: lastErrCode, reason: errorReasonText(lastErrCode) });
+      return;
+    }
+    const vid = fbList[fbCandIdx];
+    fbAudio.volume = Math.max(0, Math.min(1, masterVol / 100));
+    fbAudio.src = window.location.origin + '/stream?vid=' + encodeURIComponent(vid);
+    fbAudio.load();
+    const onLoaded = () => {
+      fbAudio.removeEventListener('loadedmetadata', onLoaded);
+      if (startSec > 0 && isFinite(fbAudio.duration) && startSec < fbAudio.duration) {
+        try { fbAudio.currentTime = startSec; } catch (_) {}
+      }
+    };
+    fbAudio.addEventListener('loadedmetadata', onLoaded);
+    const pr = fbAudio.play();
+    if (pr && typeof pr.catch === 'function') {
+      pr.catch(() => {});
+    }
+  }
+
+  fbAudio.addEventListener('playing', () => {
+    if (!fbActive) return;
+    wantPlaying = true;
+    emit({ event: 'state', playing: true });
+  });
+  fbAudio.addEventListener('pause', () => {
+    if (!fbActive || fbAudio.ended) return;
+    wantPlaying = false;
+    emit({ event: 'state', playing: false });
+  });
+  fbAudio.addEventListener('timeupdate', () => {
+    if (!fbActive) return;
+    if (isFinite(fbAudio.duration) && fbAudio.duration > 0) {
+      emit({ event: 'timeupdate', current: fbAudio.currentTime || 0, duration: fbAudio.duration });
+    }
+  });
+  fbAudio.addEventListener('ended', () => {
+    if (!fbActive) return;
+    stopFallbackAudio();
+    wantPlaying = false;
+    emit({ event: 'ended' });
+  });
+  fbAudio.addEventListener('error', () => {
+    if (!fbActive) return;
+    fbCandIdx++;
+    loadFallbackIdx(0);
+  });
 
   function clearWatchdog() {
     if (loadWatchdog) { clearTimeout(loadWatchdog); loadWatchdog = null; }
@@ -68,16 +192,17 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     clearWatchdog();
     if (deckIdx !== active) return;
     loadWatchdog = setTimeout(() => {
-      if (deckIdx !== active || !wantPlaying) return;
+      if (deckIdx !== active || !wantPlaying || fbActive) return;
       const p = players[deckIdx];
       const st = safeCall(p, 'getPlayerState');
       if (st !== 1) {
         tryNextCandidate(deckIdx, startSec || 0, 199);
       }
-    }, 7500);
+    }, 6000);
   }
 
   function tryNextCandidate(deckIdx, resumeSec, errCode) {
+    if (errCode) lastErrCode = errCode;
     const nextIdx = deckCandIdx[deckIdx] + 1;
     const list = deckCandidates[deckIdx] || [];
     if (nextIdx < list.length) {
@@ -101,8 +226,8 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     if (deckIdx === active) {
       clearWatchdog();
       clearFade();
-      wantPlaying = false;
-      emit({ event: 'error', code: errCode || 0 });
+      // Все IFrame-кандидаты исчерпаны -> пробуем локальный Rust-стример /stream?vid=...
+      startFallbackStream(list, resumeSec || 0, lastErrCode);
     } else {
       nextReady = false;
     }
@@ -146,7 +271,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 
   function loadOnDeck(deckIdx, ids, startPlaying) {
     if (!ids || !ids.length) {
-      emit({ event: 'error', message: 'Не найдено доступное видео на YouTube.' });
+      emit({ event: 'error', reason: 'Трек не найден на YouTube Music.' });
       return;
     }
     const p = players[deckIdx];
@@ -157,6 +282,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     }
     deckCandidates[deckIdx] = ids.slice();
     deckCandIdx[deckIdx] = 0;
+    lastErrCode = 0;
     try {
       p.unMute();
       p.setVolume(startPlaying ? masterVol : 0);
@@ -175,6 +301,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   }
 
   function playNow(ids) {
+    stopFallbackAudio();
     clearWatchdog();
     clearFade();
     nextReady = false;
@@ -185,7 +312,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   }
 
   function startCrossfade() {
-    if (fading || !nextReady) return;
+    if (fading || !nextReady || fbActive) return;
     const cur = players[active];
     const nxt = players[1 - active];
     if (!cur || !nxt || !readyFlags[1 - active]) return;
@@ -218,11 +345,12 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   }
 
   function onPlayerError(deckIdx, ev) {
+    if (fbActive && deckIdx === active) return;
     tryNextCandidate(deckIdx, deckIdx === active ? lastGoodTime : 0, ev ? ev.data : 0);
   }
 
   function onPlayerStateChange(deckIdx, ev) {
-    if (deckIdx !== active) return;
+    if (deckIdx !== active || fbActive) return;
     const st = ev.data;
     if (st === 1) {
       clearWatchdog();
@@ -306,6 +434,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   };
 
   setInterval(() => {
+    if (fbActive) return;
     const p = players[active];
     if (!p || !readyFlags[active]) return;
     const st = safeCall(p, 'getPlayerState');
@@ -321,13 +450,13 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
         stallNudged = false;
       } else if (st === 3 || (st === 1 && !progressed && cur > 0.5)) {
         stallTicks++;
-        if (stallTicks === 32 && !stallNudged) {
+        if (stallTicks === 28 && !stallNudged) {
           stallNudged = true;
           try {
             p.seekTo(lastGoodTime + 0.4, true);
             p.playVideo();
           } catch (_) {}
-        } else if (stallTicks >= 64) {
+        } else if (stallTicks >= 56) {
           tryNextCandidate(active, lastGoodTime, 198);
           return;
         }
@@ -356,6 +485,11 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
         else applyPreload(d.ids);
         break;
       case 'toggle': {
+        if (fbActive) {
+          if (fbAudio.paused) fbAudio.play().catch(() => {});
+          else fbAudio.pause();
+          break;
+        }
         if (fading) finishFadeNow();
         const p = players[active];
         if (!p || !readyFlags[active]) break;
@@ -375,6 +509,12 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
         break;
       }
       case 'seek': {
+        if (fbActive) {
+          if (isFinite(fbAudio.duration) && fbAudio.duration > 0) {
+            fbAudio.currentTime = (d.pct / 100) * fbAudio.duration;
+          }
+          break;
+        }
         if (fading) finishFadeNow();
         const p = players[active];
         if (!p || !readyFlags[active]) break;
@@ -388,6 +528,11 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
         break;
       }
       case 'seekToSec': {
+        if (fbActive) {
+          fbAudio.currentTime = Math.max(0, Number(d.sec) || 0);
+          fbAudio.play().catch(() => {});
+          break;
+        }
         if (fading) finishFadeNow();
         const p = players[active];
         if (!p || !readyFlags[active]) break;
@@ -405,6 +550,9 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       }
       case 'setVolume': {
         masterVol = Math.round(Math.max(0, Math.min(1, d.vol)) * 100);
+        if (fbActive) {
+          fbAudio.volume = Math.max(0, Math.min(1, masterVol / 100));
+        }
         const cur = players[active];
         const nxt = players[1 - active];
         if (fading) {
@@ -437,11 +585,37 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(WEB_UA)
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(9))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn stream_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn resolve_cache() -> &'static RwLock<HashMap<String, (Vec<String>, Instant)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (Vec<String>, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn direct_stream_cache() -> &'static RwLock<HashMap<String, (String, String, Instant)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (String, String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn fastest_mirror() -> &'static RwLock<Option<String>> {
+    static MIRROR: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    MIRROR.get_or_init(|| RwLock::new(None))
 }
 
 fn player_server_port() -> &'static Mutex<Option<u16>> {
@@ -449,8 +623,285 @@ fn player_server_port() -> &'static Mutex<Option<u16>> {
     PORT.get_or_init(|| Mutex::new(None))
 }
 
+/// Проверяет, что прямой аудиопоток живой (не 403/404/5xx) с помощью быстрого Range: bytes=0-1
+async fn validate_stream_url(url: &str, ua: &str) -> bool {
+    let req = stream_client()
+        .get(url)
+        .header(USER_AGENT, ua)
+        .header(RANGE, "bytes=0-1")
+        .send();
+    match tokio::time::timeout(Duration::from_secs(2), req).await {
+        Ok(Ok(resp)) => resp.status().is_success() || resp.status().as_u16() == 206,
+        _ => false,
+    }
+}
+
+async fn resolve_stream_from_piped(base: &str, vid: &str) -> Option<(String, String, String)> {
+    let url = format!("{base}/streams/{vid}");
+    let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let streams = json["audioStreams"].as_array()?;
+    // Предпочитаем audio/mp4 (m4a / AAC) для 100% поддержки WebView2 + Android 16
+    let mut best_url: Option<String> = None;
+    for s in streams {
+        let mime = s["mimeType"].as_str().unwrap_or_default().to_lowercase();
+        if mime.starts_with("audio/mp4") {
+            if let Some(u) = s["url"].as_str() {
+                best_url = Some(u.to_string());
+                break;
+            }
+        }
+    }
+    if best_url.is_none() {
+        best_url = streams
+            .iter()
+            .find_map(|s| s["url"].as_str().map(ToString::to_string));
+    }
+    let audio_url = best_url?;
+    if validate_stream_url(&audio_url, WEB_UA).await {
+        Some((audio_url, WEB_UA.to_string(), base.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn resolve_stream_from_invidious(base: &str, vid: &str) -> Option<(String, String, String)> {
+    let url = format!("{base}/api/v1/videos/{vid}");
+    let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let formats = json["adaptiveFormats"].as_array()?;
+    let best = formats
+        .iter()
+        .find(|f| {
+            f["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .starts_with("audio/mp4")
+        })
+        .or_else(|| {
+            formats.iter().find(|f| {
+                f["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .starts_with("audio/")
+            })
+        })?;
+    let audio_url = best["url"].as_str()?.to_string();
+    if validate_stream_url(&audio_url, WEB_UA).await {
+        Some((audio_url, WEB_UA.to_string(), base.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn resolve_stream_from_innertube(
+    vid: &str,
+    client_name: &str,
+    client_ver: &str,
+    ua: &str,
+) -> Option<(String, String, String)> {
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": client_name,
+                "clientVersion": client_ver,
+                "hl": "ru",
+                "gl": "RU"
+            }
+        },
+        "videoId": vid,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let req = http_client()
+        .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+        .header(USER_AGENT, ua)
+        .header(CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send();
+    let resp = tokio::time::timeout(Duration::from_secs(4), req)
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let formats = json["streamingData"]["adaptiveFormats"].as_array()?;
+    let best = formats
+        .iter()
+        .find(|f| {
+            f["mimeType"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .starts_with("audio/mp4")
+                && f["url"].as_str().is_some()
+        })
+        .or_else(|| {
+            formats.iter().find(|f| {
+                f["mimeType"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .starts_with("audio/")
+                    && f["url"].as_str().is_some()
+            })
+        })?;
+    let audio_url = best["url"].as_str()?.to_string();
+    if validate_stream_url(&audio_url, ua).await {
+        Some((audio_url, ua.to_string(), client_name.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Параллельная гонка за рабочим валидированным `audio/mp4` потоком для локального прокси `/stream`
+async fn resolve_direct_audio_stream(vid: &str) -> Option<(String, String)> {
+    if let Some((u, ua, ts)) = direct_stream_cache().read().await.get(vid).cloned() {
+        if ts.elapsed() < Duration::from_secs(20 * 60) {
+            return Some((u, ua));
+        }
+    }
+
+    let mut set = JoinSet::new();
+    let fav = fastest_mirror().read().await.clone();
+
+    if let Some(m) = fav {
+        let v = vid.to_string();
+        if m.contains("piped") {
+            set.spawn(async move { resolve_stream_from_piped(&m, &v).await });
+        } else {
+            set.spawn(async move { resolve_stream_from_invidious(&m, &v).await });
+        }
+    }
+    for &p in PIPED_INSTANCES.iter().take(2) {
+        let v = vid.to_string();
+        set.spawn(async move { resolve_stream_from_piped(p, &v).await });
+    }
+    for &inv in INVIDIOUS_INSTANCES.iter().take(2) {
+        let v = vid.to_string();
+        set.spawn(async move { resolve_stream_from_invidious(inv, &v).await });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube(
+                &v,
+                "ANDROID_VR",
+                "1.60.19",
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube(
+                &v,
+                "IOS",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            )
+            .await
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((url, ua, src))) = res {
+            set.abort_all();
+            if src.starts_with("https://") {
+                *fastest_mirror().write().await = Some(src);
+            }
+            direct_stream_cache()
+                .write()
+                .await
+                .insert(vid.to_string(), (url.clone(), ua.clone(), Instant::now()));
+            return Some((url, ua));
+        }
+    }
+    None
+}
+
+async fn handle_stream_proxy(mut socket: TcpStream, vid: &str, range_hdr: Option<String>) {
+    let Some((audio_url, ua)) = resolve_direct_audio_stream(vid).await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    let mut req = stream_client().get(&audio_url).header(USER_AGENT, &ua);
+    if let Some(ref r) = range_hdr {
+        req = req.header(RANGE, r);
+    }
+
+    let Ok(mut resp) = req.send().await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    let status_code = resp.status().as_u16();
+    if status_code >= 400 {
+        // Инвалидируем кеш битого потока
+        direct_stream_cache().write().await.remove(vid);
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let status_line = if status_code == 206 {
+        "HTTP/1.1 206 Partial Content"
+    } else {
+        "HTTP/1.1 200 OK"
+    };
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/mp4");
+    let mut header = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\n"
+    );
+    if let Some(cl) = resp.headers().get("content-length").and_then(|v| v.to_str().ok()) {
+        header.push_str(&format!("Content-Length: {cl}\r\n"));
+    }
+    if let Some(cr) = resp.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+        header.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    header.push_str("Connection: close\r\n\r\n");
+
+    if socket.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if socket.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn handle_player_http(mut socket: TcpStream) {
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut buf)).await else {
         return;
     };
@@ -472,6 +923,28 @@ async fn handle_player_http(mut socket: TcpStream) {
         );
         let _ = socket.write_all(resp.as_bytes()).await;
         let _ = socket.write_all(body).await;
+    } else if let Some(query) = path.strip_prefix("/stream?") {
+        let vid = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("vid="))
+            .and_then(|v| urlencoding::decode(v).ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+        let range_hdr = req.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.eq_ignore_ascii_case("range") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        });
+        if vid.len() == 11 {
+            handle_stream_proxy(socket, &vid, range_hdr).await;
+        } else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
     } else {
         let _ = socket
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -479,7 +952,7 @@ async fn handle_player_http(mut socket: TcpStream) {
     }
 }
 
-/// Поднимает локальный HTTP-сервер на 127.0.0.1 и отдаёт URL официального YouTube IFrame-плеера.
+/// Поднимает локальный HTTP-сервер на 127.0.0.1 (отдаёт двухдековый YT IFrame плеер + Range-прокси `/stream`).
 pub async fn ensure_yt_player_url() -> Result<String, String> {
     let mut guard = player_server_port().lock().await;
     if let Some(p) = *guard {
@@ -515,7 +988,6 @@ struct YtCandidate {
     title: String,
     channel: String,
     duration_sec: Option<u64>,
-    /// Истинно, если кандидат пришёл из официального каталога YouTube Music (фильтр «Песни»)
     is_ytm_song: bool,
 }
 
@@ -558,7 +1030,6 @@ fn extract_tokens(s: &str) -> Vec<String> {
             out.push(w.to_string());
         }
     }
-    // Если все слова короткие (например "Я" или "X"), оставляем их
     if out.is_empty() {
         for w in norm.split_whitespace() {
             out.push(w.to_string());
@@ -595,7 +1066,9 @@ fn collect_ytm_song_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidat
                         let cols = item["flexColumns"].as_array();
                         let title = cols
                             .and_then(|c| c.first())
-                            .map(|c| join_runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+                            .map(|c| {
+                                join_runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"])
+                            })
                             .unwrap_or_default();
                         let meta_col = cols
                             .and_then(|c| c.get(1))
@@ -648,7 +1121,7 @@ fn collect_ytm_song_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidat
 }
 
 fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
-    if out.len() >= 14 {
+    if out.len() >= 12 {
         return;
     }
     match val {
@@ -674,7 +1147,7 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
                             duration_sec,
                             is_ytm_song: false,
                         });
-                        if out.len() >= 14 {
+                        if out.len() >= 12 {
                             return;
                         }
                     }
@@ -682,7 +1155,7 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
             }
             for v in map.values() {
                 collect_yt_candidates(v, out);
-                if out.len() >= 14 {
+                if out.len() >= 12 {
                     return;
                 }
             }
@@ -690,7 +1163,7 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
         serde_json::Value::Array(arr) => {
             for item in arr {
                 collect_yt_candidates(item, out);
-                if out.len() >= 14 {
+                if out.len() >= 12 {
                     return;
                 }
             }
@@ -699,6 +1172,11 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
     }
 }
 
+/// Строгий скоринг оригинальной версии:
+/// - `+60` если канал заканчивается на `- Topic`, содержит `VEVO` или совпадает с именем артиста
+/// - `+100` если кандидат из официального каталога YouTube Music (Songs) при совпадении трека и артиста
+/// - `+40` за совпадение длительности ±5с, `+20` за ±15с, `-100` если разница > 30с
+/// - `-90` за каждое «мусорное» слово, если его НЕТ в оригинальном названии трека из Spotify
 fn score_candidate(
     cand: &YtCandidate,
     expected_duration_sec: u64,
@@ -707,7 +1185,6 @@ fn score_candidate(
 ) -> i32 {
     let mut score: i32 = 0;
 
-    // Пропускаем прямые эфиры / ролики без длительности
     let Some(dur) = cand.duration_sec else {
         return -600;
     };
@@ -725,7 +1202,7 @@ fn score_candidate(
         normalize_text(track_title)
     );
 
-    // 1. Жёсткая проверка совпадения названия трека (отсекает чужие треки из рекомендаций!)
+    // 1. Проверка совпадения названия трека
     let mut title_matched = 0usize;
     for tok in &title_tokens {
         if cand_title_norm.contains(tok) {
@@ -734,125 +1211,115 @@ fn score_candidate(
     }
     if !title_tokens.is_empty() {
         if title_matched == title_tokens.len() {
-            score += 200;
+            score += 140;
         } else if title_matched * 2 >= title_tokens.len() {
-            score += 95;
+            score += 70;
         } else if title_matched == 0 {
-            return -550;
+            return -450;
         } else {
-            score -= 120;
+            score -= 80;
         }
     }
 
-    // 2. Проверка совпадения исполнителя
+    // 2. Проверка совпадения канала / исполнителя (+60 за Topic / VEVO / точный артист)
     let mut artist_matched = 0usize;
     for tok in &artist_tokens {
         if cand_combined_norm.contains(tok) {
             artist_matched += 1;
         }
     }
-    if !artist_tokens.is_empty() {
-        if artist_matched > 0 {
-            score += 130;
-            if cand_channel_norm.contains(&artist_tokens[0]) {
-                score += 45;
-            }
-        } else {
-            score -= 160;
-        }
+    let ch_lc = cand.channel.to_lowercase();
+    let is_official_channel = ch_lc.ends_with("- topic")
+        || ch_lc.contains(" - topic")
+        || ch_lc.contains("vevo")
+        || artist_tokens
+            .first()
+            .map(|a| cand_channel_norm.contains(a))
+            .unwrap_or(false);
+
+    if is_official_channel && (artist_matched > 0 || !artist_tokens.is_empty() && cand_title_norm.contains(&artist_tokens[0])) {
+        score += 60;
+    } else if artist_matched > 0 {
+        score += 40;
+    } else if !artist_tokens.is_empty() {
+        score -= 90;
     }
 
-    // 3. Официальный студийный трек из YouTube Music (Songs) имеет главный приоритет
-    if cand.is_ytm_song {
-        score += 150;
+    // 3. Официальный каталог YouTube Music (Songs)
+    if cand.is_ytm_song && title_matched > 0 && artist_matched > 0 {
+        score += 100;
     }
 
-    // 4. Проверка длительности (отсекаем Shorts, обрезки, часовые лупы)
-    if expected_duration_sec >= 90 {
-        if dur < 60 {
-            return -500;
-        }
-        let min_ok = (expected_duration_sec * 65) / 100;
-        let max_ok = (expected_duration_sec * 185) / 100;
-        if dur < min_ok {
-            score -= 240;
-        } else if dur > max_ok {
-            score -= 160;
+    // 4. Проверка длительности (±5с => +40, ±15с => +20, >30с => -100, Shorts => -400)
+    if expected_duration_sec > 0 {
+        if expected_duration_sec >= 90 && dur < 55 {
+            score -= 400;
         } else {
             let diff = dur.abs_diff(expected_duration_sec);
             if diff <= 5 {
-                score += 130;
+                score += 40;
             } else if diff <= 15 {
-                score += 90;
-            } else if diff <= 30 {
-                score += 45;
+                score += 20;
+            } else if diff > 30 {
+                score -= 100;
             }
         }
-    } else if expected_duration_sec > 0 {
-        let diff = dur.abs_diff(expected_duration_sec);
-        if diff <= 15 {
-            score += 90;
-        } else if dur > expected_duration_sec * 3 {
-            score -= 120;
-        }
     } else if dur < 55 {
-        score -= 180;
+        score -= 160;
     }
 
-    // 5. Жёсткий фильтр против ИИ-треков, каверов, ремиксов и фейков
+    // 5. -90 баллов за каждое «мусорное» слово, которого нет в оригинале из Spotify
     let vt_raw = cand.title.to_lowercase().replace('ё', "е");
-    const AI_AND_FAKE_TOKENS: &[&str] = &[
+    const JUNK_WORDS: &[&str] = &[
+        "slowed",
+        "reverb",
+        "sped up",
+        "nightcore",
+        "remix",
+        "ремикс",
+        "cover",
+        "кавер",
+        "karaoke",
+        "караоке",
+        "instrumental",
+        "минус",
+        "live",
+        "concert",
+        "концерт",
+        "8d",
+        "mashup",
+        "мэшап",
+        "bass boosted",
+        "acoustic",
+        "акустик",
+        "клип",
+        "выступление",
         " ai ",
         " ии ",
         "suno",
         "udio",
         "нейросет",
-        "искусственн",
-        "ai cover",
-        "ai version",
-        "cover",
-        "кавер",
-        "remix",
-        "ремикс",
-        "parody",
-        "пародия",
-        "mashup",
-        "мешап",
-        "мэшап",
-        "slowed",
-        "sped up",
-        "nightcore",
-        "8d",
-        "karaoke",
-        "караоке",
-        "instrumental",
-        "минус",
-        "type beat",
-        "бит в стиле",
-        "reaction",
-        "реакция",
         "shorts",
         "teaser",
         "тизер",
         "snippet",
         "сниппет",
-        "preview",
-        "отрывок",
         "1 hour",
-        "10 hours",
     ];
-    for kw in AI_AND_FAKE_TOKENS {
-        let in_cand = cand_combined_norm.contains(kw) || vt_raw.contains(kw.trim());
-        let in_query = query_combined_norm.contains(kw) || query_combined_norm.contains(kw.trim());
-        if in_cand && !in_query {
-            score -= 320;
+    for kw in JUNK_WORDS {
+        let in_cand = if kw.starts_with(' ') || kw.ends_with(' ') {
+            cand_combined_norm.contains(kw)
+        } else {
+            vt_raw.contains(kw) || cand_combined_norm.contains(kw)
+        };
+        let in_orig = if kw.starts_with(' ') || kw.ends_with(' ') {
+            query_combined_norm.contains(kw)
+        } else {
+            query_combined_norm.contains(kw)
+        };
+        if in_cand && !in_orig {
+            score -= 90;
         }
-    }
-    if (vt_raw.contains("live") || vt_raw.contains("концерт"))
-        && !query_combined_norm.contains("live")
-        && !query_combined_norm.contains("концерт")
-    {
-        score -= 60;
     }
 
     score
@@ -890,28 +1357,22 @@ fn rank_candidates(
 
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
-    // Оставляем только реально совпавшие треки (отсекаем AI-фейки и чужие песни!)
+    // Возвращаем до 8 лучших отсортированных кандидатов (отсекая явный мусор < -250)
     let good: Vec<String> = ranked
         .iter()
-        .filter(|(_, sc, _)| *sc >= 0)
-        .take(6)
+        .filter(|(_, sc, _)| *sc > -250)
+        .take(8)
         .map(|(id, _, _)| id.clone())
         .collect();
 
     if !good.is_empty() {
         good
     } else {
-        ranked
-            .into_iter()
-            .filter(|(_, sc, _)| *sc > -350)
-            .take(4)
-            .map(|(id, _, _)| id)
-            .collect()
+        ranked.into_iter().take(4).map(|(id, _, _)| id).collect()
     }
 }
 
 async fn search_ytm_songs(query: &str) -> Vec<YtCandidate> {
-    let client = http_client();
     let body = serde_json::json!({
         "context": {
             "client": {
@@ -922,19 +1383,16 @@ async fn search_ytm_songs(query: &str) -> Vec<YtCandidate> {
             }
         },
         "query": query,
-        // Фильтр YouTube Music: только официальные «Песни» (Songs)
         "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
     });
-
-    let Ok(resp) = client
+    let req = http_client()
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header(USER_AGENT, WEB_UA)
         .header(ORIGIN, "https://music.youtube.com")
         .header(CONTENT_TYPE, "application/json")
         .json(&body)
-        .send()
-        .await
-    else {
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(5), req).await else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -949,7 +1407,6 @@ async fn search_ytm_songs(query: &str) -> Vec<YtCandidate> {
 }
 
 async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
-    let client = http_client();
     let search_body = serde_json::json!({
         "context": {
             "client": {
@@ -961,15 +1418,13 @@ async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
         },
         "query": query
     });
-
-    let Ok(resp) = client
+    let req = http_client()
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header(USER_AGENT, WEB_UA)
         .header(CONTENT_TYPE, "application/json")
         .json(&search_body)
-        .send()
-        .await
-    else {
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(5), req).await else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -983,9 +1438,50 @@ async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
     cands
 }
 
-/// Находит официальный студийный трек через YouTube Music (Songs) + чистый резерв на YouTube,
-/// со строгой проверкой совпадения названия/исполнителя и фильтрацией AI-фейков/каверов/Shorts.
+async fn search_piped_candidates(base: &str, query: &str) -> Vec<YtCandidate> {
+    let url = format!(
+        "{base}/search?q={}&filter=music_songs",
+        urlencoding::encode(query)
+    );
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send()).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(items) = json["items"].as_array() {
+        for it in items.iter().take(6) {
+            let vid = it["url"]
+                .as_str()
+                .and_then(|u| u.split("v=").nth(1))
+                .map(|s| s.chars().take(11).collect::<String>())
+                .unwrap_or_default();
+            if vid.len() != 11 {
+                continue;
+            }
+            let dur = it["duration"].as_i64().filter(|&d| d > 0).map(|d| d as u64);
+            out.push(YtCandidate {
+                video_id: vid,
+                title: it["title"].as_str().unwrap_or_default().to_string(),
+                channel: it["uploaderName"].as_str().unwrap_or_default().to_string(),
+                duration_sec: dur,
+                is_ytm_song: true,
+            });
+        }
+    }
+    if !out.is_empty() {
+        *fastest_mirror().write().await = Some(base.to_string());
+    }
+    out
+}
+
+/// Быстрый многопоточный резолвер (JoinSet + кэш на 2 часа + строгий скоринг оригиналов + умный фолбэк).
 pub async fn resolve_video_ids(
+    track_id: &str,
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
@@ -993,36 +1489,100 @@ pub async fn resolve_video_ids(
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
 
-    let ytm_query = format!("{primary_artist} {clean_title}");
-    let yt_query = format!("{primary_artist} - {clean_title}");
+    let cache_key = if !track_id.trim().is_empty() {
+        format!("id:{}", track_id.trim())
+    } else {
+        format!(
+            "q:{}|{}",
+            primary_artist.to_lowercase(),
+            clean_title.to_lowercase()
+        )
+    };
 
-    let (mut cands, yt_cands) = tokio::join!(
-        search_ytm_songs(&ytm_query),
-        search_youtube_candidates(&yt_query)
-    );
-    cands.extend(yt_cands);
+    if let Some((cached_ids, ts)) = resolve_cache().read().await.get(&cache_key).cloned() {
+        if ts.elapsed() < RESOLVE_TTL && !cached_ids.is_empty() {
+            return Ok(cached_ids);
+        }
+    }
 
-    let mut ranked = rank_candidates(cands, expected_duration_sec, artist, title);
+    let ytm_q = format!("{primary_artist} {clean_title}");
+    let yt_q = format!("{primary_artist} - {clean_title}");
+    let yt_audio_q = format!("{primary_artist} {clean_title} audio");
+    let piped_base = fastest_mirror()
+        .read()
+        .await
+        .clone()
+        .filter(|m| m.contains("piped"))
+        .unwrap_or_else(|| PIPED_INSTANCES[0].to_string());
 
-    // Если точных совпадений не нашлось — пробуем полную строку artist + title на обычном YouTube
+    // Параллельная гонка 4 источников с жёстким общим лимитом 6 сек
+    let mut set = JoinSet::new();
+    {
+        let q = ytm_q.clone();
+        set.spawn(async move { search_ytm_songs(&q).await });
+    }
+    {
+        let q = yt_q.clone();
+        set.spawn(async move { search_youtube_candidates(&q).await });
+    }
+    {
+        let q = yt_audio_q.clone();
+        set.spawn(async move { search_youtube_candidates(&q).await });
+    }
+    {
+        let q = ytm_q.clone();
+        let b = piped_base.clone();
+        set.spawn(async move { search_piped_candidates(&b, &q).await });
+    }
+
+    let mut all_cands = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(batch))) => {
+                all_cands.extend(batch);
+                // Если уже получили официальный YTM + резервы YouTube (>= 10 кандидатов), не ждём медленный Piped!
+                if all_cands.len() >= 10 && all_cands.iter().any(|c| c.is_ytm_song) {
+                    set.abort_all();
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+
+    let mut ranked = rank_candidates(all_cands, expected_duration_sec, artist, title);
+
+    // Умный фолбэк: если поиск не нашёл хороших кандидатов, очищаем пунктуацию и ищем на обычном YouTube
     if ranked.is_empty() {
-        let fallback_q = format!("{artist} {title}");
-        let fb_cands = search_youtube_candidates(&fallback_q).await;
+        let clean_q = format!("{} {}", normalize_text(&primary_artist), normalize_text(&clean_title));
+        let fb_cands = search_youtube_candidates(&clean_q).await;
         ranked = rank_candidates(fb_cands, expected_duration_sec, artist, title);
     }
 
     if ranked.is_empty() {
-        return Err(
-            "Не удалось найти оригинальный трек на YouTube Music — проверь VPN или попробуй другой трек."
-                .into(),
-        );
+        return Err(format!(
+            "Трек «{artist} — {title}» не найден на YouTube Music."
+        ));
     }
+
+    resolve_cache()
+        .write()
+        .await
+        .insert(cache_key, (ranked.clone(), Instant::now()));
     Ok(ranked)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_yt_candidates, parse_duration_text, rank_candidates, YtCandidate};
+    use super::{
+        collect_yt_candidates, parse_duration_text, rank_candidates, score_candidate, YtCandidate,
+    };
 
     #[test]
     fn parses_youtube_duration_strings() {
@@ -1034,39 +1594,54 @@ mod tests {
     }
 
     #[test]
-    fn prefers_official_ytm_song_and_rejects_ai_covers_and_wrong_tracks() {
+    fn prefers_official_ytm_song_and_penalizes_non_originals() {
         let cands = vec![
             YtCandidate {
-                video_id: "ai111111111".into(),
+                video_id: "slow1111111".into(),
+                title: "Забытый бала (slowed + reverb)".into(),
+                channel: "Chill Vibes".into(),
+                duration_sec: Some(265),
+                is_ytm_song: false,
+            },
+            YtCandidate {
+                video_id: "ai222222222".into(),
                 title: "Забытый бала (AI Cover Suno)".into(),
                 channel: "Neural Music - Topic".into(),
                 duration_sec: Some(222),
                 is_ytm_song: false,
             },
             YtCandidate {
-                video_id: "wrong222222".into(),
+                video_id: "wrong333333".into(),
                 title: "Доза".into(),
                 channel: "22 Герца".into(),
                 duration_sec: Some(129),
                 is_ytm_song: true,
             },
             YtCandidate {
-                video_id: "short333333".into(),
-                title: "Santiz - Забытый бала #shorts".into(),
-                channel: "Clips".into(),
-                duration_sec: Some(34),
-                is_ytm_song: false,
-            },
-            YtCandidate {
                 video_id: "tfRddjhml5U".into(),
                 title: "Забытый бала".into(),
-                channel: "Santiz 52 Герца".into(),
+                channel: "Santiz - Topic".into(),
                 duration_sec: Some(223),
                 is_ytm_song: true,
             },
         ];
         let ranked = rank_candidates(cands, 222, "Santiz", "Забытый бала");
-        assert_eq!(ranked, vec!["tfRddjhml5U"]);
+        assert_eq!(ranked.first().map(String::as_str), Some("tfRddjhml5U"));
+        assert!(!ranked.contains(&"wrong333333".to_string()));
+    }
+
+    #[test]
+    fn keeps_acoustic_or_remix_when_present_in_original_spotify_title() {
+        let acoustic_cand = YtCandidate {
+            video_id: "acou1111111".into(),
+            title: "Song Name (Acoustic)".into(),
+            channel: "Artist - Topic".into(),
+            duration_sec: Some(200),
+            is_ytm_song: true,
+        };
+        let sc_orig_acoustic = score_candidate(&acoustic_cand, 200, "Artist", "Song Name (Acoustic)");
+        let sc_orig_studio = score_candidate(&acoustic_cand, 200, "Artist", "Song Name");
+        assert!(sc_orig_acoustic > sc_orig_studio + 70);
     }
 
     #[test]
@@ -1089,5 +1664,39 @@ mod tests {
         assert_eq!(out[0].video_id, "1QVd3MnXJH8");
         assert_eq!(out[0].duration_sec, Some(213));
         assert_eq!(out[0].channel, "Miyagi - Topic");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_resolves_russian_and_western_originals_with_cache() {
+        for (tid, art, title, dur) in [
+            ("sp:santiz1", "Santiz", "Забытый бала", 222u64),
+            ("sp:yasmi1", "YASMI", "Давай заново 2", 145u64),
+            ("sp:weeknd1", "The Weeknd", "Blinding Lights", 200u64),
+        ] {
+            let t0 = std::time::Instant::now();
+            let ids = super::resolve_video_ids(tid, art, title, dur)
+                .await
+                .expect("track must resolve");
+            let ms = t0.elapsed().as_millis();
+            assert!(!ids.is_empty());
+
+            let t1 = std::time::Instant::now();
+            let ids_cached = super::resolve_video_ids(tid, art, title, dur)
+                .await
+                .expect("cached track must resolve");
+            let cached_ms = t1.elapsed().as_millis();
+            assert_eq!(ids, ids_cached);
+            assert!(cached_ms < 50);
+            println!(
+                "LIVE TRACK OK: {} - {} -> {} (total={}, first={}ms, cached={}ms)",
+                art,
+                title,
+                ids[0],
+                ids.len(),
+                ms,
+                cached_ms
+            );
+        }
     }
 }

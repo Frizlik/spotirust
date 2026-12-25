@@ -53,6 +53,13 @@ pub struct Album {
     pub cover_url: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotifyArtistDetails {
+    pub name: String,
+    pub image_url: String,
+    pub followers: u64,
+}
+
 fn parse_track(item: &serde_json::Value) -> Option<Track> {
     if item.is_null() {
         return None;
@@ -421,6 +428,119 @@ where
         }
     }
     Ok(all_tracks)
+}
+
+pub async fn get_artist_details(
+    artist_id: &str,
+    sess: &SpotifySession,
+) -> Result<SpotifyArtistDetails, String> {
+    let client = spotify_client();
+    let url = format!("https://api.spotify.com/v1/artists/{artist_id}");
+    let json = get_json_with_retry(client, &url, sess).await?;
+    Ok(SpotifyArtistDetails {
+        name: json["name"].as_str().unwrap_or_default().to_string(),
+        image_url: json["images"][0]["url"]
+            .as_str()
+            .or_else(|| json["images"][1]["url"].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        followers: json["followers"]["total"].as_u64().unwrap_or(0),
+    })
+}
+
+pub async fn get_artist_top_tracks(
+    artist_id: &str,
+    sess: &SpotifySession,
+) -> Result<Vec<(Track, bool)>, String> {
+    let client = spotify_client();
+    let url = format!("https://api.spotify.com/v1/artists/{artist_id}/top-tracks?market=US");
+    let json = get_json_with_retry(client, &url, sess).await?;
+    let mut out = Vec::new();
+    if let Some(items) = json["tracks"].as_array() {
+        for item in items {
+            if let Some(tr) = parse_track(item) {
+                let explicit = item["explicit"].as_bool().unwrap_or(false);
+                out.push((tr, explicit));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn get_artist_albums(
+    artist_id: &str,
+    sess: &SpotifySession,
+) -> Result<Vec<(Album, String, String)>, String> {
+    let client = spotify_client();
+    let url = format!(
+        "https://api.spotify.com/v1/artists/{artist_id}/albums?include_groups=album,single&limit=20"
+    );
+    let json = get_json_with_retry(client, &url, sess).await?;
+    let mut out = Vec::new();
+    let mut seen_names = HashSet::new();
+    if let Some(items) = json["items"].as_array() {
+        for a in items {
+            let Some(id) = a["id"].as_str() else {
+                continue;
+            };
+            let name = a["name"].as_str().unwrap_or("Album").to_string();
+            if !seen_names.insert(name.to_lowercase()) {
+                continue;
+            }
+            let artist = a["artists"][0]["name"]
+                .as_str()
+                .unwrap_or("Unknown")
+                .to_string();
+            let cover_url = a["images"][0]["url"]
+                .as_str()
+                .or_else(|| a["images"][1]["url"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let release_year = a["release_date"]
+                .as_str()
+                .and_then(|d| d.split('-').next())
+                .unwrap_or("")
+                .to_string();
+            let record_type = match a["album_type"].as_str().unwrap_or("album") {
+                "single" => "Сингл",
+                "compilation" => "Сборник",
+                _ => "Альбом",
+            }
+            .to_string();
+            out.push((
+                Album {
+                    id: id.to_string(),
+                    name,
+                    artist,
+                    cover_url,
+                },
+                release_year,
+                record_type,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Параллельная загрузка профиля артиста с жёстким таймаутом 7с на каждый подзапрос.
+/// При ошибке одного подзапроса возвращает всё, что успешно загрузилось.
+pub async fn get_artist_bundle(
+    artist_id: &str,
+    sess: &SpotifySession,
+) -> (
+    Option<SpotifyArtistDetails>,
+    Vec<(Track, bool)>,
+    Vec<(Album, String, String)>,
+) {
+    let d_fut = tokio::time::timeout(Duration::from_secs(7), get_artist_details(artist_id, sess));
+    let t_fut = tokio::time::timeout(Duration::from_secs(7), get_artist_top_tracks(artist_id, sess));
+    let a_fut = tokio::time::timeout(Duration::from_secs(7), get_artist_albums(artist_id, sess));
+    let (d_res, t_res, a_res) = tokio::join!(d_fut, t_fut, a_fut);
+
+    let details = d_res.ok().and_then(|r| r.ok());
+    let tracks = t_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let albums = a_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    (details, tracks, albums)
 }
 
 #[cfg(test)]
