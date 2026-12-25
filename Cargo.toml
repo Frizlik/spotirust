@@ -1,0 +1,42 @@
+[package]
+name = "spotirust"
+version = "1.13.0"
+edition = "2021"
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+mobile = ["dioxus/mobile"]
+
+[dependencies]
+dioxus = { version = "0.6" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "system-proxy"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+urlencoding = "2.1"
+webbrowser = "1.0"
+dirs = "5.0"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+hmac = "0.12"
+sha1 = "0.10"
+aes-gcm = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+
+[profile]
+
+[profile.wasm-dev]
+inherits = "dev"
+opt-level = 1
+
+[profile.server-dev]
+inherits = "dev"
+
+[profile.android-dev]
+inherits = "dev"

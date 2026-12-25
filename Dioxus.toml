@@ -1,0 +1,9 @@
+[application]
+name = "Spotify"
+default_platform = "desktop"
+
+[bundle]
+identifier = "com.local.spotirust"
+publisher = "LocalBuild"
+icon = ["assets/icon.png"]
+resources = ["assets/*"]
