@@ -742,6 +742,121 @@ pub async fn fetch_deezer_album_tracks(
     Ok(out)
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PublicSearchCatalog {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<RelatedArtist>,
+    pub albums: Vec<ArtistAlbum>,
+}
+
+/// Быстрый публичный поиск артистов, альбомов и треков (дополняет поиск Spotify на вкладке Search)
+pub async fn search_public_catalog(query: &str) -> PublicSearchCatalog {
+    let q = query.trim();
+    if q.is_empty() {
+        return PublicSearchCatalog::default();
+    }
+    let enc = urlencoding::encode(q);
+    let tr_url = format!("https://api.deezer.com/search/track?q={enc}&limit=12");
+    let ar_url = format!("https://api.deezer.com/search/artist?q={enc}&limit=8");
+    let al_url = format!("https://api.deezer.com/search/album?q={enc}&limit=10");
+
+    let (tr_json, ar_json, al_json) =
+        tokio::join!(get_json(&tr_url), get_json(&ar_url), get_json(&al_url));
+
+    let mut tracks = Vec::new();
+    if let Some(items) = tr_json.and_then(|j| j["data"].as_array().cloned()) {
+        for t in items {
+            let Some(tid) = t["id"].as_u64() else {
+                continue;
+            };
+            tracks.push(Track {
+                id: format!("dz:{tid}"),
+                title: t["title"].as_str().unwrap_or("Unknown").to_string(),
+                artist: t["artist"]["name"].as_str().unwrap_or("Unknown").to_string(),
+                artist_id: t["artist"]["id"]
+                    .as_u64()
+                    .map(|n| format!("dz:{n}"))
+                    .unwrap_or_default(),
+                album_name: t["album"]["title"].as_str().unwrap_or_default().to_string(),
+                cover_url: t["album"]["cover_xl"]
+                    .as_str()
+                    .or_else(|| t["album"]["cover_big"].as_str())
+                    .or_else(|| t["album"]["cover_medium"].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
+            });
+        }
+    }
+
+    let mut artists = Vec::new();
+    if let Some(items) = ar_json.and_then(|j| j["data"].as_array().cloned()) {
+        for a in items {
+            let Some(name) = a["name"].as_str() else {
+                continue;
+            };
+            artists.push(RelatedArtist {
+                name: name.to_string(),
+                image_url: a["picture_xl"]
+                    .as_str()
+                    .or_else(|| a["picture_big"].as_str())
+                    .or_else(|| a["picture_medium"].as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                fans_count: a["nb_fan"].as_u64().unwrap_or(0),
+            });
+        }
+    }
+
+    let mut albums = Vec::new();
+    if let Some(items) = al_json.and_then(|j| j["data"].as_array().cloned()) {
+        for a in items {
+            let Some(aid) = a["id"].as_u64() else {
+                continue;
+            };
+            let record_type = match a["record_type"].as_str().unwrap_or("album") {
+                "single" => "Сингл",
+                "ep" => "EP",
+                "compile" => "Сборник",
+                _ => "Альбом",
+            }
+            .to_string();
+            albums.push(ArtistAlbum {
+                album: Album {
+                    id: format!("dz:{aid}"),
+                    name: a["title"].as_str().unwrap_or("Album").to_string(),
+                    artist: a["artist"]["name"].as_str().unwrap_or("Unknown").to_string(),
+                    cover_url: a["cover_xl"]
+                        .as_str()
+                        .or_else(|| a["cover_big"].as_str())
+                        .or_else(|| a["cover_medium"].as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                },
+                release_year: String::new(),
+                record_type,
+            });
+        }
+    }
+
+    PublicSearchCatalog {
+        tracks,
+        artists,
+        albums,
+    }
+}
+
+/// Ищет первый подходящий альбом по названию и имени исполнителя (для перехода к альбому из меню трека)
+pub async fn find_album_for_track(artist: &str, album_name: &str) -> Option<ArtistAlbum> {
+    let q = if album_name.trim().is_empty() {
+        primary_artist_name(artist)
+    } else {
+        format!("{} {}", primary_artist_name(artist), album_name.trim())
+    };
+    let cat = search_public_catalog(&q).await;
+    cat.albums.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

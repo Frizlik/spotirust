@@ -26,6 +26,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   let active = 0;
   let masterVol = 85;
   let crossfadeSec = 5;
+  let gaplessEnabled = true;
   let fading = false;
   let fadeTimer = null;
   let outRatio = 1;
@@ -238,7 +239,7 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     } else if (st === 0) {
       clearWatchdog();
       if (fading) return;
-      if (nextReady && players[1 - active] && readyFlags[1 - active]) {
+      if (gaplessEnabled && nextReady && players[1 - active] && readyFlags[1 - active]) {
         const nxt = players[1 - active];
         nextReady = false;
         active = 1 - active;
@@ -416,6 +417,9 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       }
       case 'setCrossfade':
         crossfadeSec = Math.max(0, Math.min(12, d.sec | 0));
+        break;
+      case 'setGapless':
+        gaplessEnabled = !!d.enabled;
         break;
     }
   });
