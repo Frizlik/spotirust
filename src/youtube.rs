@@ -1,5 +1,5 @@
 use crate::auth::WEB_UA;
-use reqwest::header::{CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, ORIGIN, USER_AGENT};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -36,7 +36,6 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   let deckCandIdx = [0, 0];
   let pendingPlayIds = null;
 
-  // Watchdog & stall recovery state for active deck
   let loadWatchdog = null;
   let wantPlaying = false;
   let lastGoodTime = 0;
@@ -71,7 +70,6 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       if (deckIdx !== active || !wantPlaying) return;
       const p = players[deckIdx];
       const st = safeCall(p, 'getPlayerState');
-      // If still unstarted (-1), cued (5), or stuck buffering (3) with 0 progress
       if (st !== 1) {
         tryNextCandidate(deckIdx, startSec || 0, 199);
       }
@@ -313,7 +311,6 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     const cur = safeCall(p, 'getCurrentTime') || 0;
     const dur = safeCall(p, 'getDuration') || 0;
 
-    // Detect mid-track buffering stall (state 3 or playing with frozen clock)
     if (wantPlaying && !fading) {
       const progressed = Math.abs(cur - lastReportedTime) > 0.05;
       if (st === 1 && progressed) {
@@ -324,14 +321,12 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       } else if (st === 3 || (st === 1 && !progressed && cur > 0.5)) {
         stallTicks++;
         if (stallTicks === 32 && !stallNudged) {
-          // 8 seconds stalled -> nudge seek slightly forward to force fresh buffer segment
           stallNudged = true;
           try {
             p.seekTo(lastGoodTime + 0.4, true);
             p.playVideo();
           } catch (_) {}
         } else if (stallTicks >= 64) {
-          // 16 seconds stalled -> switch to next YouTube candidate at current timestamp
           tryNextCandidate(active, lastGoodTime, 198);
           return;
         }
@@ -516,6 +511,8 @@ struct YtCandidate {
     title: String,
     channel: String,
     duration_sec: Option<u64>,
+    /// Истинно, если кандидат пришёл из официального каталога YouTube Music (фильтр «Песни»)
+    is_ytm_song: bool,
 }
 
 /// Парсит длительность YouTube вида "3:42" или "1:02:15" в секунды
@@ -538,6 +535,34 @@ pub fn parse_duration_text(raw: &str) -> Option<u64> {
     }
 }
 
+fn normalize_text(s: &str) -> String {
+    s.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_tokens(s: &str) -> Vec<String> {
+    let norm = normalize_text(s);
+    let mut out = Vec::new();
+    for w in norm.split_whitespace() {
+        if w.chars().count() >= 2 && !matches!(w, "feat" | "ft" | "the" | "and" | "prod") {
+            out.push(w.to_string());
+        }
+    }
+    // Если все слова короткие (например "Я" или "X"), оставляем их
+    if out.is_empty() {
+        for w in norm.split_whitespace() {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
 fn join_runs_text(val: &serde_json::Value) -> String {
     if let Some(s) = val["simpleText"].as_str() {
         return s.to_string();
@@ -554,8 +579,72 @@ fn join_runs_text(val: &serde_json::Value) -> String {
     String::new()
 }
 
+fn collect_ytm_song_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
+    if out.len() >= 10 {
+        return;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(vid) = item["playlistItemData"]["videoId"].as_str() {
+                    if vid.len() == 11 {
+                        let cols = item["flexColumns"].as_array();
+                        let title = cols
+                            .and_then(|c| c.first())
+                            .map(|c| join_runs_text(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+                            .unwrap_or_default();
+                        let meta_col = cols
+                            .and_then(|c| c.get(1))
+                            .map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"]);
+                        let mut channel_parts = Vec::new();
+                        let mut duration_sec = None;
+                        if let Some(runs) = meta_col.and_then(|m| m["runs"].as_array()) {
+                            for r in runs {
+                                let txt = r["text"].as_str().unwrap_or_default().trim();
+                                if txt.is_empty() || txt == "•" || txt == "·" {
+                                    continue;
+                                }
+                                if let Some(d) = parse_duration_text(txt) {
+                                    duration_sec = Some(d);
+                                } else {
+                                    channel_parts.push(txt.to_string());
+                                }
+                            }
+                        }
+                        out.push(YtCandidate {
+                            video_id: vid.to_string(),
+                            title,
+                            channel: channel_parts.join(" "),
+                            duration_sec,
+                            is_ytm_song: true,
+                        });
+                        if out.len() >= 10 {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_ytm_song_candidates(v, out);
+                if out.len() >= 10 {
+                    return;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_ytm_song_candidates(item, out);
+                if out.len() >= 10 {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
-    if out.len() >= 18 {
+    if out.len() >= 14 {
         return;
     }
     match val {
@@ -579,8 +668,9 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
                             title,
                             channel,
                             duration_sec,
+                            is_ytm_song: false,
                         });
-                        if out.len() >= 18 {
+                        if out.len() >= 14 {
                             return;
                         }
                     }
@@ -588,7 +678,7 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
             }
             for v in map.values() {
                 collect_yt_candidates(v, out);
-                if out.len() >= 18 {
+                if out.len() >= 14 {
                     return;
                 }
             }
@@ -596,7 +686,7 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
         serde_json::Value::Array(arr) => {
             for item in arr {
                 collect_yt_candidates(item, out);
-                if out.len() >= 18 {
+                if out.len() >= 14 {
                     return;
                 }
             }
@@ -605,37 +695,93 @@ fn collect_yt_candidates(val: &serde_json::Value, out: &mut Vec<YtCandidate>) {
     }
 }
 
-fn score_candidate(cand: &YtCandidate, expected_duration_sec: u64, title_lc: &str) -> i32 {
+fn score_candidate(
+    cand: &YtCandidate,
+    expected_duration_sec: u64,
+    artist: &str,
+    track_title: &str,
+) -> i32 {
     let mut score: i32 = 0;
-    let vt = cand.title.to_lowercase();
-    let ch = cand.channel.to_lowercase();
 
     // Пропускаем прямые эфиры / ролики без длительности
     let Some(dur) = cand.duration_sec else {
-        return -500;
+        return -600;
     };
 
+    let clean_target_title = crate::lyrics::clean_track_title(track_title);
+    let title_tokens = extract_tokens(&clean_target_title);
+    let artist_tokens = extract_tokens(artist);
+
+    let cand_title_norm = format!(" {} ", normalize_text(&cand.title));
+    let cand_channel_norm = format!(" {} ", normalize_text(&cand.channel));
+    let cand_combined_norm = format!("{cand_title_norm}{cand_channel_norm}");
+    let query_combined_norm = format!(
+        " {} {} ",
+        normalize_text(artist),
+        normalize_text(track_title)
+    );
+
+    // 1. Жёсткая проверка совпадения названия трека (отсекает чужие треки из рекомендаций!)
+    let mut title_matched = 0usize;
+    for tok in &title_tokens {
+        if cand_title_norm.contains(tok) {
+            title_matched += 1;
+        }
+    }
+    if !title_tokens.is_empty() {
+        if title_matched == title_tokens.len() {
+            score += 200;
+        } else if title_matched * 2 >= title_tokens.len() {
+            score += 95;
+        } else if title_matched == 0 {
+            return -550;
+        } else {
+            score -= 120;
+        }
+    }
+
+    // 2. Проверка совпадения исполнителя
+    let mut artist_matched = 0usize;
+    for tok in &artist_tokens {
+        if cand_combined_norm.contains(tok) {
+            artist_matched += 1;
+        }
+    }
+    if !artist_tokens.is_empty() {
+        if artist_matched > 0 {
+            score += 130;
+            if cand_channel_norm.contains(&artist_tokens[0]) {
+                score += 45;
+            }
+        } else {
+            score -= 160;
+        }
+    }
+
+    // 3. Официальный студийный трек из YouTube Music (Songs) имеет главный приоритет
+    if cand.is_ytm_song {
+        score += 150;
+    }
+
+    // 4. Проверка длительности (отсекаем Shorts, обрезки, часовые лупы)
     if expected_duration_sec >= 90 {
         if dur < 60 {
-            // Почти наверняка Shorts / тизер / отрывок
-            return -400;
+            return -500;
         }
         let min_ok = (expected_duration_sec * 65) / 100;
         let max_ok = (expected_duration_sec * 185) / 100;
         if dur < min_ok {
-            score -= 220;
+            score -= 240;
         } else if dur > max_ok {
-            score -= 140;
+            score -= 160;
         } else {
             let diff = dur.abs_diff(expected_duration_sec);
             if diff <= 5 {
-                score += 140;
+                score += 130;
             } else if diff <= 15 {
-                score += 100;
+                score += 90;
             } else if diff <= 30 {
-                score += 55;
-            } else if diff <= 60 {
-                score += 15;
+                score += 45;
             }
         }
     } else if expected_duration_sec > 0 {
@@ -643,29 +789,44 @@ fn score_candidate(cand: &YtCandidate, expected_duration_sec: u64, title_lc: &st
         if diff <= 15 {
             score += 90;
         } else if dur > expected_duration_sec * 3 {
-            score -= 100;
+            score -= 120;
         }
     } else if dur < 55 {
-        // Длительность трека неизвестна — всё равно избегаем Shorts
-        score -= 150;
+        score -= 180;
     }
 
-    // Приоритет официальным полноразмерным аудио и Topic-каналам
-    if ch.ends_with("- topic") || ch.contains(" - topic") {
-        score += 95;
-    }
-    if vt.contains("official audio") || vt.contains("provided to youtube") {
-        score += 55;
-    } else if vt.contains("audio") || vt.contains("аудио") {
-        score += 30;
-    }
-    if vt.contains("lyrics") || vt.contains("текст") || vt.contains("lyric video") {
-        score += 25;
-    }
-
-    // Штраф за обрезанные/изменённые версии (если этого слова нет в названии самого трека)
-    const BAD_KEYWORDS: &[&str] = &[
-        "#shorts",
+    // 5. Жёсткий фильтр против ИИ-треков, каверов, ремиксов и фейков
+    let vt_raw = cand.title.to_lowercase().replace('ё', "е");
+    const AI_AND_FAKE_TOKENS: &[&str] = &[
+        " ai ",
+        " ии ",
+        "suno",
+        "udio",
+        "нейросет",
+        "искусственн",
+        "ai cover",
+        "ai version",
+        "cover",
+        "кавер",
+        "remix",
+        "ремикс",
+        "parody",
+        "пародия",
+        "mashup",
+        "мешап",
+        "мэшап",
+        "slowed",
+        "sped up",
+        "nightcore",
+        "8d",
+        "karaoke",
+        "караоке",
+        "instrumental",
+        "минус",
+        "type beat",
+        "бит в стиле",
+        "reaction",
+        "реакция",
         "shorts",
         "teaser",
         "тизер",
@@ -673,30 +834,21 @@ fn score_candidate(cand: &YtCandidate, expected_duration_sec: u64, title_lc: &st
         "сниппет",
         "preview",
         "отрывок",
-        "trailer",
-        "reaction",
-        "реакция",
-        "karaoke",
-        "караоке",
-        "instrumental",
-        "минус",
-        "slowed",
-        "sped up",
-        "nightcore",
         "1 hour",
-        "cover",
-        "кавер",
+        "10 hours",
     ];
-    for kw in BAD_KEYWORDS {
-        if vt.contains(kw) && !title_lc.contains(kw) {
-            score -= 140;
+    for kw in AI_AND_FAKE_TOKENS {
+        let in_cand = cand_combined_norm.contains(kw) || vt_raw.contains(kw.trim());
+        let in_query = query_combined_norm.contains(kw) || query_combined_norm.contains(kw.trim());
+        if in_cand && !in_query {
+            score -= 320;
         }
     }
-    if (vt.contains("live") || vt.contains("концерт"))
-        && !title_lc.contains("live")
-        && !title_lc.contains("концерт")
+    if (vt_raw.contains("live") || vt_raw.contains("концерт"))
+        && !query_combined_norm.contains("live")
+        && !query_combined_norm.contains("концерт")
     {
-        score -= 45;
+        score -= 60;
     }
 
     score
@@ -705,14 +857,14 @@ fn score_candidate(cand: &YtCandidate, expected_duration_sec: u64, title_lc: &st
 fn rank_candidates(
     candidates: Vec<YtCandidate>,
     expected_duration_sec: u64,
+    artist: &str,
     track_title: &str,
 ) -> Vec<String> {
-    let title_lc = track_title.to_lowercase();
     let mut best_by_id: HashMap<String, i32> = HashMap::new();
     let mut order_idx: HashMap<String, usize> = HashMap::new();
 
     for (idx, c) in candidates.into_iter().enumerate() {
-        let sc = score_candidate(&c, expected_duration_sec, &title_lc);
+        let sc = score_candidate(&c, expected_duration_sec, artist, track_title);
         order_idx.entry(c.video_id.clone()).or_insert(idx);
         best_by_id
             .entry(c.video_id)
@@ -734,19 +886,62 @@ fn rank_candidates(
 
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
-    // Отбрасываем совсем мусорные (livestream / Shorts), если есть нормальные кандидаты
+    // Оставляем только реально совпавшие треки (отсекаем AI-фейки и чужие песни!)
     let good: Vec<String> = ranked
         .iter()
-        .filter(|(_, sc, _)| *sc > -250)
-        .take(8)
+        .filter(|(_, sc, _)| *sc >= 0)
+        .take(6)
         .map(|(id, _, _)| id.clone())
         .collect();
 
     if !good.is_empty() {
         good
     } else {
-        ranked.into_iter().take(6).map(|(id, _, _)| id).collect()
+        ranked
+            .into_iter()
+            .filter(|(_, sc, _)| *sc > -350)
+            .take(4)
+            .map(|(id, _, _)| id)
+            .collect()
     }
+}
+
+async fn search_ytm_songs(query: &str) -> Vec<YtCandidate> {
+    let client = http_client();
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20250101.01.00",
+                "hl": "ru",
+                "gl": "RU"
+            }
+        },
+        "query": query,
+        // Фильтр YouTube Music: только официальные «Песни» (Songs)
+        "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+    });
+
+    let Ok(resp) = client
+        .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header(USER_AGENT, WEB_UA)
+        .header(ORIGIN, "https://music.youtube.com")
+        .header(CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut cands = Vec::new();
+    collect_ytm_song_candidates(&json, &mut cands);
+    cands
 }
 
 async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
@@ -756,8 +951,8 @@ async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
             "client": {
                 "clientName": "WEB",
                 "clientVersion": "2.20250101.00.00",
-                "hl": "en",
-                "gl": "US"
+                "hl": "ru",
+                "gl": "RU"
             }
         },
         "query": query
@@ -784,32 +979,37 @@ async fn search_youtube_candidates(query: &str) -> Vec<YtCandidate> {
     cands
 }
 
-/// Находит до 8 лучших полноразмерных кандидатов videoId на YouTube с проверкой длительности
-/// (отсеивает Shorts/тизеры/обрезки, ставит первыми Topic и Official Audio).
+/// Находит официальный студийный трек через YouTube Music (Songs) + чистый резерв на YouTube,
+/// со строгой проверкой совпадения названия/исполнителя и фильтрацией AI-фейков/каверов/Shorts.
 pub async fn resolve_video_ids(
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
 ) -> Result<Vec<String>, String> {
-    let primary_artist = artist.split(',').next().unwrap_or(artist).trim();
-    let q1 = format!("{primary_artist} - {title} official audio");
-    let q2 = format!("{primary_artist} {title} topic");
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
 
-    let (mut cands, cands2) = tokio::join!(
-        search_youtube_candidates(&q1),
-        search_youtube_candidates(&q2)
+    let ytm_query = format!("{primary_artist} {clean_title}");
+    let yt_query = format!("{primary_artist} - {clean_title}");
+
+    let (mut cands, yt_cands) = tokio::join!(
+        search_ytm_songs(&ytm_query),
+        search_youtube_candidates(&yt_query)
     );
-    cands.extend(cands2);
+    cands.extend(yt_cands);
 
-    if cands.len() < 4 {
-        let q3 = format!("{primary_artist} {title}");
-        cands.extend(search_youtube_candidates(&q3).await);
+    let mut ranked = rank_candidates(cands, expected_duration_sec, artist, title);
+
+    // Если точных совпадений не нашлось — пробуем полную строку artist + title на обычном YouTube
+    if ranked.is_empty() {
+        let fallback_q = format!("{artist} {title}");
+        let fb_cands = search_youtube_candidates(&fallback_q).await;
+        ranked = rank_candidates(fb_cands, expected_duration_sec, artist, title);
     }
 
-    let ranked = rank_candidates(cands, expected_duration_sec, title);
     if ranked.is_empty() {
         return Err(
-            "Не удалось найти трек на YouTube — проверь, что VPN включён и открывает youtube.com."
+            "Не удалось найти оригинальный трек на YouTube Music — проверь VPN или попробуй другой трек."
                 .into(),
         );
     }
@@ -830,30 +1030,39 @@ mod tests {
     }
 
     #[test]
-    fn prefers_full_duration_topic_over_short_teaser() {
+    fn prefers_official_ytm_song_and_rejects_ai_covers_and_wrong_tracks() {
         let cands = vec![
             YtCandidate {
-                video_id: "short111111".into(),
-                title: "Track Name (Official Teaser) #shorts".into(),
-                channel: "Random Channel".into(),
+                video_id: "ai111111111".into(),
+                title: "Забытый бала (AI Cover Suno)".into(),
+                channel: "Neural Music - Topic".into(),
+                duration_sec: Some(222),
+                is_ytm_song: false,
+            },
+            YtCandidate {
+                video_id: "wrong222222".into(),
+                title: "Доза".into(),
+                channel: "22 Герца".into(),
+                duration_sec: Some(129),
+                is_ytm_song: true,
+            },
+            YtCandidate {
+                video_id: "short333333".into(),
+                title: "Santiz - Забытый бала #shorts".into(),
+                channel: "Clips".into(),
                 duration_sec: Some(34),
+                is_ytm_song: false,
             },
             YtCandidate {
-                video_id: "full2222222".into(),
-                title: "Track Name".into(),
-                channel: "Artist - Topic".into(),
-                duration_sec: Some(214),
-            },
-            YtCandidate {
-                video_id: "slowed33333".into(),
-                title: "Track Name (slowed + reverb)".into(),
-                channel: "Vibes".into(),
-                duration_sec: Some(245),
+                video_id: "tfRddjhml5U".into(),
+                title: "Забытый бала".into(),
+                channel: "Santiz 52 Герца".into(),
+                duration_sec: Some(223),
+                is_ytm_song: true,
             },
         ];
-        let ranked = rank_candidates(cands, 212, "Track Name");
-        assert_eq!(ranked.first().map(String::as_str), Some("full2222222"));
-        assert!(!ranked.contains(&"short111111".to_string()));
+        let ranked = rank_candidates(cands, 222, "Santiz", "Забытый бала");
+        assert_eq!(ranked, vec!["tfRddjhml5U"]);
     }
 
     #[test]
