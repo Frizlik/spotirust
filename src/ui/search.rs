@@ -41,15 +41,21 @@ pub fn SearchView() -> Element {
     let is_playing = *state.is_playing.read();
 
     let q_lc = q.to_lowercase();
-    let matching_playlists: Vec<crate::spotify::Playlist> = state
+    let mut matching_playlists: Vec<crate::spotify::Playlist> = catalog.playlists.clone();
+    for p in state
         .playlists
         .read()
         .iter()
         .chain(state.made_for_you.read().iter())
-        .filter(|p| !q_lc.is_empty() && (p.name.to_lowercase().contains(&q_lc) || p.owner.to_lowercase().contains(&q_lc)))
-        .take(10)
-        .cloned()
-        .collect();
+    {
+        if !q_lc.is_empty()
+            && (p.name.to_lowercase().contains(&q_lc) || p.owner.to_lowercase().contains(&q_lc))
+            && !matching_playlists.iter().any(|x| x.id == p.id)
+        {
+            matching_playlists.push(p.clone());
+        }
+    }
+    matching_playlists.truncate(12);
 
     rsx! {
         div { class: "center-scroll",
@@ -112,7 +118,47 @@ pub fn SearchView() -> Element {
                             div {
                                 div { class: "section-title", style: "margin-bottom:12px;", "Лучший результат" }
                                 {
-                                    if let Some(top_tr) = tracks.first().cloned() {
+                                    // Если запрос точно/почти совпадает с именем найденного артиста — показываем артиста как «Лучший результат» (как в Spotify)
+                                    let top_artist_match = catalog.artists.iter().find(|a| {
+                                        let an = a.name.to_lowercase();
+                                        an == q_lc || an.starts_with(&q_lc) || q_lc.starts_with(&an)
+                                    }).cloned();
+
+                                    if let Some(top_ar) = top_artist_match {
+                                        let all_tr = tracks.clone();
+                                        let ar_name = top_ar.name.clone();
+                                        let ar_sp_id = top_ar.spotify_id.clone();
+                                        let q_top = q.clone();
+                                        rsx! {
+                                            div {
+                                                class: "top-result-card",
+                                                onclick: move |_| state.open_artist(ar_name.clone(), ar_sp_id.clone()),
+                                                img {
+                                                    class: "top-result-img",
+                                                    style: "border-radius:50%;",
+                                                    src: "{top_ar.image_url}"
+                                                }
+                                                div { class: "top-result-title", "{top_ar.name}" }
+                                                div { style: "display:flex;align-items:center;gap:8px;font-size:13px;color:#b3b3b3;",
+                                                    span { "Исполнитель" }
+                                                }
+                                                div {
+                                                    class: "card-play",
+                                                    onclick: move |ev| {
+                                                        ev.stop_propagation();
+                                                        if !all_tr.is_empty() {
+                                                            let mut q_sig = state.queue;
+                                                            let mut qt = state.queue_title;
+                                                            q_sig.set(all_tr.clone());
+                                                            qt.set(format!("Поиск: {q_top}"));
+                                                            state.play_from_queue(0);
+                                                        }
+                                                    },
+                                                    PlayIcon { size: 22, color: "#000000" }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(top_tr) = tracks.first().cloned() {
                                         let all_tr = tracks.clone();
                                         let art_name = top_tr.artist.clone();
                                         let art_id = Some(top_tr.artist_id.clone());
@@ -298,11 +344,11 @@ pub fn SearchView() -> Element {
                             div { class: "section-title", "Исполнители" }
                         }
                         div { class: "h-scroll",
-                            for (ar, ar_name) in catalog.artists.iter().map(|a| (a.clone(), a.name.clone())) {
+                            for (ar, ar_name, ar_sp_id) in catalog.artists.iter().map(|a| (a.clone(), a.name.clone(), a.spotify_id.clone())) {
                                 div {
                                     key: "sa-{ar.name}",
                                     class: "card artist-card",
-                                    onclick: move |_| state.open_artist(ar_name.clone(), None),
+                                    onclick: move |_| state.open_artist(ar_name.clone(), ar_sp_id.clone()),
                                     div { class: "card-img-wrap",
                                         img { src: "{ar.image_url}" }
                                         div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }

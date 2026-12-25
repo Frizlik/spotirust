@@ -23,6 +23,7 @@ pub struct ArtistAlbum {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelatedArtist {
     pub name: String,
+    pub spotify_id: Option<String>,
     pub image_url: String,
     pub fans_count: u64,
 }
@@ -340,10 +341,15 @@ async fn fetch_spotify_artist_public(spotify_id: &str) -> Option<SpotifyPublicAr
         let html = resp.text().await.ok()?;
         parse_spotify_artist_html(&html, spotify_id)
     };
-    let parsed = tokio::time::timeout(Duration::from_secs(7), req)
+    let parsed = tokio::time::timeout(Duration::from_secs(6), req)
         .await
         .ok()
         .flatten();
+
+    eprintln!(
+        "[SpotiRust][Artist] SSR open.spotify.com/artist/{spotify_id} -> ok={}",
+        parsed.is_some()
+    );
 
     spotify_public_cache()
         .write()
@@ -360,7 +366,7 @@ async fn get_json(url: &str) -> Option<serde_json::Value> {
         }
         resp.json::<serde_json::Value>().await.ok()
     };
-    tokio::time::timeout(Duration::from_secs(7), req)
+    tokio::time::timeout(Duration::from_secs(6), req)
         .await
         .ok()
         .flatten()
@@ -656,6 +662,7 @@ pub async fn fetch_artist_profile_with_session(
                     };
                     related.push(RelatedArtist {
                         name: rname.to_string(),
+                        spotify_id: None,
                         image_url: r["picture_xl"]
                             .as_str()
                             .or_else(|| r["picture_big"].as_str())
@@ -897,6 +904,7 @@ pub struct PublicSearchCatalog {
     pub tracks: Vec<Track>,
     pub artists: Vec<RelatedArtist>,
     pub albums: Vec<ArtistAlbum>,
+    pub playlists: Vec<crate::spotify::Playlist>,
 }
 
 /// Быстрый публичный поиск артистов, альбомов и треков (дополняет поиск Spotify на вкладке Search)
@@ -947,6 +955,7 @@ pub async fn search_public_catalog(query: &str) -> PublicSearchCatalog {
             };
             artists.push(RelatedArtist {
                 name: name.to_string(),
+                spotify_id: None,
                 image_url: a["picture_xl"]
                     .as_str()
                     .or_else(|| a["picture_big"].as_str())
@@ -993,6 +1002,7 @@ pub async fn search_public_catalog(query: &str) -> PublicSearchCatalog {
         tracks,
         artists,
         albums,
+        playlists: Vec::new(),
     }
 }
 

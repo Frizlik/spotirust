@@ -711,6 +711,8 @@ impl AppState {
         let mut artist_error = self.artist_error;
         let mut artist_gen = self.artist_gen;
         let mut last_artist_req = self.last_artist_req;
+        let mut show_profile_menu = self.show_profile_menu;
+        let mut context_menu = self.context_menu;
         let mut is_err = self.is_err;
         let mut status = self.status;
         let state = *self;
@@ -724,11 +726,33 @@ impl AppState {
             let map = build_artist_id_map(&self.liked_cache.read(), &self.queue.read());
             resolved_sp_id = map.get(&clean.to_lowercase()).cloned();
         }
+        if resolved_sp_id.is_none() {
+            let clean_lc = clean.to_lowercase();
+            resolved_sp_id = self
+                .search_tracks
+                .read()
+                .iter()
+                .find(|t| {
+                    artist_api::is_valid_spotify_id(&t.artist_id)
+                        && artist_api::primary_artist_name(&t.artist).to_lowercase() == clean_lc
+                })
+                .map(|t| t.artist_id.clone());
+        }
+
+        eprintln!(
+            "[SpotiRust][Artist] opening artist: id={}, name={}",
+            resolved_sp_id.as_deref().unwrap_or("<empty>"),
+            clean
+        );
+
         let gen = artist_gen.read().wrapping_add(1);
         artist_gen.set(gen);
         last_artist_req.set((clean.clone(), resolved_sp_id.clone()));
 
         let tok_opt = self.token.read().clone();
+        // Закрываем меню/выпадашки и явно переключаем экран на Artist
+        show_profile_menu.set(false);
+        context_menu.set(None);
         self.navigate(Page::Artist);
         artist_error.set(None);
         artist_loading.set(true);
@@ -740,6 +764,11 @@ impl AppState {
             if let Some(cached) =
                 artist_api::get_cached_artist_profile(&clean, resolved_sp_id.as_deref()).await
             {
+                eprintln!(
+                    "[SpotiRust][Artist] cache hit for id={}, name={}",
+                    resolved_sp_id.as_deref().unwrap_or("<none>"),
+                    cached.name
+                );
                 if *artist_gen.read() == gen {
                     state.push_recent(RecentItem::Artist {
                         name: cached.name.clone(),
@@ -753,33 +782,24 @@ impl AppState {
                 return;
             }
 
-            // 2. Если Spotify artist_id неизвестен — быстрый поиск (жёсткий таймаут 4с, чтобы никогда не виснуть)
+            // 2. Если artist_id пустой — сначала получаем его через `/v1/search?q={name}&type=artist&limit=1` (таймаут 6с)
             let mut sp_id = resolved_sp_id;
             if sp_id.is_none() {
                 if let Some(ref tok) = tok_opt {
-                    if let Ok(Ok(found)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(4),
-                        library::search_tracks(&clean, tok),
-                    )
-                    .await
-                    {
-                        let clean_lc = clean.to_lowercase();
-                        sp_id = found
-                            .iter()
-                            .find(|t| {
-                                artist_api::is_valid_spotify_id(&t.artist_id)
-                                    && artist_api::primary_artist_name(&t.artist).to_lowercase()
-                                        == clean_lc
-                            })
-                            .or_else(|| {
-                                found
-                                    .iter()
-                                    .find(|t| artist_api::is_valid_spotify_id(&t.artist_id))
-                            })
-                            .map(|t| t.artist_id.clone());
+                    sp_id = library::search_artist_id(&clean, tok).await;
+                    if let Some(ref found_id) = sp_id {
+                        if *artist_gen.read() == gen {
+                            last_artist_req.set((clean.clone(), Some(found_id.clone())));
+                        }
                     }
                 }
             }
+
+            eprintln!(
+                "[SpotiRust][Artist] loading bundle: id={}, name={}",
+                sp_id.as_deref().unwrap_or("<none>"),
+                clean
+            );
 
             let oauth_sess = tok_opt.as_ref().and_then(|s| s.oauth());
             let fetch_res = tokio::time::timeout(
@@ -792,12 +812,19 @@ impl AppState {
             )
             .await;
 
+            // Гарантированный сброс loading = false для текущего запроса при любом исходе
             if *artist_gen.read() != gen {
                 return;
             }
 
             match fetch_res {
                 Ok(Ok(prof)) => {
+                    eprintln!(
+                        "[SpotiRust][Artist] loaded OK: name={}, top_tracks={}, disco={}",
+                        prof.name,
+                        prof.top_tracks.len(),
+                        prof.discography.len()
+                    );
                     state.push_recent(RecentItem::Artist {
                         name: prof.name.clone(),
                         sp_id: sp_id.clone(),
@@ -805,20 +832,20 @@ impl AppState {
                     });
                     artist_profile.set(Some(prof));
                     artist_error.set(None);
-                    artist_loading.set(false);
                     status.set(String::new());
                 }
                 Ok(Err(e)) => {
-                    artist_loading.set(false);
+                    eprintln!("[SpotiRust][Artist] load ERR for \"{}\": {e}", clean);
                     artist_error.set(Some(e));
                 }
                 Err(_) => {
-                    artist_loading.set(false);
+                    eprintln!("[SpotiRust][Artist] load TIMEOUT (12s) for \"{}\"", clean);
                     artist_error.set(Some(format!(
                         "Превышено время ожидания загрузки профиля «{clean}». Проверь интернет/VPN и нажми «Повторить»."
                     )));
                 }
             }
+            artist_loading.set(false);
         });
     }
 
@@ -846,16 +873,103 @@ impl AppState {
         spawn(async move {
             let sp_fut = async {
                 match tok_opt {
-                    Some(t) => library::search_tracks(&q, &t).await.ok(),
+                    Some(t) => library::search_all(&q, &t).await.ok(),
                     None => None,
                 }
             };
-            let (sp_tracks_opt, pub_cat) =
+            let (sp_res_opt, mut pub_cat) =
                 tokio::join!(sp_fut, artist_api::search_public_catalog(&q));
-            let merged_tracks = match sp_tracks_opt {
-                Some(list) if !list.is_empty() => list,
-                _ => pub_cat.tracks.clone(),
-            };
+
+            let mut merged_tracks = pub_cat.tracks.clone();
+            if let Some(sp_res) = sp_res_opt {
+                if !sp_res.tracks.is_empty() {
+                    merged_tracks = sp_res.tracks.clone();
+                }
+
+                // Собираем карту имя -> Spotify artist_id из artists.items и track.artists[0].id
+                let mut sp_id_by_name: HashMap<String, String> = HashMap::new();
+                for a in &sp_res.artists {
+                    if artist_api::is_valid_spotify_id(&a.id) {
+                        sp_id_by_name
+                            .entry(a.name.to_lowercase())
+                            .or_insert_with(|| a.id.clone());
+                    }
+                }
+                for t in &sp_res.tracks {
+                    if artist_api::is_valid_spotify_id(&t.artist_id) {
+                        let primary = artist_api::primary_artist_name(&t.artist).to_lowercase();
+                        if !primary.is_empty() {
+                            sp_id_by_name
+                                .entry(primary)
+                                .or_insert_with(|| t.artist_id.clone());
+                        }
+                    }
+                }
+
+                // Подставляем реальные Spotify artist_id в найденных артистов
+                let mut merged_artists: Vec<artist_api::RelatedArtist> = Vec::new();
+                let mut seen_names: HashSet<String> = HashSet::new();
+
+                // Сначала артисты из Spotify (с точным artist.id) — подтягиваем картинку из Deezer, если у Web-трека была обложка трека
+                let dz_img_by_name: HashMap<String, (String, u64)> = pub_cat
+                    .artists
+                    .iter()
+                    .map(|a| (a.name.to_lowercase(), (a.image_url.clone(), a.fans_count)))
+                    .collect();
+
+                for sa in sp_res.artists {
+                    let key = sa.name.to_lowercase();
+                    if seen_names.insert(key.clone()) {
+                        let (img, fans) = match dz_img_by_name.get(&key) {
+                            Some((dz_img, dz_fans)) => (
+                                if !sa.image_url.is_empty() { sa.image_url } else { dz_img.clone() },
+                                if sa.followers > 0 { sa.followers } else { *dz_fans },
+                            ),
+                            None => (sa.image_url, sa.followers),
+                        };
+                        merged_artists.push(artist_api::RelatedArtist {
+                            name: sa.name,
+                            spotify_id: Some(sa.id),
+                            image_url: img,
+                            fans_count: fans,
+                        });
+                    }
+                }
+
+                for mut da in pub_cat.artists {
+                    let key = da.name.to_lowercase();
+                    if seen_names.insert(key.clone()) {
+                        da.spotify_id = sp_id_by_name.get(&key).cloned();
+                        merged_artists.push(da);
+                    }
+                }
+                pub_cat.artists = merged_artists;
+
+                // Альбомы и плейлисты из Spotify
+                if !sp_res.albums.is_empty() {
+                    let mut seen_albs: HashSet<String> = HashSet::new();
+                    let mut merged_albs = Vec::new();
+                    for (album, release_year, record_type) in sp_res.albums {
+                        if seen_albs.insert(album.name.to_lowercase()) {
+                            merged_albs.push(ArtistAlbum {
+                                album,
+                                release_year,
+                                record_type,
+                            });
+                        }
+                    }
+                    for da in pub_cat.albums {
+                        if seen_albs.insert(da.album.name.to_lowercase()) {
+                            merged_albs.push(da);
+                        }
+                    }
+                    pub_cat.albums = merged_albs;
+                }
+                if !sp_res.playlists.is_empty() {
+                    pub_cat.playlists = sp_res.playlists;
+                }
+            }
+
             search_tracks.set(merged_tracks);
             search_catalog.set(pub_cat);
             search_loading.set(false);

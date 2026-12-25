@@ -497,11 +497,11 @@ pub fn ArtistView() -> Element {
                                         div { class: "section-title", "Поклонникам также нравятся" }
                                     }
                                     div { class: "h-scroll",
-                                        for (rel, rel_name) in prof.related.iter().map(|r| (r.clone(), r.name.clone())) {
+                                        for (rel, rel_name, rel_id) in prof.related.iter().map(|r| (r.clone(), r.name.clone(), r.spotify_id.clone())) {
                                             div {
                                                 key: "rel-{rel.name}",
                                                 class: "card artist-card",
-                                                onclick: move |_| state.open_artist(rel_name.clone(), None),
+                                                onclick: move |_| state.open_artist(rel_name.clone(), rel_id.clone()),
                                                 div { class: "card-img-wrap",
                                                     img { src: "{rel.image_url}" }
                                                     div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }

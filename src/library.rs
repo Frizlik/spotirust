@@ -3,7 +3,7 @@
 //! официальный Spotify Web API (OAuth PKCE, для Premium/dev-приложений).
 
 use crate::auth::SpotifySession;
-use crate::spotify::{self, Album, Playlist, Track};
+use crate::spotify::{self, Album, Playlist, SpotifyArtistItem, SpotifySearchResult, Track};
 use crate::webapi::{self, WebSession};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -38,10 +38,83 @@ pub async fn get_profile_name(sess: &Session) -> Option<String> {
     }
 }
 
-pub async fn search_tracks(query: &str, sess: &Session) -> Result<Vec<Track>, String> {
+/// Полный верхний поиск (tracks + artists с реальным Spotify artist.id + albums + playlists)
+pub async fn search_all(query: &str, sess: &Session) -> Result<SpotifySearchResult, String> {
     match sess {
-        Session::Web(s) => webapi::search_tracks(s, query).await,
-        Session::OAuth(s) => spotify::search_tracks(query, s).await,
+        Session::OAuth(s) => spotify::search_all(query, s).await,
+        Session::Web(s) => {
+            let tracks = tokio::time::timeout(
+                Duration::from_secs(6),
+                webapi::search_tracks(s, query),
+            )
+            .await
+            .map_err(|_| "Таймаут поиска Spotify (6с)".to_string())??;
+
+            // Извлекаем уникальных исполнителей с реальным 22-символьным Spotify artist.id прямо из найденных треков
+            let mut seen = HashSet::new();
+            let mut artists = Vec::new();
+            for t in &tracks {
+                let primary = crate::artist::primary_artist_name(&t.artist);
+                if primary.is_empty() || !crate::artist::is_valid_spotify_id(&t.artist_id) {
+                    continue;
+                }
+                if seen.insert(t.artist_id.clone()) {
+                    artists.push(SpotifyArtistItem {
+                        id: t.artist_id.clone(),
+                        name: primary,
+                        image_url: t.cover_url.clone(),
+                        followers: 0,
+                    });
+                }
+            }
+            eprintln!(
+                "[SpotiRust][Search] Web search_all q=\"{query}\" -> tracks={}, artists_with_id={}",
+                tracks.len(),
+                artists.len()
+            );
+            Ok(SpotifySearchResult {
+                tracks,
+                artists,
+                albums: Vec::new(),
+                playlists: Vec::new(),
+            })
+        }
+    }
+}
+
+/// Получает Spotify artist_id по имени (через `/v1/search?q={name}&type=artist&limit=1` или web-поиск)
+pub async fn search_artist_id(name: &str, sess: &Session) -> Option<String> {
+    match sess {
+        Session::OAuth(s) => spotify::search_artist_id(name, s).await,
+        Session::Web(s) => {
+            let Ok(Ok(found)) = tokio::time::timeout(
+                Duration::from_secs(6),
+                webapi::search_tracks(s, name),
+            )
+            .await
+            else {
+                eprintln!("[SpotiRust][Artist] Web search_artist_id timeout/err for \"{name}\"");
+                return None;
+            };
+            let clean_lc = name.trim().to_lowercase();
+            let id = found
+                .iter()
+                .find(|t| {
+                    crate::artist::is_valid_spotify_id(&t.artist_id)
+                        && crate::artist::primary_artist_name(&t.artist).to_lowercase() == clean_lc
+                })
+                .or_else(|| {
+                    found
+                        .iter()
+                        .find(|t| crate::artist::is_valid_spotify_id(&t.artist_id))
+                })
+                .map(|t| t.artist_id.clone());
+            eprintln!(
+                "[SpotiRust][Artist] Web search_artist_id name=\"{name}\" -> id={:?}",
+                id
+            );
+            id
+        }
     }
 }
 
