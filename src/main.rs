@@ -61,7 +61,7 @@ fn App() -> Element {
     let cfg_repo = initial_cfg.update_repo.clone();
     let cfg_auto = initial_cfg.auto_check_updates;
 
-    let state = use_context_provider(|| AppState {
+    let state = AppState {
         nav_history: use_signal(|| vec![Page::Home]),
         nav_pos: use_signal(|| 0usize),
 
@@ -135,7 +135,8 @@ fn App() -> Element {
             String::from("Нажми «Войти» справа сверху, чтобы подключить свою медиатеку Spotify")
         }),
         is_err: use_signal(|| false),
-    });
+    };
+    use_context_provider(|| state);
 
     // Инициализация двухдекового моста window.__spDeck + восстановление сессии + автообновление
     use_effect(move || {
