@@ -108,6 +108,24 @@ pub async fn check_for_updates(repo_raw: &str) -> Result<Option<UpdateInfo>, Str
         .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let repo_url = format!("https://api.github.com/repos/{repo}");
+        if let Ok(r_resp) = client
+            .get(&repo_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if r_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(format!(
+                    "Репозиторий {repo} приватный (Private) или не найден. Сделай его Public на GitHub (Settings → Danger Zone → Change visibility), чтобы лаунчер мог скачивать обновления."
+                ));
+            }
+            if r_resp.status().is_success() {
+                return Err(format!(
+                    "В репозитории {repo} пока нет опубликованных релизов (дождись окончания сборки во вкладке Actions на GitHub)."
+                ));
+            }
+        }
         return Ok(None);
     }
     if !resp.status().is_success() {
