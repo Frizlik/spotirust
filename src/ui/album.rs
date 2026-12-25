@@ -11,7 +11,14 @@ pub fn AlbumView() -> Element {
     let is_playing = *state.is_playing.read();
 
     rsx! {
-        div { class: "center-scroll",
+        div {
+            id: "alb-scroll-host",
+            class: "center-scroll",
+            onscroll: move |_| {
+                let _ = document::eval(
+                    "const h=document.getElementById('alb-scroll-host');const t=document.getElementById('alb-table-head');if(h&&t){t.classList.toggle('stuck',h.scrollTop>260);}",
+                );
+            },
             if is_loading {
                 div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;", "Загружаю альбом..." }
             } else {
@@ -91,7 +98,7 @@ pub fn AlbumView() -> Element {
                             }
 
                             // Шапка таблицы альбома (без дублирующихся мини-обложек!)
-                            div { class: "track-table-head album-mode",
+                            div { id: "alb-table-head", class: "track-table-head album-mode",
                                 div { style: "text-align:center;", "#" }
                                 div { "Название" }
                                 div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
@@ -143,6 +150,7 @@ pub fn AlbumView() -> Element {
                                             div { class: "track-actions-cell",
                                                 button {
                                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
+                                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         state.toggle_like(tr_like.clone());

@@ -213,7 +213,7 @@ window.__spDeck = window.__spDeck || (function() {
             const s = document.getElementById('pb-scrub');
             const c = document.getElementById('pb-cur');
             const durEl = document.getElementById('pb-dur');
-            if (s && d.duration > 0) s.value = pct;
+            if (s && d.duration > 0) { s.value = pct; s.style.setProperty('--pct', pct + '%'); }
             if (c) c.textContent = curStr;
             if (durEl && d.duration > 0) durEl.textContent = durStr;
 
@@ -221,7 +221,7 @@ window.__spDeck = window.__spDeck || (function() {
             const mc = document.getElementById('mob-cur');
             const md = document.getElementById('mob-dur');
             const mf = document.getElementById('mob-mini-fill');
-            if (ms && d.duration > 0) ms.value = pct;
+            if (ms && d.duration > 0) { ms.value = pct; ms.style.setProperty('--pct', pct + '%'); }
             if (mc) mc.textContent = curStr;
             if (md && d.duration > 0) md.textContent = durStr;
             if (mf) mf.style.width = pct + '%';
@@ -251,9 +251,11 @@ window.__spDeck = window.__spDeck || (function() {
         playNow(ids) {
             lastActiveLyricIdx = -1;
             const s = document.getElementById('pb-scrub');
+            const ms = document.getElementById('mob-scrub');
             const c = document.getElementById('pb-cur');
             const mf = document.getElementById('mob-mini-fill');
-            if (s) s.value = 0;
+            if (s) { s.value = 0; s.style.setProperty('--pct', '0%'); }
+            if (ms) { ms.value = 0; ms.style.setProperty('--pct', '0%'); }
             if (c) c.textContent = '0:00';
             if (mf) mf.style.width = '0%';
             send({ cmd: 'playNow', ids });
@@ -496,7 +498,7 @@ window.__spDeck = window.__spDeck || (function() {
                                     context_menu.set(None);
                                     state.start_radio_for_track(tr_rad.clone());
                                 },
-                                "Перейти к радио по треку"
+                                "К радио по треку"
                             }
                             div { class: "menu-sep" }
                             button {
@@ -505,7 +507,7 @@ window.__spDeck = window.__spDeck || (function() {
                                     context_menu.set(None);
                                     state.open_artist(tr_art.clone(), tr_aid.clone());
                                 },
-                                "Перейти к исполнителю"
+                                "К исполнителю"
                             }
                             button {
                                 class: "menu-item",
@@ -513,7 +515,7 @@ window.__spDeck = window.__spDeck || (function() {
                                     context_menu.set(None);
                                     state.open_album_for_track(tr_alb.clone());
                                 },
-                                "Перейти к альбому"
+                                "К альбому"
                             }
                             div { class: "menu-sep" }
                             button {
@@ -522,7 +524,7 @@ window.__spDeck = window.__spDeck || (function() {
                                     context_menu.set(None);
                                     state.toggle_like(tr_like.clone());
                                 },
-                                if liked { "Удалить из любимых" } else { "Добавить в любимые" }
+                                if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" }
                             }
                         }
                     }

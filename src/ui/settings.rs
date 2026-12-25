@@ -15,6 +15,7 @@ pub fn SettingsView() -> Element {
     let mut user_name = state.user_name;
 
     let cf = *state.crossfade_secs.read();
+    let cf_pct = (cf * 100) / 12;
     let gapless = *state.gapless_enabled.read();
     let wave = *autoplay_wave.read();
     let logged_in = token.read().is_some();
@@ -34,14 +35,14 @@ pub fn SettingsView() -> Element {
 
                     div { class: "settings-row",
                         div {
-                            div { class: "settings-label", "Плавный переход (Crossfade): {cf} с" }
+                            div { class: "settings-label", "Плавный переход между треками: {cf} с" }
                             div { class: "settings-desc", "Плавное наложение конца текущего трека на начало следующего (0–12 сек)." }
                         }
                         div { style: "display:flex;align-items:center;gap:10px;",
                             span { style: "font-size:12px;color:#b3b3b3;", "0с" }
                             input {
                                 class: "sp-range",
-                                style: "width:160px;",
+                                style: "width:160px;--pct:{cf_pct}%;",
                                 r#type: "range",
                                 min: "0",
                                 max: "12",
@@ -58,7 +59,7 @@ pub fn SettingsView() -> Element {
 
                     div { class: "settings-row",
                         div {
-                            div { class: "settings-label", "Воспроизведение без пауз (Gapless)" }
+                            div { class: "settings-label", "Без пауз" }
                             div { class: "settings-desc", "Фоновая предзагрузка следующего трека на вторую деку для мгновенного перехода." }
                         }
                         button {

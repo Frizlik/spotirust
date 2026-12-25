@@ -55,7 +55,14 @@ pub fn PlaylistView() -> Element {
     }
 
     rsx! {
-        div { class: "center-scroll",
+        div {
+            id: "pl-scroll-host",
+            class: "center-scroll",
+            onscroll: move |_| {
+                let _ = document::eval(
+                    "const h=document.getElementById('pl-scroll-host');const t=document.getElementById('pl-table-head');if(h&&t){t.classList.toggle('stuck',h.scrollTop>270);}",
+                );
+            },
             // HERO-ШАПКА С ДИНАМИЧЕСКИМ ГРАДИЕНТОМ
             div {
                 class: "pl-hero",
@@ -136,11 +143,11 @@ pub fn PlaylistView() -> Element {
             }
 
             // ШАПКА ТАБЛИЦЫ ТРЕКОВ
-            div { class: "track-table-head",
+            div { id: "pl-table-head", class: "track-table-head",
                 div { style: "text-align:center;", "#" }
                 div { "Название" }
                 div { "Альбом" }
-                div { "Добавлен" }
+                div { "Дата добавления" }
                 div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
             }
 
@@ -199,7 +206,7 @@ pub fn PlaylistView() -> Element {
                             div { class: "track-actions-cell",
                                 button {
                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
-                                    title: if liked { "Убрать из любимых" } else { "Добавить в любимые" },
+                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                     onclick: move |ev| {
                                         ev.stop_propagation();
                                         state.toggle_like(tr_like.clone());

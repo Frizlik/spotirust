@@ -52,20 +52,25 @@ pub fn Sidebar() -> Element {
 
     rsx! {
         div { class: if is_collapsed { "left-col collapsed" } else { "left-col" },
-            div { class: "left-header",
-                button {
-                    class: "left-title-btn",
-                    title: if is_collapsed { "Развернуть медиатеку" } else { "Свернуть медиатеку" },
-                    onclick: move |_| {
-                        let c = *collapsed.read();
-                        collapsed.set(!c);
-                    },
-                    LibraryIcon { size: 22, filled: !is_collapsed }
-                    if !is_collapsed {
+            div {
+                class: "left-header",
+                style: if is_collapsed { "justify-content:center;padding:14px 8px 10px;" } else { "" },
+                if is_collapsed {
+                    button {
+                        class: "icon-btn",
+                        style: "padding:10px;",
+                        title: "Развернуть медиатеку",
+                        onclick: move |_| collapsed.set(false),
+                        CollapseIcon { size: 16, collapsed: true }
+                    }
+                } else {
+                    button {
+                        class: "left-title-btn",
+                        title: "Свернуть медиатеку",
+                        onclick: move |_| collapsed.set(true),
+                        LibraryIcon { size: 22, filled: true }
                         span { "Моя медиатека" }
                     }
-                }
-                if !is_collapsed {
                     div { style: "display:flex;align-items:center;gap:2px;",
                         button {
                             class: "icon-btn",
@@ -81,9 +86,9 @@ pub fn Sidebar() -> Element {
                         }
                         button {
                             class: "icon-btn",
-                            title: "Свернуть панель",
+                            title: "Свернуть медиатеку",
                             onclick: move |_| collapsed.set(true),
-                            CollapseIcon { size: 18, collapsed: false }
+                            CollapseIcon { size: 16, collapsed: false }
                         }
                     }
                 }

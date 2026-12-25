@@ -235,7 +235,9 @@ pub fn MobileChrome() -> Element {
                                     value: "0",
                                     oninput: move |e| {
                                         let val = e.value();
-                                        let _ = document::eval(&format!("window.__spDeck?.seek({val})"));
+                                        let _ = document::eval(&format!(
+                                            "const el=document.getElementById('mob-scrub');if(el)el.style.setProperty('--pct','{val}%');window.__spDeck?.seek({val})"
+                                        ));
                                     }
                                 }
                                 div { style: "display:flex;justify-content:space-between;font-size:12px;color:#b3b3b3;",

@@ -15,6 +15,7 @@ pub fn PlayerBar() -> Element {
     let cf = *state.crossfade_secs.read();
     let vol = *state.volume_pct.read();
     let muted = *state.is_muted.read();
+    let display_vol = if muted { 0 } else { vol };
     let cur_page = state.current_page();
     let rp_open = *right_open.read();
     let rp_view = *right_view.read();
@@ -60,7 +61,7 @@ pub fn PlayerBar() -> Element {
                             }
                             button {
                                 class: if liked { "icon-btn on" } else { "icon-btn" },
-                                title: if liked { "Убрать из любимых" } else { "Добавить в любимые" },
+                                title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                 onclick: move |_| state.toggle_like(tr_like.clone()),
                                 HeartIcon { size: 17, filled: liked }
                             }
@@ -147,7 +148,9 @@ pub fn PlayerBar() -> Element {
                         value: "0",
                         oninput: move |e| {
                             let val = e.value();
-                            let _ = document::eval(&format!("window.__spDeck?.seek({val})"));
+                            let _ = document::eval(&format!(
+                                "const el=document.getElementById('pb-scrub');if(el)el.style.setProperty('--pct', '{val}%'); window.__spDeck?.seek({val})"
+                            ));
                         }
                     }
                     span { id: "pb-dur", "{dur_text}" }
@@ -158,7 +161,7 @@ pub fn PlayerBar() -> Element {
             div { class: "pb-right",
                 button {
                     class: if rp_open && rp_view == RightView::NowPlaying { "ctrl-btn on" } else { "ctrl-btn" },
-                    title: "Экран «Сейчас играет»",
+                    title: "Сейчас играет",
                     onclick: move |_| {
                         if rp_open && rp_view == RightView::NowPlaying {
                             right_open.set(false);
@@ -167,12 +170,12 @@ pub fn PlayerBar() -> Element {
                             right_open.set(true);
                         }
                     },
-                    NowPlayingPanelIcon { size: 17 }
+                    NowPlayingPanelIcon { size: 16, filled: rp_open && rp_view == RightView::NowPlaying }
                 }
 
                 button {
                     class: if cur_page == Page::Lyrics { "ctrl-btn on" } else { "ctrl-btn" },
-                    title: "Текст песни",
+                    title: "Текст",
                     onclick: move |_| {
                         if cur_page == Page::Lyrics {
                             state.go_back();
@@ -185,7 +188,7 @@ pub fn PlayerBar() -> Element {
 
                 button {
                     class: if rp_open && rp_view == RightView::UpNext { "ctrl-btn on" } else { "ctrl-btn" },
-                    title: "Очередь воспроизведения",
+                    title: "Очередь",
                     onclick: move |_| {
                         if rp_open && rp_view == RightView::UpNext {
                             right_open.set(false);
@@ -199,7 +202,7 @@ pub fn PlayerBar() -> Element {
 
                 button {
                     class: if cf > 0 { "cf-badge on" } else { "cf-badge" },
-                    title: "Плавный переход (Crossfade) между треками",
+                    title: "Плавный переход между треками",
                     onclick: move |_| {
                         let next_cf = match cf {
                             0 => 3,
@@ -225,7 +228,8 @@ pub fn PlayerBar() -> Element {
                     r#type: "range",
                     min: "0",
                     max: "100",
-                    value: if muted { "0" } else { "{vol}" },
+                    value: "{display_vol}",
+                    style: "--pct:{display_vol}%;",
                     oninput: move |e| {
                         if let Ok(v) = e.value().parse::<u32>() {
                             state.set_volume(v);

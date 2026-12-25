@@ -11,6 +11,16 @@ pub fn RightPanel() -> Element {
 
     let is_open = *right_open.read();
     let cur_view = *right_view.read();
+    let queue_title = state.queue_title.read().clone();
+    let heading_text = if cur_view == RightView::NowPlaying {
+        if queue_title.is_empty() {
+            "Сейчас играет".to_string()
+        } else {
+            queue_title
+        }
+    } else {
+        "Очередь".to_string()
+    };
     let queue_snapshot = state.queue.read().clone();
     let cur_idx = state.current_idx.read().unwrap_or(0);
     let upcoming: Vec<(usize, crate::spotify::Track)> = queue_snapshot
@@ -24,13 +34,7 @@ pub fn RightPanel() -> Element {
     rsx! {
         div { class: if is_open { "right-col open" } else { "right-col" },
             div { class: "right-top",
-                div { class: "right-heading",
-                    if cur_view == RightView::NowPlaying {
-                        "{state.queue_title}"
-                    } else {
-                        "Очередь воспроизведения"
-                    }
-                }
+                div { class: "right-heading", "{heading_text}" }
                 div { style: "display:flex;align-items:center;gap:4px;",
                     button {
                         class: "pill",
@@ -43,11 +47,11 @@ pub fn RightPanel() -> Element {
                             };
                             right_view.set(next);
                         },
-                        if cur_view == RightView::NowPlaying { "Очередь" } else { "Сейчас" }
+                        if cur_view == RightView::NowPlaying { "Очередь" } else { "Сейчас играет" }
                     }
                     button {
                         class: "icon-btn",
-                        title: "Скрыть панель",
+                        title: "Закрыть",
                         onclick: move |_| right_open.set(false),
                         CloseIcon { size: 16 }
                     }
@@ -127,7 +131,7 @@ pub fn RightPanel() -> Element {
                                 }
                                 button {
                                     class: if liked { "icon-btn on" } else { "icon-btn" },
-                                    title: if liked { "Убрать из любимых" } else { "Добавить в любимые" },
+                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                     onclick: move |_| state.toggle_like(tr_like.clone()),
                                     HeartIcon { size: 20, filled: liked }
                                 }
@@ -138,7 +142,7 @@ pub fn RightPanel() -> Element {
                                 class: "lyrics-card-mini",
                                 onclick: move |_| state.navigate(Page::Lyrics),
                                 div { style: "display:flex;justify-content:space-between;align-items:center;",
-                                    span { style: "font-size:13px;font-weight:800;", "Предпросмотр текста" }
+                                    span { style: "font-size:13px;font-weight:800;", "Текст" }
                                     LyricsIcon { size: 15 }
                                 }
                                 if *state.lyrics_loading.read() {
@@ -184,7 +188,7 @@ pub fn RightPanel() -> Element {
                                         button {
                                             class: "show-all",
                                             onclick: move |_| right_view.set(RightView::UpNext),
-                                            "Открыть очередь"
+                                            "Показать все"
                                         }
                                     }
                                     div {

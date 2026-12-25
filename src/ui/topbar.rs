@@ -20,6 +20,7 @@ pub fn Topbar() -> Element {
     let can_fwd = state.can_go_forward();
     let has_query = !search_query.read().is_empty();
     let is_logged_in = token.read().is_some();
+    let has_new_releases = !state.new_releases.read().is_empty();
     let avatar_letter = user_name
         .read()
         .as_ref()
@@ -119,9 +120,9 @@ pub fn Topbar() -> Element {
 
                 button {
                     class: "icon-btn",
-                    title: "Новые релизы",
+                    title: "Что нового",
                     onclick: move |_| state.run_search("Новые релизы".into()),
-                    BellIcon { size: 19 }
+                    BellIcon { size: 17, has_dot: has_new_releases }
                 }
 
                 if !is_logged_in {
@@ -155,7 +156,7 @@ pub fn Topbar() -> Element {
                                 show_profile_menu.set(false);
                                 state.open_liked(false);
                             },
-                            span { "Профиль и любимые" }
+                            span { "Профиль" }
                         }
                         button {
                             class: "menu-item",
@@ -172,7 +173,7 @@ pub fn Topbar() -> Element {
                                 show_profile_menu.set(false);
                                 show_login_modal.set(true);
                             },
-                            span { "Подключить / сменить аккаунт" }
+                            span { "Подключить аккаунт" }
                         }
                         button {
                             class: "menu-item",
@@ -180,7 +181,7 @@ pub fn Topbar() -> Element {
                                 show_profile_menu.set(false);
                                 show_update_modal.set(true);
                             },
-                            span { "Обновления лаунчера" }
+                            span { "Обновления" }
                         }
                         div { class: "menu-sep" }
                         button {

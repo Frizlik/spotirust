@@ -241,7 +241,7 @@ pub fn ArtistView() -> Element {
 
                                 button {
                                     class: "icon-btn",
-                                    title: "Ещё",
+                                    title: "Еще",
                                     onclick: move |_| {
                                         let cur = *show_artist_menu.read();
                                         show_artist_menu.set(!cur);
@@ -340,6 +340,7 @@ pub fn ArtistView() -> Element {
                                             div { class: "track-actions-cell",
                                                 button {
                                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
+                                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         state.toggle_like(tr_like.clone());
@@ -369,7 +370,7 @@ pub fn ArtistView() -> Element {
                                             let cur = *show_all_top.read();
                                             show_all_top.set(!cur);
                                         },
-                                        if expand_top { "Свернуть" } else { "Ещё" }
+                                        if expand_top { "Свернуть" } else { "Еще" }
                                     }
                                 }
                             }
