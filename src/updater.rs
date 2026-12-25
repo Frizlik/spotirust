@@ -1,4 +1,5 @@
-use serde::Deserialize;
+use regex::Regex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -13,20 +14,10 @@ pub struct UpdateInfo {
     pub asset_name: String,
 }
 
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    #[serde(default)]
-    body: Option<String>,
-    html_url: String,
-    #[serde(default)]
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GithubAsset {
+#[derive(Clone, Debug, PartialEq)]
+struct ReleaseAsset {
     name: String,
-    browser_download_url: String,
+    download_url: String,
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -67,7 +58,40 @@ fn normalize_repo(raw: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let raw_tag = after.split(['?', '#', '/']).next()?.trim();
+    if raw_tag.is_empty() {
+        return None;
+    }
+    urlencoding::decode(raw_tag)
+        .ok()
+        .map(|s| s.into_owned())
+        .or_else(|| Some(raw_tag.to_string()))
+}
+
+fn parse_expanded_assets(html: &str) -> Vec<ReleaseAsset> {
+    static RE_ASSET: OnceLock<Regex> = OnceLock::new();
+    let re = RE_ASSET.get_or_init(|| {
+        Regex::new(r#"href="(/[^"]+/releases/download/[^"/]+/([^"?#]+))""#).unwrap()
+    });
+    let mut out = Vec::new();
+    for cap in re.captures_iter(html) {
+        let path = &cap[1];
+        let raw_name = &cap[2];
+        let name = urlencoding::decode(raw_name)
+            .ok()
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| raw_name.to_string());
+        let download_url = format!("https://github.com{path}");
+        if !out.iter().any(|a: &ReleaseAsset| a.name == name) {
+            out.push(ReleaseAsset { name, download_url });
+        }
+    }
+    out
+}
+
+fn pick_platform_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     #[cfg(target_os = "android")]
     {
         assets
@@ -86,70 +110,92 @@ fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     }
 }
 
-/// Проверяет GitHub Releases на наличие новой версии приложения
+/// Проверяет GitHub Releases на наличие новой версии приложения напрямую через github.com
+/// (без api.github.com, поэтому не упирается в 403 API rate limit на общих VPN IP!).
 pub async fn check_for_updates(repo_raw: &str) -> Result<Option<UpdateInfo>, String> {
     let Some(repo) = normalize_repo(repo_raw) else {
-        return Err("Укажи репозиторий обновлений в формате owner/repo (например user/spotirust).".into());
+        return Err(
+            "Укажи репозиторий обновлений в формате owner/repo (например Frizlik/spotirust)."
+                .into(),
+        );
     };
 
     let client = reqwest::Client::builder()
         .user_agent(format!("SpotiRust/{CURRENT_VERSION}"))
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
 
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
     let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
+        .get(&latest_url)
+        .header("Accept", "text/html,application/xhtml+xml")
         .send()
         .await
         .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let repo_url = format!("https://api.github.com/repos/{repo}");
-        if let Ok(r_resp) = client
-            .get(&repo_url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-        {
-            if r_resp.status() == reqwest::StatusCode::NOT_FOUND {
-                return Err(format!(
-                    "Репозиторий {repo} приватный (Private) или не найден. Сделай его Public на GitHub (Settings → Danger Zone → Change visibility), чтобы лаунчер мог скачивать обновления."
-                ));
-            }
-            if r_resp.status().is_success() {
-                return Err(format!(
-                    "В репозитории {repo} пока нет опубликованных релизов (дождись окончания сборки во вкладке Actions на GitHub)."
-                ));
-            }
-        }
-        return Ok(None);
+        return Err(format!(
+            "Репозиторий {repo} приватный (Private) или не найден. Сделай его Public на GitHub (Settings → Danger Zone → Change visibility)."
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("GitHub Releases вернул {}", resp.status()));
     }
 
-    let rel: GithubRelease = resp
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора релиза: {e}"))?;
+    let final_url = resp.url().as_str().to_string();
+    let Some(tag) = extract_tag_from_release_url(&final_url) else {
+        return Err(format!(
+            "В репозитории {repo} пока нет опубликованных релизов (дождись окончания сборки во вкладке Actions на GitHub)."
+        ));
+    };
 
-    if !is_newer_version(&rel.tag_name, CURRENT_VERSION) {
+    if !is_newer_version(&tag, CURRENT_VERSION) {
         return Ok(None);
     }
 
-    let (download_url, asset_name) = match pick_platform_asset(&rel.assets) {
-        Some(a) => (a.browser_download_url.clone(), a.name.clone()),
-        None => (rel.html_url.clone(), String::new()),
+    // Загружаем список файлов релиза напрямую с github.com (без api.github.com)
+    let assets_url = format!(
+        "https://github.com/{repo}/releases/expanded_assets/{}",
+        urlencoding::encode(&tag)
+    );
+    let assets = match client
+        .get(&assets_url)
+        .header("Accept", "text/html")
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .map(|h| parse_expanded_assets(&h))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let (download_url, asset_name) = match pick_platform_asset(&assets) {
+        Some(a) => (a.download_url.clone(), a.name.clone()),
+        None => {
+            #[cfg(target_os = "android")]
+            let fallback_name = "Spotify-Android16-Signed.apk";
+            #[cfg(not(target_os = "android"))]
+            let fallback_name = "Spotify-PC-Setup.exe";
+            (
+                format!(
+                    "https://github.com/{repo}/releases/download/{}/{fallback_name}",
+                    urlencoding::encode(&tag)
+                ),
+                fallback_name.to_string(),
+            )
+        }
     };
 
     Ok(Some(UpdateInfo {
-        version: rel.tag_name.trim_start_matches('v').to_string(),
-        release_notes: rel.body.unwrap_or_default(),
-        html_url: rel.html_url,
+        version: tag.trim_start_matches('v').trim_start_matches('V').to_string(),
+        release_notes: format!("Доступен релиз {tag} на GitHub ({repo})."),
+        html_url: final_url,
         download_url,
         asset_name,
     }))
@@ -168,7 +214,9 @@ where
 
     if !info.asset_name.to_lowercase().ends_with(".exe") {
         let _ = webbrowser::open(&info.html_url);
-        return Err("В релизе не найден .exe-установщик — открыта страница релиза в браузере.".into());
+        return Err(
+            "В релизе не найден .exe-установщик — открыта страница релиза в браузере.".into(),
+        );
     }
 
     let client = reqwest::Client::builder()
@@ -241,27 +289,50 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, normalize_repo};
+    use super::{
+        extract_tag_from_release_url, is_newer_version, normalize_repo, parse_expanded_assets,
+    };
 
     #[test]
     fn compares_semver_versions_correctly() {
-        assert!(is_newer_version("v1.13.0", "1.12.0"));
+        assert!(is_newer_version("v1.13.1", "1.13.0"));
         assert!(is_newer_version("1.12.1", "1.12.0"));
         assert!(is_newer_version("2.0.0", "1.99.9"));
-        assert!(!is_newer_version("v1.12.0", "1.12.0"));
+        assert!(!is_newer_version("v1.13.0", "1.13.0"));
         assert!(!is_newer_version("1.11.9", "1.12.0"));
     }
 
     #[test]
     fn normalizes_github_repo_inputs() {
         assert_eq!(
-            normalize_repo("https://github.com/user/spotirust.git"),
-            Some("user/spotirust".into())
+            normalize_repo("https://github.com/Frizlik/spotirust.git"),
+            Some("Frizlik/spotirust".into())
         );
         assert_eq!(
-            normalize_repo("user/spotirust/"),
-            Some("user/spotirust".into())
+            normalize_repo("Frizlik/spotirust/"),
+            Some("Frizlik/spotirust".into())
         );
         assert_eq!(normalize_repo("invalid"), None);
+    }
+
+    #[test]
+    fn extracts_tag_and_assets_without_api_github_com() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/Frizlik/spotirust/releases/tag/v1.13.1"),
+            Some("v1.13.1".into())
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/Frizlik/spotirust/releases"),
+            None
+        );
+
+        let html = r#"<a href="/Frizlik/spotirust/releases/download/v1.13.1/Spotify-PC-Setup.exe">Setup</a><a href="/Frizlik/spotirust/releases/download/v1.13.1/Spotify-Android16-Signed.apk">APK</a>"#;
+        let assets = parse_expanded_assets(html);
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "Spotify-PC-Setup.exe");
+        assert_eq!(
+            assets[0].download_url,
+            "https://github.com/Frizlik/spotirust/releases/download/v1.13.1/Spotify-PC-Setup.exe"
+        );
     }
 }

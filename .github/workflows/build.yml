@@ -15,7 +15,10 @@ jobs:
     name: Windows PC Setup (.exe)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-binstall
       - run: cargo binstall dioxus-cli@0.6.3 --no-confirm
@@ -36,7 +39,9 @@ jobs:
     name: Android 16 ARM64 (.apk)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
