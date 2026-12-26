@@ -295,11 +295,17 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
 .imm-stage { position: relative; flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; border-radius: 8px; }
 .imm-bg-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.42; filter: saturate(1.1) blur(1px); pointer-events: none; z-index: 0; }
 .imm-bg-scrim { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10, 9, 12, 0.45) 0%, rgba(10, 9, 12, 0.72) 100%); pointer-events: none; z-index: 0; }
-.imm-viz-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; transition: opacity 0.25s var(--encore-productive); }
-.imm-viz-canvas.dim { opacity: 0.35; }
+.imm-viz-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; transition: opacity 0.28s var(--encore-productive); }
+.imm-viz-canvas.with-clip { opacity: 0.16; }
+.imm-viz-canvas.dim { opacity: 0.12; }
+.imm-viz-canvas.hidden { opacity: 0; }
 
 .imm-topbar { position: relative; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; flex-shrink: 0; }
 .imm-top-left, .imm-top-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.imm-viz-ctrl { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 9999px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(20, 18, 22, 0.56); backdrop-filter: blur(12px); color: rgba(255, 255, 255, 0.82); }
+.imm-viz-label { font-size: 11px; font-weight: 700; color: rgba(255, 255, 255, 0.72); white-space: nowrap; }
+.imm-viz-range { width: 68px; height: 4px; flex: none; }
+.imm-viz-val { font-size: 11px; font-weight: 700; color: #ffffff; min-width: 30px; text-align: right; font-variant-numeric: tabular-nums; }
 .imm-source-tag { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.65); padding: 4px 10px; border-radius: 9999px; background: rgba(255, 255, 255, 0.08); white-space: nowrap; }
 .imm-pill-btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(20, 18, 22, 0.56); backdrop-filter: blur(12px); color: #ffffff; border-radius: 9999px; padding: 6px 14px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: background-color 0.15s var(--encore-productive), transform 0.12s var(--encore-productive); }
 .imm-pill-btn:hover { background: rgba(255, 255, 255, 0.16); transform: scale(1.02); }
@@ -334,7 +340,7 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
 .imm-mini-btn.on { color: #1db954; background: rgba(29, 185, 84, 0.18); }
 
 .imm-scrub-wrap { display: flex; flex-direction: column; gap: 6px; }
-.imm-scrub { width: 100%; height: 4px; }
+.imm-scrub { width: 100%; height: 4px; flex: none; }
 .imm-scrub-wrap:hover .sp-range { --slider-fill: #ffffff; }
 .imm-scrub-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
 .imm-time-row { display: flex; justify-content: space-between; font-size: 11px; color: rgba(255, 255, 255, 0.65); font-variant-numeric: tabular-nums; }
@@ -342,7 +348,10 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
 .imm-play-btn { width: 44px; height: 44px; border-radius: 9999px; background: #ffffff; color: #000000; border: none; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45); transition: transform 0.14s var(--encore-productive), background-color 0.14s var(--encore-productive); }
 .imm-play-btn:hover { transform: scale(1.06); background: #f2f2f2; }
 
-.imm-lyrics-col { overflow-y: auto; padding: 36vh 16px 40vh 4px; min-height: 0; scrollbar-width: thin; }
+.imm-lyrics-col { overflow-y: auto; padding: 36vh 16px 40vh 4px; min-height: 0; }
+.imm-lyrics-col::-webkit-scrollbar { width: 6px; }
+.imm-lyrics-col::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 9999px; }
+.imm-lyrics-col::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.36); }
 .imm-lyrics-list { max-width: 680px; display: flex; flex-direction: column; gap: 18px; }
 .imm-lyric-line { font-size: 27px; font-weight: 800; line-height: 1.32; color: rgba(255, 255, 255, 0.36); cursor: pointer; transition: color 0.2s var(--encore-productive), transform 0.2s var(--encore-productive), text-shadow 0.2s var(--encore-productive); transform-origin: left center; }
 .imm-lyric-line:hover { color: rgba(255, 255, 255, 0.82); }
@@ -486,7 +495,8 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
   .track-album, .track-date, .track-plays { display: none; }
   .lyrics-stage { padding: 24px 18px 90px; }
   .imm-topbar { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
-  .imm-source-tag { display: none; }
+  .imm-source-tag, .imm-viz-label { display: none; }
+  .imm-viz-range { width: 54px; }
   .imm-body { padding: 0 12px 16px; overflow-y: auto; }
   .imm-split { grid-template-columns: 1fr; gap: 18px; align-items: start; }
   .imm-player-card { max-width: none; }

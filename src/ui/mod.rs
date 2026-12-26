@@ -182,6 +182,7 @@ pub struct AppState {
     pub clip_loading: Signal<bool>,
     pub clip_mode_bg: Signal<bool>,
     pub lyrics_tab: Signal<u8>,
+    pub viz_intensity: Signal<u32>,
 
     // Статус-бар
     pub status: Signal<String>,
@@ -1200,19 +1201,29 @@ impl AppState {
         let clamped = pct.min(100);
         v_sig.set(clamped);
         m_sig.set(clamped == 0);
-        let _ = document::eval(&format!("window.__spDeck?.setVolume(({clamped})/100)"));
+        let _ = document::eval(&format!("window.__spDeck?.setVolume({clamped})"));
     }
 
     pub fn toggle_mute(&self) {
         let mut m_sig = self.is_muted;
         let next = !*m_sig.read();
         m_sig.set(next);
-        let v = if next {
-            0.0
-        } else {
-            (*self.volume_pct.read() as f64) / 100.0
-        };
+        let v: u32 = if next { 0 } else { *self.volume_pct.read() };
         let _ = document::eval(&format!("window.__spDeck?.setVolume({v})"));
+    }
+
+    pub fn set_viz_intensity(&self, pct: u32) {
+        let mut viz = self.viz_intensity;
+        let clamped = pct.min(100);
+        viz.set(clamped);
+        let _ = document::eval(&format!("window.__spViz?.setIntensity({clamped})"));
+    }
+
+    pub fn save_viz_intensity(&self) {
+        let val = (*self.viz_intensity.read()).min(100);
+        let mut cfg = auth::load_config();
+        cfg.viz_intensity = val;
+        auth::save_config(&cfg);
     }
 
     pub fn open_track_menu(&self, track: Track, x: f64, y: f64) {

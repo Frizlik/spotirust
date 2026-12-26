@@ -16,6 +16,7 @@ pub fn SettingsView() -> Element {
 
     let cf = *state.crossfade_secs.read();
     let cf_pct = (cf * 100) / 12;
+    let viz_pct = *state.viz_intensity.read();
     let gapless = *state.gapless_enabled.read();
     let wave = *autoplay_wave.read();
     let logged_in = token.read().is_some();
@@ -76,6 +77,31 @@ pub fn SettingsView() -> Element {
                         button {
                             class: if wave { "toggle-switch on" } else { "toggle-switch" },
                             onclick: move |_| autoplay_wave.set(!wave),
+                        }
+                    }
+
+                    div { class: "settings-row",
+                        div {
+                            div { class: "settings-label", "Пульсация визуализатора: {viz_pct}%" }
+                            div { class: "settings-desc", "Яркость орбитальных волн на экране текста (0% — полностью выключено; при клипе на фоне автоматически приглушается)." }
+                        }
+                        div { style: "display:flex;align-items:center;gap:10px;",
+                            span { style: "font-size:12px;color:#b3b3b3;", "0%" }
+                            input {
+                                class: "sp-range",
+                                style: "width:160px;--pct:{viz_pct}%;",
+                                r#type: "range",
+                                min: "0",
+                                max: "100",
+                                value: "{viz_pct}",
+                                oninput: move |e| {
+                                    if let Ok(v) = e.value().parse::<u32>() {
+                                        state.set_viz_intensity(v);
+                                    }
+                                },
+                                onchange: move |_| state.save_viz_intensity(),
+                            }
+                            span { style: "font-size:12px;color:#b3b3b3;", "100%" }
                         }
                     }
                 }

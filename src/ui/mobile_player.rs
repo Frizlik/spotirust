@@ -228,7 +228,7 @@ pub fn MobileChrome() -> Element {
                             div { style: "max-width:360px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:6px;",
                                 input {
                                     id: "mob-scrub",
-                                    class: "sp-range scrub",
+                                    class: "sp-range imm-scrub",
                                     r#type: "range",
                                     min: "0",
                                     max: "100",

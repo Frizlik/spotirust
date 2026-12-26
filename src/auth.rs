@@ -28,10 +28,16 @@ pub struct AppConfig {
     pub update_repo: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_viz_intensity")]
+    pub viz_intensity: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_viz_intensity() -> u32 {
+    75
 }
 
 pub fn app_config_dir() -> PathBuf {
@@ -61,10 +67,12 @@ pub fn load_config() -> AppConfig {
             spotify_client_id: String::new(),
             update_repo: crate::updater::DEFAULT_UPDATE_REPO.to_string(),
             auto_check_updates: true,
+            viz_intensity: default_viz_intensity(),
         });
     if cfg.update_repo.trim().is_empty() {
         cfg.update_repo = crate::updater::DEFAULT_UPDATE_REPO.to_string();
     }
+    cfg.viz_intensity = cfg.viz_intensity.min(100);
     cfg
 }
 

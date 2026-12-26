@@ -60,6 +60,7 @@ fn App() -> Element {
     let cfg_cid = initial_cfg.spotify_client_id.clone();
     let cfg_repo = initial_cfg.update_repo.clone();
     let cfg_auto = initial_cfg.auto_check_updates;
+    let cfg_viz = initial_cfg.viz_intensity.min(100);
 
     let state = AppState {
         nav_history: use_signal(|| vec![Page::Home]),
@@ -90,7 +91,7 @@ fn App() -> Element {
 
         crossfade_secs: use_signal(|| 5u32),
         gapless_enabled: use_signal(|| true),
-        volume_pct: use_signal(|| 85u32),
+        volume_pct: use_signal(|| 100u32),
         is_muted: use_signal(|| false),
         current_track: use_signal(|| Option::<Track>::None),
         current_idx: use_signal(|| Option::<usize>::None),
@@ -139,6 +140,7 @@ fn App() -> Element {
         clip_loading: use_signal(|| false),
         clip_mode_bg: use_signal(|| false),
         lyrics_tab: use_signal(|| 0u8),
+        viz_intensity: use_signal(move || cfg_viz),
 
         status: use_signal(String::new),
         is_err: use_signal(|| false),
@@ -155,7 +157,7 @@ window.__spDeck = window.__spDeck || (function() {
 
     // Чистый двухдековый HTML5 <audio> движок (архитектура Spotube: JioSaavn / yt-dlp / InnerTube / Piped через 127.0.0.1 Range-прокси)
     let activeDeck = 0;
-    let masterVol = 85;
+    let masterVol = 100;
     let crossfadeSec = 5;
     let gaplessEnabled = true;
     let nextAudioReady = false;
@@ -361,6 +363,8 @@ window.__spDeck = window.__spDeck || (function() {
 
         fading = true;
         nextAudioReady = false;
+        ensureAnalyser(nxt, 1 - activeDeck);
+        resumeAnalyser();
         nxt.volume = 0;
         const pr = nxt.play();
         if (pr && typeof pr.catch === 'function') pr.catch(() => {});
@@ -394,6 +398,10 @@ window.__spDeck = window.__spDeck || (function() {
             const el = getAudio(idx);
             el.addEventListener('playing', () => {
                 if (idx !== activeDeck) return;
+                resumeAnalyser();
+                if (!fading) {
+                    el.volume = Math.max(0, Math.min(1, masterVol / 100));
+                }
                 triggerState(true);
             });
             el.addEventListener('pause', () => {
@@ -425,6 +433,8 @@ window.__spDeck = window.__spDeck || (function() {
                         nextAudioReady = false;
                         resetAudioDeck(activeDeck);
                         activeDeck = nxtIdx;
+                        ensureAnalyser(nxt, activeDeck);
+                        resumeAnalyser();
                         nxt.volume = Math.max(0, Math.min(1, masterVol / 100));
                         const pr = nxt.play();
                         if (pr && typeof pr.catch === 'function') pr.catch(() => {});
@@ -593,6 +603,8 @@ window.__spDeck = window.__spDeck || (function() {
 window.__spViz = window.__spViz || (function() {
     let rafId = null;
     let accent = '#c94c5b';
+    let intensity = 75;
+    let bgClipActive = false;
     let t = 0;
     let particles = [];
     for (let i = 0; i < 70; i++) {
@@ -615,6 +627,16 @@ window.__spViz = window.__spViz || (function() {
         return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
     }
 
+    function clearCanvas() {
+        const canvas = document.getElementById('sp-viz-canvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+    }
+
     function frame() {
         const canvas = document.getElementById('sp-viz-canvas');
         if (!canvas) {
@@ -634,14 +656,22 @@ window.__spViz = window.__spViz || (function() {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, w, h);
 
+        const rawScale = Math.max(0, Math.min(1, intensity / 100));
+        if (rawScale <= 0.005) {
+            rafId = null;
+            return;
+        }
+        const eff = rawScale * (bgClipActive ? 0.55 : 1.0);
+        const ampScale = 0.45 + 0.55 * eff;
+
         const data = (window.__spDeck && window.__spDeck.getAnalyserData)
             ? window.__spDeck.getAnalyserData()
             : { active: false, bass: 0, mid: 0, high: 0 };
 
-        t += 0.016 + (data.active ? data.bass * 0.018 : 0);
-        const bass = data.active ? data.bass : 0.12 + 0.05 * Math.sin(t * 1.1);
-        const mid = data.active ? data.mid : 0.08 + 0.04 * Math.cos(t * 0.9);
-        const high = data.active ? data.high : 0.06 + 0.03 * Math.sin(t * 1.7);
+        t += 0.016 + (data.active ? data.bass * 0.018 * ampScale : 0);
+        const bass = (data.active ? data.bass : 0.12 + 0.05 * Math.sin(t * 1.1)) * ampScale;
+        const mid = (data.active ? data.mid : 0.08 + 0.04 * Math.cos(t * 0.9)) * ampScale;
+        const high = (data.active ? data.high : 0.06 + 0.03 * Math.sin(t * 1.7)) * ampScale;
 
         const [cr, cg, cb] = hexToRgb(accent);
         const cx = w * 0.62;
@@ -650,21 +680,21 @@ window.__spViz = window.__spViz || (function() {
 
         // Мягкое радиальное свечение за орбитальным кольцом
         const glow = ctx.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, baseR * 2.15);
-        glow.addColorStop(0, `rgba(${Math.min(255, cr + 40)}, ${Math.min(255, cg + 35)}, ${Math.min(255, cb + 45)}, ${0.20 + bass * 0.16})`);
-        glow.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${0.09 + mid * 0.08})`);
+        glow.addColorStop(0, `rgba(${Math.min(255, cr + 40)}, ${Math.min(255, cg + 35)}, ${Math.min(255, cb + 45)}, ${(0.20 + bass * 0.16) * eff})`);
+        glow.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${(0.09 + mid * 0.08) * eff})`);
         glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = glow;
         ctx.fillRect(0, 0, w, h);
 
-        // 5 реактивных гармонических орбитальных волн (как в примере)
+        // 5 реактивных гармонических орбитальных волн (интенсивность настраивается ползунком)
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         const rings = 5;
         const segs = 120;
         for (let rIdx = 0; rIdx < rings; rIdx++) {
             const p = rIdx / (rings - 1);
-            const alpha = 0.22 + (1 - p) * 0.34 + bass * 0.18;
-            const width = 1.1 + (rIdx % 2 === 0 ? 1.2 : 0.5) + bass * 0.9;
+            const alpha = (0.22 + (1 - p) * 0.34 + bass * 0.18) * eff;
+            const width = 1.0 + (rIdx % 2 === 0 ? 1.1 : 0.45) + bass * 0.85;
             const rBase = baseR * (0.78 + p * 0.42);
             const freq1 = 3 + (rIdx % 3);
             const freq2 = 5 + rIdx;
@@ -675,8 +705,8 @@ window.__spViz = window.__spViz || (function() {
             ctx.beginPath();
             for (let i = 0; i <= segs; i++) {
                 const a = (i / segs) * Math.PI * 2;
-                const w1 = Math.sin(a * freq1 + t * (0.9 + rIdx * 0.18)) * (14 + bass * 42);
-                const w2 = Math.cos(a * freq2 - t * (1.25 - rIdx * 0.12)) * (9 + mid * 30);
+                const w1 = Math.sin(a * freq1 + t * (0.9 + rIdx * 0.18)) * (12 * ampScale + bass * 42);
+                const w2 = Math.cos(a * freq2 - t * (1.25 - rIdx * 0.12)) * (8 * ampScale + mid * 30);
                 const w3 = Math.sin(a * 9 + t * 2.1 + rIdx) * (high * 18);
                 const rad = rBase + w1 + w2 + w3;
                 const x = cx + Math.cos(a) * rad * 1.16;
@@ -699,7 +729,7 @@ window.__spViz = window.__spViz || (function() {
             if (pt.x > 1.02) pt.x = -0.02;
             if (pt.y < -0.02) pt.y = 1.02;
             const twinkle = 0.65 + 0.35 * Math.sin(t * 2.4 + pt.phase);
-            ctx.fillStyle = `rgba(${Math.min(255, cr + 90)}, ${Math.min(255, cg + 75)}, ${Math.min(255, cb + 85)}, ${pt.a * twinkle})`;
+            ctx.fillStyle = `rgba(${Math.min(255, cr + 90)}, ${Math.min(255, cg + 75)}, ${Math.min(255, cb + 85)}, ${pt.a * twinkle * eff})`;
             ctx.beginPath();
             ctx.arc(pt.x * w, pt.y * h, pt.r * (1 + bass * 0.55), 0, Math.PI * 2);
             ctx.fill();
@@ -709,12 +739,37 @@ window.__spViz = window.__spViz || (function() {
         rafId = requestAnimationFrame(frame);
     }
 
-    return {
-        ensureStarted(newAccent) {
-            if (newAccent) accent = newAccent;
-            if (!rafId) {
-                rafId = requestAnimationFrame(frame);
+    function maybeKick() {
+        if (intensity <= 0) {
+            if (rafId) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
             }
+            clearCanvas();
+            return;
+        }
+        if (!rafId && document.getElementById('sp-viz-canvas')) {
+            rafId = requestAnimationFrame(frame);
+        }
+    }
+
+    return {
+        ensureStarted(newAccent, newIntensity, newBgClip) {
+            if (newAccent) accent = newAccent;
+            if (typeof newIntensity === 'number' && !isNaN(newIntensity)) {
+                intensity = Math.max(0, Math.min(100, newIntensity));
+            }
+            if (typeof newBgClip === 'boolean') {
+                bgClipActive = newBgClip;
+            }
+            maybeKick();
+        },
+        setIntensity(pct) {
+            intensity = Math.max(0, Math.min(100, Number(pct) || 0));
+            maybeKick();
+        },
+        setBgClipActive(flag) {
+            bgClipActive = !!flag;
         }
     };
 })();

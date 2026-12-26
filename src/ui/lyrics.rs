@@ -18,6 +18,7 @@ pub fn LyricsView() -> Element {
     let clip_loading = *state.clip_loading.read();
     let cur_tab = *lyrics_tab.read();
     let bg_clip_on = *clip_mode_bg.read();
+    let viz_pct = *state.viz_intensity.read();
     let source_label = state.current_audio_source.read().clone();
 
     let accent = cur_opt
@@ -25,15 +26,20 @@ pub fn LyricsView() -> Element {
         .map(|t| accent_color_for(&t.title))
         .unwrap_or("#8c3342");
 
+    let active_clip_url = clip_opt.as_ref().and_then(|c| c.stream_url.clone());
+    let has_bg_clip = cur_tab == 0 && bg_clip_on && active_clip_url.is_some();
+
     let track_key = cur_opt
         .as_ref()
-        .map(|t| format!("{}-{}-{}", t.id, cur_tab, bg_clip_on))
+        .map(|t| format!("{}-{}-{}-{}", t.id, cur_tab, bg_clip_on, has_bg_clip))
         .unwrap_or_else(|| format!("empty-{cur_tab}"));
 
-    use_effect(use_reactive!(|track_key, accent| {
+    use_effect(use_reactive!(|track_key, accent, has_bg_clip| {
         let _ = track_key;
+        let cur_viz = *state.viz_intensity.peek();
+        let bg_js = if has_bg_clip { "true" } else { "false" };
         let _ = document::eval(&format!(
-            "setTimeout(function(){{ window.__spViz?.ensureStarted('{accent}'); window.__spDeck?.syncImmersiveUi(); }}, 30);"
+            "setTimeout(function(){{ window.__spViz?.ensureStarted('{accent}', {cur_viz}, {bg_js}); window.__spDeck?.syncImmersiveUi(); }}, 30);"
         ));
     }));
 
@@ -47,7 +53,15 @@ pub fn LyricsView() -> Element {
         .map(|(i, t)| (i, t.clone()))
         .collect();
 
-    let active_clip_url = clip_opt.as_ref().and_then(|c| c.stream_url.clone());
+    let viz_canvas_class = if viz_pct == 0 {
+        "imm-viz-canvas hidden"
+    } else if cur_tab == 1 {
+        "imm-viz-canvas dim"
+    } else if has_bg_clip {
+        "imm-viz-canvas with-clip"
+    } else {
+        "imm-viz-canvas"
+    };
 
     rsx! {
         div {
@@ -70,10 +84,10 @@ pub fn LyricsView() -> Element {
                 }
             }
 
-            // Реактивный орбитальный визуализатор волн и частиц (как на скриншоте)
+            // Реактивный орбитальный визуализатор волн и частиц (автоматически приглушается при клипе на фоне)
             canvas {
                 id: "sp-viz-canvas",
-                class: if cur_tab == 1 { "imm-viz-canvas dim" } else { "imm-viz-canvas" },
+                class: "{viz_canvas_class}",
             }
 
             // ВЕРХНЯЯ ПАНЕЛЬ ИММЕРСИВНОГО ЭКРАНА
@@ -118,6 +132,26 @@ pub fn LyricsView() -> Element {
                 }
 
                 div { class: "imm-top-right",
+                    div {
+                        class: "imm-viz-ctrl",
+                        title: "Интенсивность пульсации визуализатора (0% — выключить)",
+                        span { class: "imm-viz-label", "Пульсация" }
+                        input {
+                            class: "sp-range imm-viz-range",
+                            r#type: "range",
+                            min: "0",
+                            max: "100",
+                            value: "{viz_pct}",
+                            style: "--pct:{viz_pct}%;",
+                            oninput: move |e| {
+                                if let Ok(v) = e.value().parse::<u32>() {
+                                    state.set_viz_intensity(v);
+                                }
+                            },
+                            onchange: move |_| state.save_viz_intensity(),
+                        }
+                        span { class: "imm-viz-val", "{viz_pct}%" }
+                    }
                     button {
                         class: if bg_clip_on { "imm-icon-btn on" } else { "imm-icon-btn" },
                         title: if bg_clip_on { "Выключить клип на фоне текста" } else { "Включить клип на фоне текста" },
@@ -222,7 +256,7 @@ pub fn LyricsView() -> Element {
                                     div { class: "imm-scrub-wrap",
                                         input {
                                             id: "imm-scrub",
-                                            class: "sp-range scrub imm-scrub",
+                                            class: "sp-range imm-scrub",
                                             r#type: "range",
                                             min: "0",
                                             max: "100",
