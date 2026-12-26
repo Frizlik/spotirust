@@ -28,8 +28,8 @@ use ui::sidebar::Sidebar;
 use ui::styles::STYLE;
 use ui::topbar::Topbar;
 use ui::{
-    build_artist_id_map, AlbumViewData, AppState, LeftFilter, LeftSort, Page, RecentItem,
-    RightView, TrackMenuState,
+    build_artist_id_map, AlbumLoadRequest, AlbumViewData, AppState, LeftFilter, LeftSort,
+    LoadState, Page, RecentItem, RightView, TrackMenuState,
 };
 use updater::UpdateInfo;
 
@@ -122,16 +122,15 @@ fn App() -> Element {
         playlist_filter: use_signal(String::new),
         queue: use_signal(Vec::<Track>::new),
 
-        artist_profile: use_signal(|| Option::<ArtistProfile>::None),
-        artist_loading: use_signal(|| false),
-        artist_error: use_signal(|| Option::<String>::None),
+        artist_state: use_signal(|| LoadState::<ArtistProfile>::Idle),
         artist_gen: use_signal(|| 0u64),
         last_artist_req: use_signal(|| (String::new(), None)),
         followed_artists: use_signal(HashSet::<String>::new),
         current_artist_summary: use_signal(|| Option::<ArtistSummary>::None),
 
-        album_view: use_signal(|| Option::<AlbumViewData>::None),
-        album_loading: use_signal(|| false),
+        album_state: use_signal(|| LoadState::<AlbumViewData>::Idle),
+        album_gen: use_signal(|| 0u64),
+        last_album_req: use_signal(|| Option::<AlbumLoadRequest>::None),
 
         current_audio_source: use_signal(String::new),
         current_lyrics: use_signal(|| Option::<LyricsData>::None),
@@ -776,9 +775,8 @@ window.__spViz = window.__spViz || (function() {
 "#,
         );
 
-        spawn(async move {
-            let _ = audio_source::ensure_proxy_server_port().await;
-            let _ = audio_source::ensure_ytdlp_ready().await;
+        spawn_forever(async move {
+            audio_source::prewarm_audio_engines().await;
         });
 
         let mut token = state.token;

@@ -712,6 +712,7 @@ fn track_from_data(data: &serde_json::Value) -> Option<Track> {
         .map(uri_id)
         .unwrap_or_default();
     let album = &data["albumOfTrack"];
+    let album_id = album["uri"].as_str().map(uri_id).unwrap_or_default();
     let album_name = album["name"].as_str().unwrap_or_default().to_string();
     let cover_url = largest_image(&album["coverArt"]["sources"]);
     let duration_ms = data["trackDuration"]["totalMilliseconds"]
@@ -723,6 +724,7 @@ fn track_from_data(data: &serde_json::Value) -> Option<Track> {
         title,
         artist,
         artist_id,
+        album_id,
         album_name,
         cover_url,
         duration_ms,

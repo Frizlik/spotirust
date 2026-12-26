@@ -56,11 +56,28 @@ pub enum RightView {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum LoadState<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlbumViewData {
     pub album: Album,
     pub release_year: String,
     pub record_type: String,
     pub tracks: Vec<Track>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlbumLoadRequest {
+    pub album: Album,
+    pub release_year: String,
+    pub record_type: String,
+    pub fallback_track_title: String,
+    pub autoplay: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,18 +178,17 @@ pub struct AppState {
     pub playlist_filter: Signal<String>,
     pub queue: Signal<Vec<Track>>,
 
-    // Страница артиста
-    pub artist_profile: Signal<Option<ArtistProfile>>,
-    pub artist_loading: Signal<bool>,
-    pub artist_error: Signal<Option<String>>,
+    // Страница артиста (типобезопасное состояние LoadState — бесконечный Loading невозможен)
+    pub artist_state: Signal<LoadState<ArtistProfile>>,
     pub artist_gen: Signal<u64>,
     pub last_artist_req: Signal<(String, Option<String>)>,
     pub followed_artists: Signal<HashSet<String>>,
     pub current_artist_summary: Signal<Option<ArtistSummary>>,
 
-    // Страница альбома
-    pub album_view: Signal<Option<AlbumViewData>>,
-    pub album_loading: Signal<bool>,
+    // Страница альбома (типобезопасное состояние LoadState)
+    pub album_state: Signal<LoadState<AlbumViewData>>,
+    pub album_gen: Signal<u64>,
+    pub last_album_req: Signal<Option<AlbumLoadRequest>>,
 
     // Текст песни, визуализатор и режим клипа
     pub current_audio_source: Signal<String>,
@@ -381,7 +397,7 @@ impl AppState {
         let mut made_for_you = self.made_for_you;
         let mut liked_cache = self.liked_cache;
         let mut liked_ids = self.liked_ids;
-        spawn(async move {
+        spawn_forever(async move {
             is_err.set(false);
             status.set("Синхронизирую медиатеку Spotify...".into());
             user_name.set(library::get_profile_name(&tok).await);
@@ -477,7 +493,7 @@ impl AppState {
                 .get(&artist_api::primary_artist_name(&track.artist).to_lowercase())
                 .cloned()
         };
-        spawn(async move {
+        spawn_forever(async move {
             let summary =
                 artist_api::fetch_artist_summary(&artist_for_card, artist_id_for_card.as_deref())
                     .await;
@@ -490,7 +506,7 @@ impl AppState {
         let lyr_art = track.artist.clone();
         let lyr_title = track.title.clone();
         let lyr_dur = track.duration_ms / 1000;
-        spawn(async move {
+        spawn_forever(async move {
             let lyr = lyrics_api::fetch_lyrics(&lyr_art, &lyr_title, lyr_dur).await;
             if *play_gen.read() == gen {
                 current_lyrics.set(lyr);
@@ -498,10 +514,10 @@ impl AppState {
             }
         });
 
-        // Резолв трека по модели Spotube SourcedTrack (JioSaavn -> yt-dlp -> InnerTube/Piped/Invidious + кэш по track_id)
+        // Резолв трека (параллельная гонка JioSaavn + YouTube VISIONOS InnerTube, цель < 1–1.5с)
         let track_dur_ms = track.duration_ms;
         let track_id_for_src = track.id.clone();
-        spawn(async move {
+        spawn_forever(async move {
             match audio_source::resolve_audio_url(
                 &track_id_for_src,
                 &track.artist,
@@ -525,7 +541,7 @@ impl AppState {
 
                     let next_list = queue_sig.read().clone();
                     if let Some(next_tr) = next_list.get(idx + 1).cloned() {
-                        spawn(async move {
+                        spawn_forever(async move {
                             if let Ok(next_sourced) = audio_source::resolve_audio_url(
                                 &next_tr.id,
                                 &next_tr.artist,
@@ -628,7 +644,7 @@ impl AppState {
             let pcover = pl.cover_url.clone();
             is_err.set(false);
             status.set(format!("Загружаю «{pname}»..."));
-            spawn(async move {
+            spawn_forever(async move {
                 match library::get_all_playlist_tracks(&pid, &t, |loaded, total| {
                     status.set(format!("Загружаю «{pname}»: {loaded} / {total}..."));
                 })
@@ -657,81 +673,188 @@ impl AppState {
     }
 
     pub fn open_album(&self, alb: Album, release_year: String, record_type: String, autoplay: bool) {
+        self.open_album_req(AlbumLoadRequest {
+            album: alb,
+            release_year,
+            record_type,
+            fallback_track_title: String::new(),
+            autoplay,
+        });
+    }
+
+    pub fn open_album_for_track(&self, track: Track) {
+        let alb_name = if track.album_name.trim().is_empty() {
+            track.title.clone()
+        } else {
+            track.album_name.clone()
+        };
+        let alb = Album {
+            id: track.album_id.clone(),
+            name: alb_name,
+            artist: track.artist.clone(),
+            cover_url: track.cover_url.clone(),
+        };
+        self.open_album_req(AlbumLoadRequest {
+            album: alb,
+            release_year: String::new(),
+            record_type: "Альбом".into(),
+            fallback_track_title: track.title,
+            autoplay: false,
+        });
+    }
+
+    pub fn open_album_req(&self, req: AlbumLoadRequest) {
         let mut status = self.status;
         let mut is_err = self.is_err;
-        let mut album_loading = self.album_loading;
-        let mut album_view = self.album_view;
+        let mut album_state = self.album_state;
+        let mut album_gen = self.album_gen;
+        let mut last_album_req = self.last_album_req;
         let mut queue = self.queue;
         let mut queue_title = self.queue_title;
         let mut queue_cover = self.queue_cover;
         let state = *self;
 
+        let alb = req.album.clone();
+        eprintln!(
+            "[NAV] open_album id={} name=\"{}\" artist=\"{}\"",
+            if alb.id.trim().is_empty() { "<empty>" } else { alb.id.as_str() },
+            alb.name,
+            alb.artist
+        );
+
+        let gen = album_gen.read().wrapping_add(1);
+        album_gen.set(gen);
+        last_album_req.set(Some(req.clone()));
         self.push_recent(RecentItem::Album(alb.clone()));
         self.navigate(Page::Album);
-        album_loading.set(true);
         is_err.set(false);
-        status.set(format!("Загружаю альбом «{}»...", alb.name));
+        status.set(String::new());
 
+        if alb.id.trim().is_empty()
+            && alb.name.trim().is_empty()
+            && req.fallback_track_title.trim().is_empty()
+        {
+            let msg = "Пустой ID и название альбома.".to_string();
+            eprintln!("[NAV] open_album ERR: {msg}");
+            album_state.set(LoadState::Error(msg));
+            return;
+        }
+
+        album_state.set(LoadState::Loading);
         let tok_opt = self.token.read().clone();
-        spawn(async move {
-            let res = if alb.id.starts_with("dz:") {
-                artist_api::fetch_deezer_album_tracks(&alb.id, &alb.name, &alb.cover_url).await
-            } else if let Some(t) = tok_opt {
-                library::get_album_tracks(&alb.id, &alb.name, &alb.cover_url, &t).await
-            } else {
-                Err("Войди в аккаунт Spotify, чтобы открыть этот альбом.".into())
+
+        // ВАЖНО: spawn_forever привязан к корневому ScopeId::APP, поэтому размонтирование PlaylistView/SearchView
+        // при navigate(Page::Album) НИКОГДА не отменяет загрузку альбома!
+        spawn_forever(async move {
+            let t0 = std::time::Instant::now();
+            let fut = async {
+                // 1. Прямой Deezer ID (`dz:...`)
+                if alb.id.starts_with("dz:") {
+                    let tracks = artist_api::fetch_deezer_album_tracks(
+                        &alb.id,
+                        &alb.name,
+                        &alb.cover_url,
+                    )
+                    .await?;
+                    if !tracks.is_empty() {
+                        return Ok(AlbumViewData {
+                            album: alb.clone(),
+                            release_year: req.release_year.clone(),
+                            record_type: req.record_type.clone(),
+                            tracks,
+                        });
+                    }
+                }
+
+                // 2. Валидный Spotify ID + OAuth-сессия -> прямой `/v1/albums/{id}/tracks`
+                if artist_api::is_valid_spotify_id(&alb.id) {
+                    if let Some(ref t) = tok_opt {
+                        if t.oauth().is_some() {
+                            if let Ok(tracks) = library::get_album_tracks(
+                                &alb.id,
+                                &alb.name,
+                                &alb.cover_url,
+                                t,
+                            )
+                            .await
+                            {
+                                if !tracks.is_empty() {
+                                    return Ok(AlbumViewData {
+                                        album: alb.clone(),
+                                        release_year: req.release_year.clone(),
+                                        record_type: req.record_type.clone(),
+                                        tracks,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Надёжный быстрый фолбэк по названию альбома / треку (для бесплатного аккаунта Web API и пустого album_id)
+                let (found_alb, yr, rt, tracks) = artist_api::find_and_fetch_deezer_album(
+                    &alb.artist,
+                    &alb.name,
+                    &req.fallback_track_title,
+                )
+                .await?;
+                let final_alb = Album {
+                    id: found_alb.id,
+                    name: if !found_alb.name.is_empty() { found_alb.name } else { alb.name.clone() },
+                    artist: if !found_alb.artist.is_empty() { found_alb.artist } else { alb.artist.clone() },
+                    cover_url: if !found_alb.cover_url.is_empty() { found_alb.cover_url } else { alb.cover_url.clone() },
+                };
+                Ok::<AlbumViewData, String>(AlbumViewData {
+                    album: final_alb,
+                    release_year: if !yr.is_empty() { yr } else { req.release_year.clone() },
+                    record_type: if !rt.is_empty() { rt } else { req.record_type.clone() },
+                    tracks,
+                })
             };
-            match res {
-                Ok(tracks) => {
-                    status.set(String::new());
-                    album_loading.set(false);
-                    album_view.set(Some(AlbumViewData {
-                        album: alb.clone(),
-                        release_year,
-                        record_type,
-                        tracks: tracks.clone(),
-                    }));
-                    if autoplay && !tracks.is_empty() {
-                        queue.set(tracks);
-                        queue_title.set(alb.name);
-                        queue_cover.set(alb.cover_url);
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), fut).await;
+            let elapsed_ms = t0.elapsed().as_millis();
+
+            if *album_gen.read() != gen {
+                return;
+            }
+
+            match outcome {
+                Ok(Ok(data)) => {
+                    eprintln!(
+                        "[NAV] open_album OK: \"{}\" tracks={} ({elapsed_ms}ms)",
+                        data.album.name,
+                        data.tracks.len()
+                    );
+                    let tracks_for_play = data.tracks.clone();
+                    let name_for_play = data.album.name.clone();
+                    let cov_for_play = data.album.cover_url.clone();
+                    album_state.set(LoadState::Ready(data));
+                    if req.autoplay && !tracks_for_play.is_empty() {
+                        queue.set(tracks_for_play);
+                        queue_title.set(name_for_play);
+                        queue_cover.set(cov_for_play);
                         state.play_from_queue(0);
                     }
                 }
-                Err(e) => {
-                    album_loading.set(false);
-                    is_err.set(true);
-                    status.set(e);
+                Ok(Err(e)) => {
+                    eprintln!("[NAV] open_album ERR: {e} ({elapsed_ms}ms)");
+                    album_state.set(LoadState::Error(e));
                 }
-            }
-        });
-    }
-
-    pub fn open_album_for_track(&self, track: Track) {
-        let mut status = self.status;
-        let mut is_err = self.is_err;
-        let state = *self;
-        is_err.set(false);
-        status.set(format!("Ищу альбом «{}»...", track.album_name));
-        spawn(async move {
-            if let Some(ArtistAlbum {
-                album,
-                release_year,
-                record_type,
-            }) = artist_api::find_album_for_track(&track.artist, &track.album_name).await
-            {
-                state.open_album(album, release_year, record_type, false);
-            } else {
-                is_err.set(true);
-                status.set("Альбом не найден.".into());
+                Err(_) => {
+                    let msg = format!(
+                        "Таймаут загрузки альбома «{}» (6с). Проверь интернет/VPN и нажми «Повторить».",
+                        alb.name
+                    );
+                    eprintln!("[NAV] open_album ERR: timeout 6s ({elapsed_ms}ms)");
+                    album_state.set(LoadState::Error(msg));
+                }
             }
         });
     }
 
     pub fn open_artist(&self, artist_name: String, sp_id_hint: Option<String>) {
-        let mut artist_loading = self.artist_loading;
-        let mut artist_profile = self.artist_profile;
-        let mut artist_error = self.artist_error;
+        let mut artist_state = self.artist_state;
         let mut artist_gen = self.artist_gen;
         let mut last_artist_req = self.last_artist_req;
         let mut show_profile_menu = self.show_profile_menu;
@@ -742,15 +865,12 @@ impl AppState {
         let state = *self;
 
         let clean = artist_api::primary_artist_name(&artist_name);
-        if clean.is_empty() {
-            return;
-        }
         let mut resolved_sp_id = sp_id_hint.filter(|id| artist_api::is_valid_spotify_id(id));
-        if resolved_sp_id.is_none() {
+        if resolved_sp_id.is_none() && !clean.is_empty() {
             let map = build_artist_id_map(&self.liked_cache.read(), &self.queue.read());
             resolved_sp_id = map.get(&clean.to_lowercase()).cloned();
         }
-        if resolved_sp_id.is_none() {
+        if resolved_sp_id.is_none() && !clean.is_empty() {
             let clean_lc = clean.to_lowercase();
             resolved_sp_id = self
                 .search_tracks
@@ -764,7 +884,7 @@ impl AppState {
         }
 
         eprintln!(
-            "[SpotiRust][Artist] opening artist: id={}, name={}",
+            "[NAV] open_artist id={} name=\"{}\"",
             resolved_sp_id.as_deref().unwrap_or("<empty>"),
             clean
         );
@@ -779,20 +899,33 @@ impl AppState {
         show_search_dropdown.set(false);
         context_menu.set(None);
         self.navigate(Page::Artist);
-        artist_error.set(None);
-        artist_loading.set(true);
         is_err.set(false);
         status.set(String::new());
 
-        spawn(async move {
-            // 1. Мгновенная проверка кэша (0 мс!)
+        if clean.is_empty() && resolved_sp_id.is_none() {
+            let msg = "Пустой ID и имя исполнителя.".to_string();
+            eprintln!("[NAV] open_artist ERR: {msg}");
+            artist_state.set(LoadState::Error(msg));
+            return;
+        }
+
+        artist_state.set(LoadState::Loading);
+
+        // ВАЖНО: spawn_forever живёт в корневом ScopeId::APP — размонтирование SearchView/PlaylistView
+        // или закрытие выпадашки верхнего поиска НИКОГДА не обрывает загрузку профиля артиста!
+        spawn_forever(async move {
+            let t0 = std::time::Instant::now();
+
+            // 1. Мгновенная проверка кэша (0 мс)
             if let Some(cached) =
                 artist_api::get_cached_artist_profile(&clean, resolved_sp_id.as_deref()).await
             {
                 eprintln!(
-                    "[SpotiRust][Artist] cache hit for id={}, name={}",
-                    resolved_sp_id.as_deref().unwrap_or("<none>"),
-                    cached.name
+                    "[NAV] open_artist OK (cache): name=\"{}\" tracks={} disco={} ({}ms)",
+                    cached.name,
+                    cached.top_tracks.len(),
+                    cached.discography.len(),
+                    t0.elapsed().as_millis()
                 );
                 if *artist_gen.read() == gen {
                     state.push_recent(RecentItem::Artist {
@@ -800,77 +933,76 @@ impl AppState {
                         sp_id: resolved_sp_id.clone(),
                         image_url: cached.image_url.clone(),
                     });
-                    artist_profile.set(Some(cached));
-                    artist_error.set(None);
-                    artist_loading.set(false);
+                    artist_state.set(LoadState::Ready(cached));
                 }
                 return;
             }
 
-            // 2. Если artist_id пустой — сначала получаем его через `/v1/search?q={name}&type=artist&limit=1` (таймаут 6с)
-            let mut sp_id = resolved_sp_id;
-            if sp_id.is_none() {
-                if let Some(ref tok) = tok_opt {
-                    sp_id = library::search_artist_id(&clean, tok).await;
-                    if let Some(ref found_id) = sp_id {
-                        if *artist_gen.read() == gen {
-                            last_artist_req.set((clean.clone(), Some(found_id.clone())));
+            // 2. Жёсткий 6-секундный таймаут на всю цепочку (поиск ID + загрузка профиля)
+            let load_fut = async {
+                let mut sp_id = resolved_sp_id.clone();
+                if sp_id.is_none() {
+                    if let Some(ref tok) = tok_opt {
+                        // Не тратим больше 2.2с на резолв Spotify ID, чтобы успеть загрузить профиль в рамках 6с
+                        if let Ok(found) = tokio::time::timeout(
+                            std::time::Duration::from_millis(2200),
+                            library::search_artist_id(&clean, tok),
+                        )
+                        .await
+                        {
+                            sp_id = found;
                         }
                     }
                 }
-            }
-
-            eprintln!(
-                "[SpotiRust][Artist] loading bundle: id={}, name={}",
-                sp_id.as_deref().unwrap_or("<none>"),
-                clean
-            );
-
-            let oauth_sess = tok_opt.as_ref().and_then(|s| s.oauth());
-            let fetch_res = tokio::time::timeout(
-                std::time::Duration::from_secs(14),
-                artist_api::fetch_artist_profile_with_session(
+                let oauth_sess = tok_opt.as_ref().and_then(|s| s.oauth());
+                let prof = artist_api::fetch_artist_profile_with_session(
                     &clean,
                     sp_id.as_deref(),
                     oauth_sess,
-                ),
-            )
-            .await;
+                )
+                .await?;
+                Ok::<(ArtistProfile, Option<String>), String>((prof, sp_id))
+            };
 
-            // Гарантированный сброс loading = false для текущего запроса при любом исходе
+            let fetch_res = tokio::time::timeout(std::time::Duration::from_secs(6), load_fut).await;
+            let elapsed_ms = t0.elapsed().as_millis();
+
             if *artist_gen.read() != gen {
                 return;
             }
 
             match fetch_res {
-                Ok(Ok(prof)) => {
+                Ok(Ok((prof, final_sp_id))) => {
                     eprintln!(
-                        "[SpotiRust][Artist] loaded OK: name={}, top_tracks={}, disco={}",
+                        "[NAV] open_artist OK: name=\"{}\" id={} tracks={} disco={} ({elapsed_ms}ms)",
                         prof.name,
+                        final_sp_id.as_deref().unwrap_or("<deezer>"),
                         prof.top_tracks.len(),
                         prof.discography.len()
                     );
+                    if final_sp_id.is_some() {
+                        last_artist_req.set((clean.clone(), final_sp_id.clone()));
+                    }
                     state.push_recent(RecentItem::Artist {
                         name: prof.name.clone(),
-                        sp_id: sp_id.clone(),
+                        sp_id: final_sp_id,
                         image_url: prof.image_url.clone(),
                     });
-                    artist_profile.set(Some(prof));
-                    artist_error.set(None);
+                    artist_state.set(LoadState::Ready(prof));
                     status.set(String::new());
                 }
                 Ok(Err(e)) => {
-                    eprintln!("[SpotiRust][Artist] load ERR for \"{}\": {e}", clean);
-                    artist_error.set(Some(e));
+                    eprintln!("[NAV] open_artist ERR: {e} ({elapsed_ms}ms)");
+                    artist_state.set(LoadState::Error(e));
                 }
                 Err(_) => {
-                    eprintln!("[SpotiRust][Artist] load TIMEOUT (12s) for \"{}\"", clean);
-                    artist_error.set(Some(format!(
-                        "Превышено время ожидания загрузки профиля «{clean}». Проверь интернет/VPN и нажми «Повторить»."
-                    )));
+                    let msg = format!(
+                        "Превышено время ожидания загрузки профиля «{clean}» (6с). Проверь интернет/VPN и нажми «Повторить»."
+                    );
+                    eprintln!("[NAV] open_artist ERR: timeout 6s for \"{clean}\" ({elapsed_ms}ms)");
+                    artist_state.set(LoadState::Error(msg));
                 }
             }
-            artist_loading.set(false);
         });
     }
 
@@ -911,7 +1043,7 @@ impl AppState {
             is_err.set(false);
             status.set(format!("Ищу «{q}»..."));
         }
-        spawn(async move {
+        spawn_forever(async move {
             let sp_fut = async {
                 match tok_opt {
                     Some(t) => library::search_all(&q, &t).await.ok(),
@@ -1036,7 +1168,7 @@ impl AppState {
         let pool = self.liked_cache.read().clone();
         is_err.set(false);
         status.set("Настраиваю «Мою волну» из Spotify...".into());
-        spawn(async move {
+        spawn_forever(async move {
             match library::generate_my_wave(&pool, &tok).await {
                 Ok(wave) => {
                     let cov = wave.first().map(|t| t.cover_url.clone()).unwrap_or_default();
@@ -1070,7 +1202,7 @@ impl AppState {
         };
         is_err.set(false);
         status.set(format!("Запускаю радио по треку «{}»...", track.title));
-        spawn(async move {
+        spawn_forever(async move {
             match library::get_radio_for_track(&track, &tok).await {
                 Ok(radio) if !radio.is_empty() => {
                     let cov = radio.first().map(|t| t.cover_url.clone()).unwrap_or_default();
@@ -1110,7 +1242,7 @@ impl AppState {
                 if let (Some(last), Some(tok)) =
                     (self.current_track.read().clone(), self.token.read().clone())
                 {
-                    spawn(async move {
+                    spawn_forever(async move {
                         if let Ok(more) = library::get_radio_for_track(&last, &tok).await {
                             if !more.is_empty() {
                                 let next_start = queue.read().len();
@@ -1143,7 +1275,7 @@ impl AppState {
         let gen = *play_gen.read();
         clip_loading.set(true);
 
-        spawn(async move {
+        spawn_forever(async move {
             let res = tokio::time::timeout(
                 std::time::Duration::from_secs(12),
                 audio_source::resolve_music_video(
@@ -1242,7 +1374,7 @@ impl AppState {
         auth::save_config(&cfg);
 
         update_status.set("Проверяю обновления на GitHub Releases...".into());
-        spawn(async move {
+        spawn_forever(async move {
             match crate::updater::check_for_updates(&repo).await {
                 Ok(Some(info)) => {
                     update_status.set(format!("Найдена новая версия v{}!", info.version));
@@ -1273,7 +1405,7 @@ impl AppState {
         };
         is_downloading.set(true);
         update_status.set(format!("Скачиваю v{}...", info.version));
-        spawn(async move {
+        spawn_forever(async move {
             let res = crate::updater::download_and_install_update(&info, |done, total| {
                 if let Some(t) = total.filter(|&x| x > 0) {
                     let pct = (done * 100) / t;

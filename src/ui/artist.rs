@@ -1,7 +1,7 @@
 use crate::artist as artist_api;
 use crate::spotify::Track;
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, AppState};
+use crate::ui::{accent_color_for, AppState, LoadState};
 use dioxus::prelude::*;
 use rand::seq::SliceRandom;
 
@@ -20,8 +20,7 @@ pub fn ArtistView() -> Element {
     let mut disco_filter = use_signal(|| DiscoFilter::Popular);
     let mut show_artist_menu = use_signal(|| false);
 
-    let is_loading = *state.artist_loading.read();
-    let err_opt = state.artist_error.read().clone();
+    let art_state = state.artist_state.read().clone();
     let cur_id = state.current_track.read().as_ref().map(|t| t.id.clone());
     let cur_title = state.current_track.read().as_ref().map(|t| t.title.clone());
     let is_playing = *state.is_playing.read();
@@ -38,26 +37,32 @@ pub fn ArtistView() -> Element {
                     "const h=document.getElementById('artist-scroll-host');const b=document.getElementById('artist-sticky-bar');if(h&&b){b.classList.toggle('visible',h.scrollTop>220);}",
                 );
             },
-            if is_loading {
-                div { class: "center-pad", style: "padding-top:46px;color:#b3b3b3;font-size:15px;",
-                    "Загружаю профиль исполнителя..."
-                }
-            } else if let Some(err_msg) = err_opt {
-                div { class: "center-pad", style: "padding-top:36px;",
-                    div { class: "artist-error-box",
-                        div { style: "font-size:18px;font-weight:800;", "Не удалось открыть профиль исполнителя" }
-                        div { style: "font-size:13px;color:#b3b3b3;line-height:1.5;", "{err_msg}" }
-                        button {
-                            class: "green-pill-btn",
-                            style: "align-self:flex-start;",
-                            onclick: move |_| state.open_artist(retry_name.clone(), retry_id.clone()),
-                            "Повторить"
+            match art_state {
+                LoadState::Idle => rsx! {
+                    div { class: "center-pad", style: "padding-top:46px;color:#b3b3b3;font-size:15px;",
+                        "Выбери любого исполнителя, чтобы открыть его профиль."
+                    }
+                },
+                LoadState::Loading => rsx! {
+                    div { class: "center-pad", style: "padding-top:46px;color:#b3b3b3;font-size:15px;",
+                        "Загружаю профиль исполнителя..."
+                    }
+                },
+                LoadState::Error(err_msg) => rsx! {
+                    div { class: "center-pad", style: "padding-top:36px;",
+                        div { class: "artist-error-box",
+                            div { style: "font-size:18px;font-weight:800;", "Не удалось открыть профиль исполнителя" }
+                            div { style: "font-size:13px;color:#b3b3b3;line-height:1.5;", "{err_msg}" }
+                            button {
+                                class: "green-pill-btn",
+                                style: "align-self:flex-start;",
+                                onclick: move |_| state.open_artist(retry_name.clone(), retry_id.clone()),
+                                "Повторить"
+                            }
                         }
                     }
-                }
-            } else {
-                {
-                    if let Some(prof) = state.artist_profile.read().clone() {
+                },
+                LoadState::Ready(prof) => {
                         let accent = accent_color_for(&prof.name);
                         let prof_name_follow = prof.name.clone();
                         let is_following = followed_artists.read().contains(&prof.name.to_lowercase());
@@ -524,9 +529,6 @@ pub fn ArtistView() -> Element {
                                 }
                             }
                         }
-                    } else {
-                        rsx! {}
-                    }
                 }
             }
         }

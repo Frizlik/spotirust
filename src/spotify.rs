@@ -22,6 +22,7 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub artist_id: String,
+    pub album_id: String,
     pub album_name: String,
     pub cover_url: String,
     pub duration_ms: u64,
@@ -96,6 +97,7 @@ fn parse_track(item: &serde_json::Value) -> Option<Track> {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Unknown".to_string());
+    let album_id = item["album"]["id"].as_str().unwrap_or_default().to_string();
     let album_name = item["album"]["name"].as_str().unwrap_or_default().to_string();
     let cover_url = item["album"]["images"][0]["url"]
         .as_str()
@@ -108,6 +110,7 @@ fn parse_track(item: &serde_json::Value) -> Option<Track> {
         title,
         artist,
         artist_id,
+        album_id,
         album_name,
         cover_url,
         duration_ms,
@@ -400,6 +403,7 @@ pub async fn get_album_tracks(
                     title,
                     artist,
                     artist_id,
+                    album_id: album_id.to_string(),
                     album_name: album_name.to_string(),
                     cover_url: album_cover.to_string(),
                     duration_ms,
@@ -702,6 +706,7 @@ mod tests {
             title: "Test".into(),
             artist: "Artist".into(),
             artist_id: "a1".into(),
+            album_id: "alb1".into(),
             album_name: "Album".into(),
             cover_url: String::new(),
             duration_ms: 185_000,

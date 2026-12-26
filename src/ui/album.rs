@@ -1,12 +1,13 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, format_total_duration, AppState};
+use crate::ui::{accent_color_for, format_total_duration, AppState, LoadState};
 use dioxus::prelude::*;
 use rand::seq::SliceRandom;
 
 #[component]
 pub fn AlbumView() -> Element {
     let state = use_context::<AppState>();
-    let is_loading = *state.album_loading.read();
+    let alb_state = state.album_state.read().clone();
+    let retry_req = state.last_album_req.read().clone();
     let cur_id = state.current_track.read().as_ref().map(|t| t.id.clone());
     let is_playing = *state.is_playing.read();
 
@@ -19,11 +20,30 @@ pub fn AlbumView() -> Element {
                     "const h=document.getElementById('alb-scroll-host');const t=document.getElementById('alb-table-head');if(h&&t){t.classList.toggle('stuck',h.scrollTop>260);}",
                 );
             },
-            if is_loading {
-                div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;", "Загружаю альбом..." }
-            } else {
-                {
-                    if let Some(data) = state.album_view.read().clone() {
+            match alb_state {
+                LoadState::Idle => rsx! {
+                    div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;", "Выбери любой альбом, чтобы открыть треклист." }
+                },
+                LoadState::Loading => rsx! {
+                    div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;font-size:15px;", "Загружаю альбом..." }
+                },
+                LoadState::Error(err_msg) => rsx! {
+                    div { class: "center-pad", style: "padding-top:36px;",
+                        div { class: "artist-error-box",
+                            div { style: "font-size:18px;font-weight:800;", "Не удалось открыть альбом" }
+                            div { style: "font-size:13px;color:#b3b3b3;line-height:1.5;", "{err_msg}" }
+                            if let Some(req) = retry_req {
+                                button {
+                                    class: "green-pill-btn",
+                                    style: "align-self:flex-start;",
+                                    onclick: move |_| state.open_album_req(req.clone()),
+                                    "Повторить"
+                                }
+                            }
+                        }
+                    }
+                },
+                LoadState::Ready(data) => {
                         let accent = accent_color_for(&data.album.name);
                         let dur_text = format_total_duration(&data.tracks);
                         let art_click = data.album.artist.clone();
@@ -181,9 +201,6 @@ pub fn AlbumView() -> Element {
                                 div { "{data.album.name} • {data.album.artist}" }
                             }
                         }
-                    } else {
-                        rsx! {}
-                    }
                 }
             }
         }

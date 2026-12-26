@@ -67,8 +67,11 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(WEB_UA)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(7))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(12)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -79,8 +82,10 @@ fn ssr_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent("curl/8.5.0")
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(7))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -285,6 +290,7 @@ fn parse_spotify_top_tracks(
                 title,
                 artist: artist_name.to_string(),
                 artist_id: spotify_artist_id.to_string(),
+                album_id: String::new(),
                 album_name: String::new(),
                 cover_url,
                 duration_ms: 0,
@@ -341,7 +347,7 @@ async fn fetch_spotify_artist_public(spotify_id: &str) -> Option<SpotifyPublicAr
         let html = resp.text().await.ok()?;
         parse_spotify_artist_html(&html, spotify_id)
     };
-    let parsed = tokio::time::timeout(Duration::from_secs(6), req)
+    let parsed = tokio::time::timeout(Duration::from_secs(4), req)
         .await
         .ok()
         .flatten();
@@ -366,7 +372,7 @@ async fn get_json(url: &str) -> Option<serde_json::Value> {
         }
         resp.json::<serde_json::Value>().await.ok()
     };
-    tokio::time::timeout(Duration::from_secs(6), req)
+    tokio::time::timeout(Duration::from_secs(4), req)
         .await
         .ok()
         .flatten()
@@ -591,6 +597,10 @@ pub async fn fetch_artist_profile_with_session(
                         })
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| dz_name.clone());
+                    let album_id = t["album"]["id"]
+                        .as_u64()
+                        .map(|n| format!("dz:{n}"))
+                        .unwrap_or_default();
                     let album_name = t["album"]["title"].as_str().unwrap_or_default().to_string();
                     let cover_url = t["album"]["cover_xl"]
                         .as_str()
@@ -610,6 +620,7 @@ pub async fn fetch_artist_profile_with_session(
                             artist_id: sp_id
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("dz:{dz_id}")),
+                            album_id,
                             album_name,
                             cover_url,
                             duration_ms,
@@ -735,22 +746,30 @@ pub async fn fetch_artist_profile_with_session(
             };
 
             let merged_tracks = if !sp.top_tracks.is_empty() {
-                let mut meta_by_title: HashMap<String, (u64, String, bool)> = HashMap::new();
+                let mut meta_by_title: HashMap<String, (u64, String, String, bool)> = HashMap::new();
                 for dt in dz_top_tracks.iter().chain(oauth_tracks.iter()) {
                     meta_by_title.insert(
                         dt.track.title.to_lowercase(),
-                        (dt.track.duration_ms, dt.track.album_name.clone(), dt.explicit),
+                        (
+                            dt.track.duration_ms,
+                            dt.track.album_id.clone(),
+                            dt.track.album_name.clone(),
+                            dt.explicit,
+                        ),
                     );
                 }
                 let mut merged: Vec<ArtistTrack> = sp
                     .top_tracks
                     .into_iter()
                     .map(|mut st| {
-                        if let Some((dur, alb, exp)) =
+                        if let Some((dur, aid, alb, exp)) =
                             meta_by_title.get(&st.track.title.to_lowercase())
                         {
                             if st.track.duration_ms == 0 {
                                 st.track.duration_ms = *dur;
+                            }
+                            if st.track.album_id.is_empty() {
+                                st.track.album_id = aid.clone();
                             }
                             if st.track.album_name.is_empty() {
                                 st.track.album_name = alb.clone();
@@ -890,6 +909,7 @@ pub async fn fetch_deezer_album_tracks(
                     .as_u64()
                     .map(|n| format!("dz:{n}"))
                     .unwrap_or_default(),
+                album_id: format!("dz:{numeric_id}"),
                 album_name: album_name.to_string(),
                 cover_url: album_cover.to_string(),
                 duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
@@ -932,6 +952,10 @@ pub async fn search_public_catalog(query: &str) -> PublicSearchCatalog {
                 title: t["title"].as_str().unwrap_or("Unknown").to_string(),
                 artist: t["artist"]["name"].as_str().unwrap_or("Unknown").to_string(),
                 artist_id: t["artist"]["id"]
+                    .as_u64()
+                    .map(|n| format!("dz:{n}"))
+                    .unwrap_or_default(),
+                album_id: t["album"]["id"]
                     .as_u64()
                     .map(|n| format!("dz:{n}"))
                     .unwrap_or_default(),
@@ -1006,15 +1030,214 @@ pub async fn search_public_catalog(query: &str) -> PublicSearchCatalog {
     }
 }
 
-/// Ищет первый подходящий альбом по названию и имени исполнителя (для перехода к альбому из меню трека)
-pub async fn find_album_for_track(artist: &str, album_name: &str) -> Option<ArtistAlbum> {
-    let q = if album_name.trim().is_empty() {
-        primary_artist_name(artist)
+/// Быстрый поиск и загрузка альбома в Deezer (1 запрос поиска альбома/трека + 1 запрос треков).
+/// Используется как основной источник для `dz:` и как надёжный фолбэк при пустом `album_id` или бесплатном Spotify API.
+pub async fn find_and_fetch_deezer_album(
+    artist: &str,
+    album_name: &str,
+    fallback_track_title: &str,
+) -> Result<(Album, String, String, Vec<Track>), String> {
+    let prim_artist = primary_artist_name(artist);
+    let clean_alb = album_name.trim();
+    let clean_tr = fallback_track_title.trim();
+
+    let mut chosen_id: Option<u64> = None;
+    let mut chosen_name = clean_alb.to_string();
+    let mut chosen_artist = if prim_artist.is_empty() {
+        artist.trim().to_string()
     } else {
-        format!("{} {}", primary_artist_name(artist), album_name.trim())
+        prim_artist.clone()
     };
-    let cat = search_public_catalog(&q).await;
-    cat.albums.into_iter().next()
+    let mut chosen_cover = String::new();
+    let mut chosen_type = "Альбом".to_string();
+    let mut chosen_year = String::new();
+
+    // 1. Быстрый прямой поиск альбома: `/search/album?q=...` (1 запрос вместо 3!)
+    if !clean_alb.is_empty() {
+        let q = if prim_artist.is_empty() {
+            clean_alb.to_string()
+        } else {
+            format!("{prim_artist} {clean_alb}")
+        };
+        let url = format!(
+            "https://api.deezer.com/search/album?q={}&limit=5",
+            urlencoding::encode(&q)
+        );
+        if let Some(items) = get_json(&url)
+            .await
+            .and_then(|j| j["data"].as_array().cloned())
+        {
+            let target_alb_lc = clean_alb.to_lowercase();
+            let target_art_lc = prim_artist.to_lowercase();
+            let best = items
+                .iter()
+                .find(|a| {
+                    let t = a["title"].as_str().unwrap_or_default().to_lowercase();
+                    let ar = a["artist"]["name"].as_str().unwrap_or_default().to_lowercase();
+                    (t == target_alb_lc || t.contains(&target_alb_lc))
+                        && (target_art_lc.is_empty()
+                            || ar.contains(&target_art_lc)
+                            || target_art_lc.contains(&ar))
+                })
+                .or_else(|| {
+                    items.iter().find(|a| {
+                        let ar = a["artist"]["name"].as_str().unwrap_or_default().to_lowercase();
+                        !target_art_lc.is_empty()
+                            && (ar.contains(&target_art_lc) || target_art_lc.contains(&ar))
+                    })
+                });
+            if let Some(a) = best {
+                if let Some(aid) = a["id"].as_u64() {
+                    chosen_id = Some(aid);
+                    chosen_name = a["title"].as_str().unwrap_or(clean_alb).to_string();
+                    chosen_artist = a["artist"]["name"]
+                        .as_str()
+                        .unwrap_or(&chosen_artist)
+                        .to_string();
+                    chosen_cover = a["cover_xl"]
+                        .as_str()
+                        .or_else(|| a["cover_big"].as_str())
+                        .or_else(|| a["cover_medium"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    chosen_type = match a["record_type"].as_str().unwrap_or("album") {
+                        "single" => "Сингл",
+                        "ep" => "EP",
+                        "compile" => "Сборник",
+                        _ => "Альбом",
+                    }
+                    .to_string();
+                }
+            }
+        }
+    }
+
+    // 2. Фолбэк для синглов/треков: ищем сам трек и берём его `album.id`
+    if chosen_id.is_none() && (!clean_tr.is_empty() || !clean_alb.is_empty()) {
+        let q = if !clean_tr.is_empty() {
+            format!("{prim_artist} {clean_tr}")
+        } else {
+            format!("{prim_artist} {clean_alb}")
+        };
+        let url = format!(
+            "https://api.deezer.com/search/track?q={}&limit=5",
+            urlencoding::encode(q.trim())
+        );
+        if let Some(items) = get_json(&url)
+            .await
+            .and_then(|j| j["data"].as_array().cloned())
+        {
+            let target_art_lc = prim_artist.to_lowercase();
+            let best_tr = items
+                .iter()
+                .find(|t| {
+                    let ar = t["artist"]["name"].as_str().unwrap_or_default().to_lowercase();
+                    target_art_lc.is_empty()
+                        || ar.contains(&target_art_lc)
+                        || target_art_lc.contains(&ar)
+                })
+                .or_else(|| items.first());
+            if let Some(t) = best_tr {
+                if let Some(aid) = t["album"]["id"].as_u64() {
+                    chosen_id = Some(aid);
+                    chosen_name = t["album"]["title"]
+                        .as_str()
+                        .unwrap_or(if !clean_alb.is_empty() { clean_alb } else { clean_tr })
+                        .to_string();
+                    chosen_artist = t["artist"]["name"]
+                        .as_str()
+                        .unwrap_or(&chosen_artist)
+                        .to_string();
+                    chosen_cover = t["album"]["cover_xl"]
+                        .as_str()
+                        .or_else(|| t["album"]["cover_big"].as_str())
+                        .or_else(|| t["album"]["cover_medium"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                }
+            }
+        }
+    }
+
+    let Some(dz_aid) = chosen_id else {
+        return Err(format!(
+            "Альбом «{}» не найден.",
+            if !clean_alb.is_empty() { clean_alb } else { clean_tr }
+        ));
+    };
+
+    // 3. Одним запросом `/album/{id}` получаем и метаданные (год, тип, обложку), и треклист!
+    let full_url = format!("https://api.deezer.com/album/{dz_aid}");
+    let mut tracks = Vec::new();
+    if let Some(json) = get_json(&full_url).await {
+        if let Some(t) = json["title"].as_str().filter(|s| !s.is_empty()) {
+            chosen_name = t.to_string();
+        }
+        if let Some(a) = json["artist"]["name"].as_str().filter(|s| !s.is_empty()) {
+            chosen_artist = a.to_string();
+        }
+        if let Some(cov) = json["cover_xl"]
+            .as_str()
+            .or_else(|| json["cover_big"].as_str())
+            .or_else(|| json["cover_medium"].as_str())
+        {
+            chosen_cover = cov.to_string();
+        }
+        if let Some(yr) = json["release_date"].as_str().and_then(|d| d.split('-').next()) {
+            chosen_year = yr.to_string();
+        }
+        if let Some(rt) = json["record_type"].as_str() {
+            chosen_type = match rt {
+                "single" => "Сингл",
+                "ep" => "EP",
+                "compile" => "Сборник",
+                _ => "Альбом",
+            }
+            .to_string();
+        }
+        if let Some(items) = json["tracks"]["data"].as_array() {
+            for t in items {
+                let Some(tid) = t["id"].as_u64() else {
+                    continue;
+                };
+                tracks.push(Track {
+                    id: format!("dz:{tid}"),
+                    title: t["title"].as_str().unwrap_or("Unknown").to_string(),
+                    artist: t["artist"]["name"]
+                        .as_str()
+                        .unwrap_or(&chosen_artist)
+                        .to_string(),
+                    artist_id: t["artist"]["id"]
+                        .as_u64()
+                        .map(|n| format!("dz:{n}"))
+                        .unwrap_or_default(),
+                    album_id: format!("dz:{dz_aid}"),
+                    album_name: chosen_name.clone(),
+                    cover_url: chosen_cover.clone(),
+                    duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
+                });
+            }
+        }
+    }
+
+    if tracks.is_empty() {
+        tracks = fetch_deezer_album_tracks(&format!("dz:{dz_aid}"), &chosen_name, &chosen_cover).await?;
+    }
+    if tracks.is_empty() {
+        return Err(format!("В альбоме «{chosen_name}» не найдено треков."));
+    }
+
+    Ok((
+        Album {
+            id: format!("dz:{dz_aid}"),
+            name: chosen_name,
+            artist: chosen_artist,
+            cover_url: chosen_cover,
+        },
+        chosen_year,
+        chosen_type,
+        tracks,
+    ))
 }
 
 #[cfg(test)]
@@ -1112,5 +1335,40 @@ mod tests {
             prof.top_tracks.len(),
             prof.discography.len()
         );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_album_from_track_loads_fast() {
+        for (artist, album_name, track_title) in [
+            ("The Weeknd", "After Hours", "Blinding Lights"),
+            ("Santiz", "52 Герца", "Забытый бала"),
+            ("Big Baby Tape", "", "Gimme The Loot"),
+        ] {
+            let t0 = std::time::Instant::now();
+            let (alb, yr, rt, tracks) =
+                super::find_and_fetch_deezer_album(artist, album_name, track_title)
+                    .await
+                    .expect("album from track must resolve");
+            let ms = t0.elapsed().as_millis();
+            assert!(!tracks.is_empty(), "album tracks must not be empty");
+            let prim_lc = super::primary_artist_name(artist).to_lowercase();
+            assert!(
+                alb.artist.to_lowercase().contains(&prim_lc),
+                "expected album by {}, got \"{}\" by {}",
+                artist,
+                alb.name,
+                alb.artist
+            );
+            println!(
+                "LIVE ALBUM OK ({ms}ms): \"{}\" by {} [{} • {}] -> {} tracks (id={})",
+                alb.name,
+                alb.artist,
+                yr,
+                rt,
+                tracks.len(),
+                alb.id
+            );
+        }
     }
 }
