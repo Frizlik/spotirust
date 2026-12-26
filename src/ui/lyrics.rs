@@ -1,87 +1,432 @@
-use crate::ui::{accent_color_for, AppState};
+use crate::ui::icons::*;
+use crate::ui::{accent_color_for, AppState, Page};
 use dioxus::prelude::*;
+use rand::seq::SliceRandom;
 
 #[component]
 pub fn LyricsView() -> Element {
     let state = use_context::<AppState>();
+    let mut lyrics_tab = state.lyrics_tab;
+    let mut clip_mode_bg = state.clip_mode_bg;
+    let mut autoplay_wave = state.autoplay_wave;
+
     let cur_opt = state.current_track.read().clone();
     let lyr_opt = state.current_lyrics.read().clone();
     let is_loading = *state.lyrics_loading.read();
+    let is_playing = *state.is_playing.read();
+    let clip_opt = state.current_clip.read().clone();
+    let clip_loading = *state.clip_loading.read();
+    let cur_tab = *lyrics_tab.read();
+    let bg_clip_on = *clip_mode_bg.read();
+    let source_label = state.current_audio_source.read().clone();
 
     let accent = cur_opt
         .as_ref()
         .map(|t| accent_color_for(&t.title))
-        .unwrap_or("#1f5366");
+        .unwrap_or("#8c3342");
+
+    let track_key = cur_opt
+        .as_ref()
+        .map(|t| format!("{}-{}-{}", t.id, cur_tab, bg_clip_on))
+        .unwrap_or_else(|| format!("empty-{cur_tab}"));
+
+    use_effect(use_reactive!(|track_key, accent| {
+        let _ = track_key;
+        let _ = document::eval(&format!(
+            "setTimeout(function(){{ window.__spViz?.ensureStarted('{accent}'); window.__spDeck?.syncImmersiveUi(); }}, 30);"
+        ));
+    }));
+
+    let queue_snapshot = state.queue.read().clone();
+    let cur_idx = state.current_idx.read().unwrap_or(0);
+    let upcoming: Vec<(usize, crate::spotify::Track)> = queue_snapshot
+        .iter()
+        .enumerate()
+        .skip(cur_idx.saturating_add(1))
+        .take(25)
+        .map(|(i, t)| (i, t.clone()))
+        .collect();
+
+    let active_clip_url = clip_opt.as_ref().and_then(|c| c.stream_url.clone());
 
     rsx! {
-        div { class: "center-scroll",
-            div {
-                class: "lyrics-stage",
-                style: "background: linear-gradient(180deg, {accent} 0%, rgba(18,18,18,0.85) 55%, #121212 100%);",
-                {
-                    if let Some(tr) = cur_opt {
-                        let art_click = tr.artist.clone();
-                        let art_id = Some(tr.artist_id.clone());
-                        rsx! {
-                            div { class: "lyrics-header",
-                                if !tr.cover_url.is_empty() {
-                                    img { src: "{tr.cover_url}" }
+        div {
+            class: "imm-stage",
+            style: "background: radial-gradient(circle at 65% 48%, {accent}55 0%, #121013 62%, #0a090b 100%);",
+
+            // Фоновый клип (при включённом тумблере «Клип на фоне» на вкладке «Плеер и текст»)
+            if cur_tab == 0 && bg_clip_on {
+                if let Some(ref bg_url) = active_clip_url {
+                    video {
+                        id: "sp-clip-video",
+                        class: "imm-bg-video",
+                        src: "{bg_url}",
+                        autoplay: true,
+                        muted: true,
+                        r#loop: true,
+                        playsinline: true,
+                    }
+                    div { class: "imm-bg-scrim" }
+                }
+            }
+
+            // Реактивный орбитальный визуализатор волн и частиц (как на скриншоте)
+            canvas {
+                id: "sp-viz-canvas",
+                class: if cur_tab == 1 { "imm-viz-canvas dim" } else { "imm-viz-canvas" },
+            }
+
+            // ВЕРХНЯЯ ПАНЕЛЬ ИММЕРСИВНОГО ЭКРАНА
+            div { class: "imm-topbar",
+                div { class: "imm-top-left",
+                    button {
+                        class: "imm-pill-btn",
+                        onclick: move |_| {
+                            if state.can_go_back() {
+                                state.go_back();
+                            } else {
+                                state.navigate(Page::Home);
+                            }
+                        },
+                        ChevronLeft { size: 15 }
+                        span { "Свернуть" }
+                    }
+                    if !source_label.is_empty() {
+                        span { class: "imm-source-tag", "{source_label}" }
+                    }
+                }
+
+                div { class: "imm-tabs",
+                    button {
+                        class: if cur_tab == 0 { "imm-tab active" } else { "imm-tab" },
+                        onclick: move |_| lyrics_tab.set(0),
+                        "Плеер и текст"
+                    }
+                    button {
+                        class: if cur_tab == 1 { "imm-tab active" } else { "imm-tab" },
+                        onclick: move |_| {
+                            lyrics_tab.set(1);
+                            state.load_current_clip();
+                        },
+                        "Клип"
+                    }
+                    button {
+                        class: if cur_tab == 2 { "imm-tab active" } else { "imm-tab" },
+                        onclick: move |_| lyrics_tab.set(2),
+                        "Очередь"
+                    }
+                }
+
+                div { class: "imm-top-right",
+                    button {
+                        class: if bg_clip_on { "imm-icon-btn on" } else { "imm-icon-btn" },
+                        title: if bg_clip_on { "Выключить клип на фоне текста" } else { "Включить клип на фоне текста" },
+                        onclick: move |_| {
+                            let next = !*clip_mode_bg.read();
+                            clip_mode_bg.set(next);
+                            if next {
+                                state.load_current_clip();
+                            }
+                        },
+                        VideoClipIcon { size: 16 }
+                    }
+                    if let Some(ref tr_btn) = cur_opt {
+                        {
+                            let liked = state.is_liked(&tr_btn.id);
+                            let tr_like = tr_btn.clone();
+                            let art_go = tr_btn.artist.clone();
+                            let art_go_id = Some(tr_btn.artist_id.clone());
+                            rsx! {
+                                button {
+                                    class: if liked { "imm-icon-btn on" } else { "imm-icon-btn" },
+                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
+                                    onclick: move |_| state.toggle_like(tr_like.clone()),
+                                    HeartIcon { size: 16, filled: liked }
                                 }
-                                div {
-                                    div { style: "font-size:26px;font-weight:900;letter-spacing:-0.5px;", "{tr.title}" }
-                                    div {
-                                        class: "right-track-artist",
-                                        onclick: move |_| state.open_artist(art_click.clone(), art_id.clone()),
-                                        "{tr.artist}"
-                                    }
-                                    div {
-                                        if let Some(ref l) = lyr_opt {
-                                            if !l.synced.is_empty() {
-                                                span { class: "lyrics-badge", "Синхронизированный текст • клик по строке перематывает" }
-                                            } else if l.instrumental {
-                                                span { class: "lyrics-badge", "Инструментальная композиция" }
-                                            } else {
-                                                span { class: "lyrics-badge", "Текст песни • {l.source}" }
+                                button {
+                                    class: "imm-pill-btn",
+                                    onclick: move |_| state.open_artist(art_go.clone(), art_go_id.clone()),
+                                    "К артисту"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ОСНОВНАЯ ОБЛАСТЬ
+            div { class: "imm-body",
+                if let Some(tr) = cur_opt {
+                    if cur_tab == 0 {
+                        // ВКЛАДКА 0: ПЛЕЕР И ТЕКСТ (2 колонки, как на скриншоте)
+                        div { class: "imm-split",
+                            // ЛЕВАЯ КОЛОНКА: стеклянная карточка «Сейчас играет»
+                            div { class: "imm-player-col",
+                                div { class: "imm-player-card",
+                                    div { class: "imm-card-head",
+                                        div { class: "imm-cover-wrap",
+                                            if !tr.cover_url.is_empty() {
+                                                img { class: "imm-cover", src: "{tr.cover_url}" }
                                             }
+                                            div { class: "imm-live-badge",
+                                                span { class: if is_playing { "imm-live-dot playing" } else { "imm-live-dot" } }
+                                                span { if is_playing { "Сейчас играет" } else { "На паузе" } }
+                                            }
+                                        }
+                                        div { class: "imm-card-meta",
+                                            div { class: "imm-track-title", "{tr.title}" }
+                                            {
+                                                let a_name = tr.artist.clone();
+                                                let a_id = Some(tr.artist_id.clone());
+                                                rsx! {
+                                                    div {
+                                                        class: "imm-track-artist",
+                                                        onclick: move |_| state.open_artist(a_name.clone(), a_id.clone()),
+                                                        "{tr.artist}"
+                                                    }
+                                                }
+                                            }
+                                            if !tr.album_name.is_empty() {
+                                                div { class: "imm-track-album", "{tr.album_name}" }
+                                            }
+                                        }
+                                        div { class: "imm-card-toggles",
+                                            button {
+                                                class: "imm-mini-btn",
+                                                title: "Перемешать очередь",
+                                                onclick: move |_| {
+                                                    let mut q_sig = state.queue;
+                                                    let mut list = q_sig.read().clone();
+                                                    if list.len() > 1 {
+                                                        let mut rng = rand::thread_rng();
+                                                        list.shuffle(&mut rng);
+                                                        q_sig.set(list);
+                                                        state.play_from_queue(0);
+                                                    }
+                                                },
+                                                ShuffleIcon { size: 15 }
+                                            }
+                                            button {
+                                                class: if *autoplay_wave.read() { "imm-mini-btn on" } else { "imm-mini-btn" },
+                                                title: "Бесконечная волна / повтор",
+                                                onclick: move |_| {
+                                                    let cur = *autoplay_wave.read();
+                                                    autoplay_wave.set(!cur);
+                                                },
+                                                RepeatIcon { size: 15 }
+                                            }
+                                        }
+                                    }
+
+                                    // Ползунок перемотки
+                                    div { class: "imm-scrub-wrap",
+                                        input {
+                                            id: "imm-scrub",
+                                            class: "sp-range scrub imm-scrub",
+                                            r#type: "range",
+                                            min: "0",
+                                            max: "100",
+                                            step: "0.1",
+                                            value: "0",
+                                            oninput: move |e| {
+                                                let v = e.value();
+                                                let _ = document::eval(&format!("window.__spDeck?.seek({v})"));
+                                            }
+                                        }
+                                        div { class: "imm-time-row",
+                                            span { id: "imm-cur", "0:00" }
+                                            span { id: "imm-rem", "-{tr.duration_str()}" }
+                                        }
+                                    }
+
+                                    // Кнопки управления
+                                    div { class: "imm-controls",
+                                        button {
+                                            class: "ctrl-btn",
+                                            title: "Предыдущий трек",
+                                            onclick: move |_| {
+                                                if let Some(idx) = *state.current_idx.read() {
+                                                    if idx > 0 {
+                                                        state.play_from_queue(idx - 1);
+                                                    }
+                                                }
+                                            },
+                                            PrevIcon { size: 22 }
+                                        }
+                                        button {
+                                            class: "imm-play-btn",
+                                            title: if is_playing { "Пауза" } else { "Воспроизвести" },
+                                            onclick: move |_| state.toggle_play(),
+                                            if is_playing {
+                                                PauseIcon { size: 22, color: "#000000" }
+                                            } else {
+                                                PlayIcon { size: 22, color: "#000000" }
+                                            }
+                                        }
+                                        button {
+                                            class: "ctrl-btn",
+                                            title: "Следующий трек",
+                                            onclick: move |_| {
+                                                if let Some(idx) = *state.current_idx.read() {
+                                                    if idx + 1 < state.queue.read().len() {
+                                                        state.play_from_queue(idx + 1);
+                                                    } else {
+                                                        state.on_track_ended();
+                                                    }
+                                                }
+                                            },
+                                            NextIcon { size: 22 }
                                         }
                                     }
                                 }
                             }
 
-                            if is_loading {
-                                div { style: "color:rgba(255,255,255,0.75);font-size:17px;font-weight:600;", "Загружаю текст песни..." }
-                            } else if let Some(lyr) = lyr_opt {
-                                if lyr.instrumental {
-                                    div { style: "color:rgba(255,255,255,0.88);font-size:22px;font-weight:800;", "Это инструментальный трек без вокала." }
-                                } else if !lyr.synced.is_empty() {
-                                    div { class: "lyrics-body",
-                                        for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
-                                            div {
-                                                key: "lyr-{idx_l}",
-                                                class: "lyric-line",
-                                                "data-ts": "{ts:.2}",
+                            // ПРАВАЯ КОЛОНКА: синхронизированный текст (караоке)
+                            div { class: "imm-lyrics-col",
+                                if is_loading {
+                                    div { class: "imm-empty-note", "Загружаю текст песни..." }
+                                } else if let Some(lyr) = lyr_opt {
+                                    if lyr.instrumental {
+                                        div { class: "imm-empty-note", "Это инструментальный трек без вокала." }
+                                    } else if !lyr.synced.is_empty() {
+                                        div { class: "imm-lyrics-list",
+                                            for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
+                                                div {
+                                                    key: "lyr-{idx_l}",
+                                                    class: "lyric-line imm-lyric-line",
+                                                    "data-ts": "{ts:.2}",
+                                                    onclick: move |_| {
+                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
+                                                    },
+                                                    "{text}"
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "lyric-plain", "{lyr.plain}" }
+                                    }
+                                } else {
+                                    div { class: "imm-empty-note",
+                                        "Текст для этого трека пока не найден в базе LRCLIB."
+                                    }
+                                }
+                            }
+                        }
+                    } else if cur_tab == 1 {
+                        // ВКЛАДКА 1: РЕЖИМ КЛИПА (как «Переключить на клип» в Spotify)
+                        div { class: "imm-clip-stage",
+                            if clip_loading {
+                                div { class: "imm-clip-placeholder",
+                                    div { class: "imm-clip-spinner" }
+                                    div { style: "font-size:16px;font-weight:700;", "Ищу официальный клип..." }
+                                    div { style: "font-size:13px;color:rgba(255,255,255,0.6);", "{tr.artist} — {tr.title}" }
+                                }
+                            } else if let Some(clip) = clip_opt {
+                                if let Some(vid_url) = clip.stream_url {
+                                    div { class: "imm-clip-box",
+                                        video {
+                                            id: "sp-clip-video",
+                                            class: "imm-clip-video",
+                                            src: "{vid_url}",
+                                            poster: "{clip.thumbnail_url}",
+                                            autoplay: true,
+                                            muted: true,
+                                            playsinline: true,
+                                        }
+                                        div { class: "imm-clip-overlay-top",
+                                            button {
+                                                class: "imm-pill-btn strong",
                                                 onclick: move |_| {
-                                                    let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
+                                                    clip_mode_bg.set(true);
+                                                    lyrics_tab.set(0);
                                                 },
-                                                "{text}"
+                                                VideoClipIcon { size: 15 }
+                                                span { "Сделать фоном для текста" }
+                                            }
+                                        }
+                                        div { class: "imm-clip-overlay-bottom",
+                                            div { class: "imm-clip-title", "{clip.title}" }
+                                            div { class: "imm-clip-ch", "{clip.channel}" }
+                                        }
+                                    }
+                                    // Компактная бегущая строка синхронизированного текста под клипом
+                                    if let Some(lyr) = lyr_opt {
+                                        if !lyr.synced.is_empty() {
+                                            div { class: "imm-clip-lyric-strip",
+                                                for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
+                                                    span {
+                                                        key: "clyr-{idx_l}",
+                                                        class: "lyric-line imm-clip-lyric-item",
+                                                        "data-ts": "{ts:.2}",
+                                                        onclick: move |_| {
+                                                            let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
+                                                        },
+                                                        "{text}"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 } else {
-                                    div { class: "lyric-plain", "{lyr.plain}" }
+                                    div { class: "imm-clip-placeholder",
+                                        div { style: "font-size:17px;font-weight:700;", "Видеопоток клипа недоступен." }
+                                        button {
+                                            class: "white-pill-btn",
+                                            onclick: move |_| state.reload_current_clip(),
+                                            "Повторить"
+                                        }
+                                    }
                                 }
                             } else {
-                                div { style: "color:rgba(255,255,255,0.72);font-size:17px;line-height:1.55;max-width:540px;",
-                                    "Текст для этого трека пока не найден в базе LRCLIB."
+                                div { class: "imm-clip-placeholder",
+                                    VideoClipIcon { size: 36 }
+                                    div { style: "font-size:17px;font-weight:700;", "Официальный клип для этого трека не найден или заблокирован." }
+                                    div { style: "font-size:13px;color:rgba(255,255,255,0.6);", "Звук продолжает играть без пауз. Попробуй повторить поиск клипа." }
+                                    button {
+                                        class: "white-pill-btn",
+                                        onclick: move |_| state.reload_current_clip(),
+                                        "Повторить"
+                                    }
                                 }
                             }
                         }
                     } else {
-                        rsx! {
-                            div { style: "color:rgba(255,255,255,0.75);font-size:18px;font-weight:700;padding-top:24px;",
-                                "Включи любой трек, чтобы увидеть текст песни."
+                        // ВКЛАДКА 2: ОЧЕРЕДЬ
+                        div { class: "imm-queue-wrap",
+                            div { class: "imm-queue-panel",
+                                div { style: "font-size:13px;font-weight:700;color:rgba(255,255,255,0.65);margin-bottom:8px;", "Сейчас играет" }
+                                div { class: "row selected",
+                                    img { class: "cover", src: "{tr.cover_url}" }
+                                    div { class: "meta",
+                                        div { class: "title active", "{tr.title}" }
+                                        div { class: "sub", "{tr.artist}" }
+                                    }
+                                    div { class: "dur", "{tr.duration_str()}" }
+                                }
+                                div { style: "font-size:13px;font-weight:700;color:rgba(255,255,255,0.65);margin:16px 0 8px;", "Далее в очереди" }
+                                if upcoming.is_empty() {
+                                    div { style: "font-size:14px;color:rgba(255,255,255,0.55);padding:12px 4px;", "Очередь пуста." }
+                                } else {
+                                    for (idx_next, tr_next) in upcoming {
+                                        div {
+                                            key: "imm-up-{tr_next.id}-{idx_next}",
+                                            class: "row",
+                                            onclick: move |_| state.play_from_queue(idx_next),
+                                            img { class: "cover", src: "{tr_next.cover_url}" }
+                                            div { class: "meta",
+                                                div { class: "title", "{tr_next.title}" }
+                                                div { class: "sub", "{tr_next.artist}" }
+                                            }
+                                            div { class: "dur", "{tr_next.duration_str()}" }
+                                        }
+                                    }
+                                }
                             }
                         }
+                    }
+                } else {
+                    div { class: "imm-empty-note", style: "margin:auto;text-align:center;",
+                        "Включи любой трек, чтобы открыть режим «Плеер и текст» и клипы."
                     }
                 }
             }

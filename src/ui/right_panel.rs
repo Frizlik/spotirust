@@ -137,6 +137,14 @@ pub fn RightPanel() -> Element {
                                 }
                             }
 
+                            // Кнопка режима клипа (как «Переключить на клип» в Spotify)
+                            button {
+                                class: "clip-switch-btn",
+                                onclick: move |_| state.open_clip_view(),
+                                VideoClipIcon { size: 16 }
+                                span { "Переключить на клип" }
+                            }
+
                             // Предпросмотр текста песни
                             div {
                                 class: "lyrics-card-mini",

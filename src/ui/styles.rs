@@ -291,12 +291,89 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
 .sub { font-size: 13px; color: var(--text-subdued); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; display: flex; align-items: center; gap: 5px; }
 .dur { font-size: 13px; color: var(--text-subdued); text-align: right; font-variant-numeric: tabular-nums; min-width: 38px; }
 
-/* === ЭКРАН ТЕКСТА ПЕСНИ (LYRICS) === */
-.lyrics-stage { min-height: 100%; padding: 34px 42px 120px; background: linear-gradient(180deg, #1f5366 0%, #163643 44%, var(--background-base) 100%); }
-.lyrics-header { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; }
-.lyrics-header img { width: 64px; height: 64px; border-radius: 6px; object-fit: cover; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
-.lyrics-badge { display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px; background: var(--background-tinted-highlight); color: var(--text-base); padding: 3px 10px; border-radius: 9999px; margin-top: 6px; }
-.lyrics-body { max-width: 780px; display: flex; flex-direction: column; gap: 14px; }
+/* === ЭКРАН «ПЛЕЕР И ТЕКСТ» + РЕЖИМ КЛИПА (IMMERSIVE) === */
+.imm-stage { position: relative; flex: 1; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; border-radius: 8px; }
+.imm-bg-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.42; filter: saturate(1.1) blur(1px); pointer-events: none; z-index: 0; }
+.imm-bg-scrim { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10, 9, 12, 0.45) 0%, rgba(10, 9, 12, 0.72) 100%); pointer-events: none; z-index: 0; }
+.imm-viz-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; transition: opacity 0.25s var(--encore-productive); }
+.imm-viz-canvas.dim { opacity: 0.35; }
+
+.imm-topbar { position: relative; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; flex-shrink: 0; }
+.imm-top-left, .imm-top-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.imm-source-tag { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.65); padding: 4px 10px; border-radius: 9999px; background: rgba(255, 255, 255, 0.08); white-space: nowrap; }
+.imm-pill-btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(20, 18, 22, 0.56); backdrop-filter: blur(12px); color: #ffffff; border-radius: 9999px; padding: 6px 14px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: background-color 0.15s var(--encore-productive), transform 0.12s var(--encore-productive); }
+.imm-pill-btn:hover { background: rgba(255, 255, 255, 0.16); transform: scale(1.02); }
+.imm-pill-btn.strong { background: rgba(0, 0, 0, 0.65); border-color: rgba(255, 255, 255, 0.26); }
+.imm-icon-btn { width: 32px; height: 32px; border-radius: 9999px; border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(20, 18, 22, 0.56); backdrop-filter: blur(12px); color: rgba(255, 255, 255, 0.85); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 0.15s var(--encore-productive), color 0.15s var(--encore-productive), border-color 0.15s var(--encore-productive); }
+.imm-icon-btn:hover { background: rgba(255, 255, 255, 0.16); color: #ffffff; }
+.imm-icon-btn.on { color: #1db954; border-color: rgba(29, 185, 84, 0.55); background: rgba(29, 185, 84, 0.18); }
+
+.imm-tabs { display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 9999px; background: rgba(20, 18, 22, 0.62); backdrop-filter: blur(14px); border: 1px solid rgba(255, 255, 255, 0.1); }
+.imm-tab { border: none; background: transparent; color: rgba(255, 255, 255, 0.72); border-radius: 9999px; padding: 6px 14px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: background-color 0.15s var(--encore-productive), color 0.15s var(--encore-productive); }
+.imm-tab:hover { color: #ffffff; }
+.imm-tab.active { background: #ffffff; color: #000000; }
+
+.imm-body { position: relative; z-index: 4; flex: 1; min-height: 0; display: flex; overflow: hidden; padding: 0 28px 24px; }
+.imm-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 410px) 1fr; gap: 36px; align-items: stretch; width: 100%; }
+.imm-player-col { display: flex; align-items: center; justify-content: center; min-width: 0; }
+.imm-player-card { width: 100%; max-width: 390px; background: rgba(24, 14, 18, 0.68); backdrop-filter: blur(22px); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 18px; padding: 20px; display: flex; flex-direction: column; gap: 18px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.52); }
+.imm-card-head { display: flex; align-items: flex-start; gap: 14px; }
+.imm-cover-wrap { position: relative; width: 88px; height: 88px; flex-shrink: 0; border-radius: 10px; overflow: hidden; background: #262626; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55); }
+.imm-cover { width: 100%; height: 100%; object-fit: cover; display: block; }
+.imm-live-badge { position: absolute; top: 6px; left: 6px; display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 9999px; background: rgba(0, 0, 0, 0.68); color: #ffffff; font-size: 9px; font-weight: 700; white-space: nowrap; }
+.imm-live-dot { width: 5px; height: 5px; border-radius: 9999px; background: #b3b3b3; }
+.imm-live-dot.playing { background: #ff5b6b; box-shadow: 0 0 6px #ff5b6b; }
+.imm-card-meta { flex: 1; min-width: 0; padding-top: 2px; }
+.imm-track-title { font-family: var(--encore-title-font-stack); font-size: 19px; font-weight: 800; color: #ffffff; line-height: 1.22; letter-spacing: -0.02em; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.imm-track-artist { font-size: 13px; color: rgba(255, 255, 255, 0.78); margin-top: 4px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imm-track-artist:hover { color: #ffffff; text-decoration: underline; }
+.imm-track-album { font-size: 11px; color: rgba(255, 255, 255, 0.5); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imm-card-toggles { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.imm-mini-btn { width: 28px; height: 28px; border-radius: 9999px; border: none; background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.76); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background-color 0.14s var(--encore-productive), color 0.14s var(--encore-productive); }
+.imm-mini-btn:hover { background: rgba(255, 255, 255, 0.18); color: #ffffff; }
+.imm-mini-btn.on { color: #1db954; background: rgba(29, 185, 84, 0.18); }
+
+.imm-scrub-wrap { display: flex; flex-direction: column; gap: 6px; }
+.imm-scrub { width: 100%; height: 4px; }
+.imm-scrub-wrap:hover .sp-range { --slider-fill: #ffffff; }
+.imm-scrub-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
+.imm-time-row { display: flex; justify-content: space-between; font-size: 11px; color: rgba(255, 255, 255, 0.65); font-variant-numeric: tabular-nums; }
+.imm-controls { display: flex; align-items: center; justify-content: center; gap: 28px; }
+.imm-play-btn { width: 44px; height: 44px; border-radius: 9999px; background: #ffffff; color: #000000; border: none; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45); transition: transform 0.14s var(--encore-productive), background-color 0.14s var(--encore-productive); }
+.imm-play-btn:hover { transform: scale(1.06); background: #f2f2f2; }
+
+.imm-lyrics-col { overflow-y: auto; padding: 36vh 16px 40vh 4px; min-height: 0; scrollbar-width: thin; }
+.imm-lyrics-list { max-width: 680px; display: flex; flex-direction: column; gap: 18px; }
+.imm-lyric-line { font-size: 27px; font-weight: 800; line-height: 1.32; color: rgba(255, 255, 255, 0.36); cursor: pointer; transition: color 0.2s var(--encore-productive), transform 0.2s var(--encore-productive), text-shadow 0.2s var(--encore-productive); transform-origin: left center; }
+.imm-lyric-line:hover { color: rgba(255, 255, 255, 0.82); }
+.imm-lyric-line.past { color: rgba(255, 255, 255, 0.56); }
+.imm-lyric-line.active { color: #ffffff; transform: scale(1.03); text-shadow: 0 0 28px rgba(255, 255, 255, 0.42); }
+.imm-empty-note { font-size: 16px; font-weight: 600; color: rgba(255, 255, 255, 0.72); line-height: 1.5; max-width: 520px; }
+
+/* Режим клипа (16:9) */
+.imm-clip-stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; width: 100%; }
+.imm-clip-box { position: relative; width: 100%; max-width: 820px; aspect-ratio: 16 / 9; border-radius: 16px; overflow: hidden; background: #000000; box-shadow: 0 26px 70px rgba(0, 0, 0, 0.65); border: 1px solid rgba(255, 255, 255, 0.14); }
+.imm-clip-video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.imm-clip-overlay-top { position: absolute; top: 14px; right: 14px; display: flex; gap: 8px; z-index: 3; }
+.imm-clip-overlay-bottom { position: absolute; left: 16px; right: 16px; bottom: 14px; z-index: 3; padding: 10px 14px; border-radius: 10px; background: linear-gradient(180deg, rgba(0,0,0,0.45), rgba(0,0,0,0.78)); backdrop-filter: blur(8px); }
+.imm-clip-title { font-size: 14px; font-weight: 800; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.imm-clip-ch { font-size: 12px; color: rgba(255, 255, 255, 0.7); margin-top: 2px; }
+.imm-clip-lyric-strip { width: 100%; max-width: 820px; height: 48px; overflow: hidden; display: flex; align-items: center; justify-content: center; position: relative; }
+.imm-clip-lyric-item { display: none; font-size: 19px; font-weight: 800; color: #ffffff; text-align: center; text-shadow: 0 0 22px rgba(255, 255, 255, 0.35); cursor: pointer; }
+.imm-clip-lyric-item.active { display: block; }
+.imm-clip-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; max-width: 480px; padding: 36px; border-radius: 16px; background: rgba(20, 18, 22, 0.65); backdrop-filter: blur(18px); border: 1px solid rgba(255, 255, 255, 0.12); color: rgba(255, 255, 255, 0.9); }
+.imm-clip-spinner { width: 32px; height: 32px; border-radius: 9999px; border: 3px solid rgba(255, 255, 255, 0.2); border-top-color: #1db954; animation: sp-spin 0.8s linear infinite; }
+@keyframes sp-spin { to { transform: rotate(360deg); } }
+
+/* Вкладка очереди внутри иммерсивного экрана */
+.imm-queue-wrap { flex: 1; min-height: 0; display: flex; justify-content: center; overflow-y: auto; width: 100%; }
+.imm-queue-panel { width: 100%; max-width: 640px; background: rgba(20, 18, 22, 0.68); backdrop-filter: blur(22px); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 16px; padding: 20px; align-self: flex-start; }
+
+/* Кнопка «Переключить на клип» в правой колонке */
+.clip-switch-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; padding: 8px 12px; border-radius: 9999px; border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.06); color: #ffffff; font-size: 12px; font-weight: 700; cursor: pointer; transition: background-color 0.15s var(--encore-productive), border-color 0.15s var(--encore-productive), transform 0.12s var(--encore-productive); }
+.clip-switch-btn:hover { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.3); transform: scale(1.01); }
+
+/* === ЭКРАН ТЕКСТА ПЕСНИ (LEGACY + MINI CARD) === */
 .lyric-line { font-family: var(--encore-title-font-stack); font-size: 28px; font-weight: 700; line-height: 1.38; color: rgba(255, 255, 255, 0.42); cursor: pointer; transition: color 0.18s var(--encore-productive), transform 0.18s var(--encore-productive); transform-origin: left center; }
 .lyric-line:hover { color: rgba(255, 255, 255, 0.86); }
 .lyric-line.past { color: rgba(255, 255, 255, 0.72); }
@@ -408,6 +485,13 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
   .track-row { margin: 0 4px; padding: 0 12px; }
   .track-album, .track-date, .track-plays { display: none; }
   .lyrics-stage { padding: 24px 18px 90px; }
+  .imm-topbar { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+  .imm-source-tag { display: none; }
+  .imm-body { padding: 0 12px 16px; overflow-y: auto; }
+  .imm-split { grid-template-columns: 1fr; gap: 18px; align-items: start; }
+  .imm-player-card { max-width: none; }
+  .imm-lyrics-col { padding: 16px 6px 48px; }
+  .imm-lyric-line { font-size: 22px; }
   .lyric-line { font-size: 22px; }
 }
 "#;

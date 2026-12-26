@@ -395,6 +395,16 @@ pub fn RadioIcon(#[props(default = 16)] size: u32) -> Element {
 }
 
 #[component]
+pub fn VideoClipIcon(#[props(default = 18)] size: u32) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "0 0 16 16", fill: "currentColor",
+            path { d: "M1.75 2.5A1.75 1.75 0 0 0 0 4.25v7.5C0 12.716.784 13.5 1.75 13.5h12.5A1.75 1.75 0 0 0 16 11.75v-7.5A1.75 1.75 0 0 0 14.25 2.5zm0 1.5h12.5a.25.25 0 0 1 .25.25v7.5a.25.25 0 0 1-.25.25H1.75a.25.25 0 0 1-.25-.25v-7.5a.25.25 0 0 1 .25-.25" }
+            path { d: "M6.5 5.65v4.7L10.7 8z" }
+        }
+    }
+}
+
+#[component]
 pub fn EqualizerIcon(#[props(default = true)] playing: bool) -> Element {
     rsx! {
         div { class: if playing { "eq-bars playing" } else { "eq-bars" },

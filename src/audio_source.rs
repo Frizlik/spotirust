@@ -1943,6 +1943,396 @@ pub async fn resolve_audio_url(
     Ok(sourced)
 }
 
+/// Информация об официальном клипе для режима «Клип» и фона экрана текста
+#[derive(Clone, Debug, PartialEq)]
+pub struct MusicVideoInfo {
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub stream_url: Option<String>,
+    pub thumbnail_url: String,
+}
+
+fn clip_cache() -> &'static RwLock<HashMap<String, Option<MusicVideoInfo>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Option<MusicVideoInfo>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn score_clip_candidate(
+    cand: &MatchCandidate,
+    expected_duration_sec: u64,
+    artist: &str,
+    track_title: &str,
+) -> Result<i32, &'static str> {
+    let Some(dur) = cand.duration_sec else {
+        return Err("no_duration_or_live");
+    };
+    if dur < 45 {
+        return Err("short_teaser");
+    }
+
+    let clean_target_title = crate::lyrics::clean_track_title(track_title);
+    let title_tokens = extract_tokens(&clean_target_title);
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let primary_artist_tokens = extract_tokens(&primary_artist);
+    let all_artist_tokens = extract_tokens(artist);
+
+    let cand_title_norm = format!(" {} ", normalize_text(&cand.title));
+    let cand_channel_norm = format!(" {} ", normalize_text(&cand.artist_or_channel));
+    let cand_combined_norm = format!("{cand_title_norm}{cand_channel_norm}");
+    let cand_title_lat = format!(" {} ", translit_ru_to_lat(&cand_title_norm));
+    let cand_combined_lat = format!(" {} ", translit_ru_to_lat(&cand_combined_norm));
+    let query_combined_norm = format!(
+        " {} {} ",
+        normalize_text(artist),
+        normalize_text(track_title)
+    );
+    let vt_raw = cand.title.to_lowercase().replace('ё', "е");
+
+    const CLIP_REJECT_WORDS: &[&str] = &[
+        "karaoke",
+        "караоке",
+        "реакция",
+        "reaction",
+        "разбор",
+        "type beat",
+        "тайп бит",
+        "lullaby",
+        "lullabies",
+        "tribute",
+        "slowed",
+        "reverb",
+        "sped up",
+        "nightcore",
+        "cover",
+        "кавер",
+        "live",
+        "concert",
+        "концерт",
+        "shorts",
+        "made popular by",
+        "in the style of",
+        "commercial",
+        "реклама",
+        "promo video",
+        "teaser",
+        "тизер",
+    ];
+    for kw in CLIP_REJECT_WORDS {
+        if (vt_raw.contains(kw) || cand_combined_norm.contains(kw))
+            && !query_combined_norm.contains(kw)
+        {
+            return Err("rejected_clip_kw");
+        }
+    }
+
+    let mut title_matched = 0usize;
+    for tok in &title_tokens {
+        if contains_token_or_translit(&cand_title_norm, &cand_title_lat, tok) {
+            title_matched += 1;
+        }
+    }
+    if !title_tokens.is_empty() && title_matched == 0 {
+        return Err("no_title_match");
+    }
+    if !title_tokens.is_empty() && title_matched * 2 < title_tokens.len() {
+        return Err("weak_title_match");
+    }
+
+    let primary_artist_matched = primary_artist_tokens
+        .iter()
+        .any(|tok| contains_token_or_translit(&cand_combined_norm, &cand_combined_lat, tok));
+    let any_artist_matched = primary_artist_matched
+        || all_artist_tokens
+            .iter()
+            .any(|tok| contains_token_or_translit(&cand_combined_norm, &cand_combined_lat, tok));
+    if !all_artist_tokens.is_empty() && !any_artist_matched {
+        return Err("no_artist_match");
+    }
+
+    let mut score: i32 = if title_matched == title_tokens.len() {
+        120
+    } else {
+        70
+    };
+    if primary_artist_matched {
+        score += 50;
+    } else {
+        score += 20;
+    }
+
+    let ch_lc = cand.artist_or_channel.to_lowercase();
+    let is_artist_channel = ch_lc.contains("vevo")
+        || primary_artist_tokens
+            .first()
+            .map(|a| {
+                contains_token_or_translit(
+                    &cand_channel_norm,
+                    &translit_ru_to_lat(&cand_channel_norm),
+                    a,
+                )
+            })
+            .unwrap_or(false);
+    if is_artist_channel {
+        score += 55;
+    }
+    if vt_raw.contains("official music video")
+        || vt_raw.contains("official video")
+        || vt_raw.contains("премьера клипа")
+        || vt_raw.contains("клип")
+        || ch_lc.contains("vevo")
+    {
+        score += 110;
+    } else if vt_raw.contains("music video") || vt_raw.contains("visualizer") {
+        score += 60;
+    } else if vt_raw.contains("lyric") {
+        score -= 40;
+    }
+
+    if expected_duration_sec > 0 {
+        let diff = dur.abs_diff(expected_duration_sec);
+        if diff <= 45 {
+            score += 40;
+        } else if diff > 180 {
+            score -= 100;
+        }
+    }
+
+    Ok(score)
+}
+
+async fn resolve_video_from_innertube(
+    vid: &str,
+    client_name: &str,
+    client_ver: &str,
+    ua: &str,
+) -> Option<(String, String)> {
+    let (client_obj, client_id_hdr) = if client_name == "IOS" {
+        (
+            serde_json::json!({
+                "clientName": "IOS",
+                "clientVersion": client_ver,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US"
+            }),
+            "5",
+        )
+    } else {
+        (
+            serde_json::json!({
+                "clientName": "ANDROID",
+                "clientVersion": client_ver,
+                "androidSdkVersion": 30,
+                "userAgent": ua,
+                "hl": "en",
+                "gl": "US"
+            }),
+            "3",
+        )
+    };
+    let body = serde_json::json!({
+        "context": { "client": client_obj },
+        "videoId": vid,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let req = http_client()
+        .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+        .header(USER_AGENT, ua)
+        .header(CONTENT_TYPE, "application/json")
+        .header("X-YouTube-Client-Name", client_id_hdr)
+        .header("X-YouTube-Client-Version", client_ver)
+        .json(&body)
+        .send();
+    let resp = tokio::time::timeout(Duration::from_secs(4), req)
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+
+    // Предпочитаем 480p (itag 135) -> 720p (itag 136) -> 360p (itag 134) H.264 video/mp4
+    let mut best_url: Option<String> = None;
+    if let Some(adaptive) = json["streamingData"]["adaptiveFormats"].as_array() {
+        for pref_itag in [135u64, 136u64, 134u64] {
+            if let Some(u) = adaptive.iter().find_map(|f| {
+                let itag = f["itag"].as_u64().unwrap_or(0);
+                let mime = f["mimeType"].as_str().unwrap_or_default().to_lowercase();
+                if itag == pref_itag && mime.contains("video/mp4") && mime.contains("avc1") {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            }) {
+                best_url = Some(u);
+                break;
+            }
+        }
+        if best_url.is_none() {
+            best_url = adaptive.iter().find_map(|f| {
+                let mime = f["mimeType"].as_str().unwrap_or_default().to_lowercase();
+                if mime.starts_with("video/mp4") && mime.contains("avc1") {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            });
+        }
+    }
+    if best_url.is_none() {
+        if let Some(formats) = json["streamingData"]["formats"].as_array() {
+            best_url = formats.iter().find_map(|f| {
+                let itag = f["itag"].as_u64().unwrap_or(0);
+                if itag == 18 {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            });
+        }
+    }
+    let video_url = best_url?;
+    if validate_stream_url(&video_url, ua).await {
+        Some((video_url, ua.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
+    let mut set = JoinSet::new();
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "IOS",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "ANDROID",
+                "20.10.38",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            )
+            .await
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Some(found)))) => {
+                set.abort_all();
+                return Some(found);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Ищет официальный клип для трека и возвращает проксированный `http://127.0.0.1:PORT/stream?key=...` URL.
+pub async fn resolve_music_video(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+) -> Option<MusicVideoInfo> {
+    let clean_id = track_id.trim();
+    let cache_key = if !clean_id.is_empty() {
+        clean_id.to_string()
+    } else {
+        format!("{}|{}", artist.to_lowercase(), title.to_lowercase())
+    };
+    if let Some(cached) = clip_cache().read().await.get(&cache_key).cloned() {
+        eprintln!(
+            "[SpotiRust][Clip] CACHE HIT key=\"{cache_key}\" found={}",
+            cached.is_some()
+        );
+        return cached;
+    }
+
+    let expected_duration_sec = duration_ms / 1000;
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let q1 = format!("{primary_artist} {clean_title} official music video");
+    let q2 = format!("{primary_artist} {clean_title} клип");
+    eprintln!("[SpotiRust][Clip] SEARCH key=\"{cache_key}\" q1=\"{q1}\" q2=\"{q2}\"");
+
+    let (b1, b2) = tokio::join!(search_youtube_candidates(&q1), search_youtube_candidates(&q2));
+    let mut seen = HashMap::<String, (MatchCandidate, i32)>::new();
+    for c in b1.into_iter().chain(b2.into_iter()) {
+        if let Ok(sc) = score_clip_candidate(&c, expected_duration_sec, artist, title) {
+            seen.entry(c.id.clone())
+                .and_modify(|e| {
+                    if sc > e.1 {
+                        *e = (c.clone(), sc);
+                    }
+                })
+                .or_insert((c, sc));
+        }
+    }
+    let mut ranked: Vec<(MatchCandidate, i32)> = seen.into_values().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    for (idx, (c, sc)) in ranked.iter().take(3).enumerate() {
+        eprintln!(
+            "[SpotiRust][Clip]   #{} {} | score={} | ch=\"{}\" | title=\"{}\"",
+            idx + 1,
+            c.id,
+            sc,
+            c.artist_or_channel,
+            c.title
+        );
+    }
+
+    let mut result: Option<MusicVideoInfo> = None;
+    for (cand, _sc) in ranked.into_iter().take(3) {
+        if let Some((raw_url, ua)) = extract_yt_video_stream(&cand.id).await {
+            if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                eprintln!(
+                    "[SpotiRust][Clip] SELECTED vid={} title=\"{}\" url={proxy_url}",
+                    cand.id, cand.title
+                );
+                result = Some(MusicVideoInfo {
+                    thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", cand.id),
+                    video_id: cand.id,
+                    title: cand.title,
+                    channel: cand.artist_or_channel,
+                    stream_url: Some(proxy_url),
+                });
+                break;
+            }
+        }
+    }
+
+    if result.is_none() {
+        eprintln!("[SpotiRust][Clip] NONE found for \"{artist} - {title}\"");
+    }
+
+    clip_cache().write().await.insert(cache_key, result.clone());
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2075,6 +2465,44 @@ mod tests {
         assert_eq!(out[0].id, "1QVd3MnXJH8");
         assert_eq!(out[0].duration_sec, Some(213));
         assert_eq!(out[0].artist_or_channel, "Miyagi - Topic");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_resolves_music_video_clip() {
+        let info = super::resolve_music_video(
+            "sp:weeknd_clip_test",
+            "The Weeknd",
+            "Blinding Lights",
+            200_000,
+        )
+        .await
+        .expect("music video clip must resolve");
+        assert!(!info.video_id.is_empty());
+        let url = info.stream_url.expect("proxy video stream URL must exist");
+        assert!(url.starts_with("http://127.0.0.1:"));
+        println!(
+            "LIVE CLIP OK: vid={} title=\"{}\" ch=\"{}\" url={}",
+            info.video_id, info.title, info.channel, url
+        );
+    }
+
+    #[test]
+    fn clip_scoring_prefers_official_music_video_over_lyrics_and_reaction() {
+        let cands = vec![
+            make_cand("lyr11111111", "The Weeknd - Blinding Lights (Lyrics)", "7clouds", Some(200), false),
+            make_cand("rea22222222", "The Weeknd - Blinding Lights Реакция", "Blogger", Some(260), false),
+            make_cand("mv333333333", "The Weeknd - Blinding Lights (Official Video)", "TheWeekndVEVO", Some(262), false),
+        ];
+        let mut best: Option<(String, i32)> = None;
+        for c in cands {
+            if let Ok(sc) = super::score_clip_candidate(&c, 200, "The Weeknd", "Blinding Lights") {
+                if best.as_ref().map(|b| sc > b.1).unwrap_or(true) {
+                    best = Some((c.id, sc));
+                }
+            }
+        }
+        assert_eq!(best.map(|b| b.0).as_deref(), Some("mv333333333"));
     }
 
     #[tokio::test]

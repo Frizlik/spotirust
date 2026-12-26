@@ -174,9 +174,14 @@ pub struct AppState {
     pub album_view: Signal<Option<AlbumViewData>>,
     pub album_loading: Signal<bool>,
 
-    // Текст песни
+    // Текст песни, визуализатор и режим клипа
+    pub current_audio_source: Signal<String>,
     pub current_lyrics: Signal<Option<LyricsData>>,
     pub lyrics_loading: Signal<bool>,
+    pub current_clip: Signal<Option<audio_source::MusicVideoInfo>>,
+    pub clip_loading: Signal<bool>,
+    pub clip_mode_bg: Signal<bool>,
+    pub lyrics_tab: Signal<u8>,
 
     // Статус-бар
     pub status: Signal<String>,
@@ -417,6 +422,9 @@ impl AppState {
         let mut current_artist_summary = self.current_artist_summary;
         let mut current_lyrics = self.current_lyrics;
         let mut lyrics_loading = self.lyrics_loading;
+        let mut current_audio_source = self.current_audio_source;
+        let mut current_clip = self.current_clip;
+        let mut clip_loading = self.clip_loading;
         let mut recent_tracks = self.recent_tracks;
         let mut play_gen = self.play_gen;
         let mut is_playing = self.is_playing;
@@ -424,6 +432,7 @@ impl AppState {
         let mut status = self.status;
         let queue_sig = self.queue;
         let liked_sig = self.liked_cache;
+        let state = *self;
 
         let list = queue_sig.read().clone();
         let Some(track) = list.get(idx).cloned() else {
@@ -438,8 +447,17 @@ impl AppState {
         current_track.set(Some(track.clone()));
         current_lyrics.set(None);
         lyrics_loading.set(true);
+        current_clip.set(None);
+        clip_loading.set(false);
+        current_audio_source.set(String::new());
         is_err.set(false);
         status.set(format!("Загружаю: {} — {}...", track.artist, track.title));
+
+        if self.current_page() == Page::Lyrics
+            && (*self.lyrics_tab.read() == 1 || *self.clip_mode_bg.read())
+        {
+            state.load_current_clip();
+        }
 
         // Добавляем в «Недавно прослушанные» и «Недавние»
         let mut rec = recent_tracks.read().clone();
@@ -496,6 +514,7 @@ impl AppState {
                         return;
                     }
                     if let Ok(sourced_json) = serde_json::to_string(&sourced) {
+                        current_audio_source.set(format!("{} • Direct", sourced.provider));
                         let _ = document::eval(&format!(
                             "window.__spDeck?.playNow({sourced_json}, {gen})"
                         ));
@@ -1108,6 +1127,57 @@ impl AppState {
 
     pub fn toggle_play(&self) {
         let _ = document::eval("window.__spDeck?.toggle()");
+    }
+
+    pub fn load_current_clip(&self) {
+        let Some(track) = self.current_track.read().clone() else {
+            return;
+        };
+        if self.current_clip.read().is_some() || *self.clip_loading.read() {
+            return;
+        }
+        let mut clip_loading = self.clip_loading;
+        let mut current_clip = self.current_clip;
+        let play_gen = self.play_gen;
+        let gen = *play_gen.read();
+        clip_loading.set(true);
+
+        spawn(async move {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                audio_source::resolve_music_video(
+                    &track.id,
+                    &track.artist,
+                    &track.title,
+                    track.duration_ms,
+                ),
+            )
+            .await;
+
+            if *play_gen.read() == gen {
+                if let Ok(info_opt) = res {
+                    current_clip.set(info_opt);
+                } else {
+                    current_clip.set(None);
+                }
+                clip_loading.set(false);
+            }
+        });
+    }
+
+    pub fn reload_current_clip(&self) {
+        let mut current_clip = self.current_clip;
+        let mut clip_loading = self.clip_loading;
+        current_clip.set(None);
+        clip_loading.set(false);
+        self.load_current_clip();
+    }
+
+    pub fn open_clip_view(&self) {
+        let mut lyrics_tab = self.lyrics_tab;
+        lyrics_tab.set(1);
+        self.navigate(Page::Lyrics);
+        self.load_current_clip();
     }
 
     pub fn set_crossfade(&self, sec: u32) {
