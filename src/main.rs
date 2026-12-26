@@ -448,8 +448,9 @@ window.__spDeck = window.__spDeck || (function() {
                     const pr = el.play();
                     if (pr && typeof pr.catch === 'function') pr.catch(() => {});
                 } else {
+                    const errCode = el.error ? el.error.code : 0;
                     resetAudioDeck(idx);
-                    triggerError('Аудиопоток вернул ошибку при воспроизведении (403/декодер).');
+                    triggerError('Ошибка воспроизведения потока (HTML5 код ' + errCode + '). Попробуй следующий трек или обнови.');
                 }
             });
         });
@@ -722,6 +723,7 @@ window.__spViz = window.__spViz || (function() {
 
         spawn(async move {
             let _ = audio_source::ensure_proxy_server_port().await;
+            let _ = audio_source::ensure_ytdlp_ready().await;
         });
 
         let mut token = state.token;

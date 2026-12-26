@@ -8,12 +8,13 @@
 //!    для прямого двухдекового HTML5 `<audio>` (`#sp-audio-0` / `#sp-audio-1`) — полностью без YouTube `<iframe>`.
 
 use crate::auth::WEB_UA;
+use regex::Regex;
 use reqwest::header::{CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +23,7 @@ use tokio::task::JoinSet;
 
 const MEMORY_CACHE_TTL: Duration = Duration::from_secs(2 * 3600);
 const DISK_URL_TTL_SECS: u64 = 90 * 60;
+const DISK_CACHE_SCHEMA_VER: u32 = 2;
 
 const JIOSAAVN_ENDPOINTS: &[&str] = &[
     "https://saavn.sumit.co/api/search/songs",
@@ -46,6 +48,7 @@ const INVIDIOUS_INSTANCES: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioProvider {
     JioSaavn,
+    SoundCloud,
     YtDlp,
     InnerTube,
     Piped,
@@ -56,6 +59,7 @@ impl AudioProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
             AudioProvider::JioSaavn => "JioSaavn",
+            AudioProvider::SoundCloud => "SoundCloud",
             AudioProvider::YtDlp => "yt-dlp",
             AudioProvider::InnerTube => "InnerTube",
             AudioProvider::Piped => "Piped",
@@ -86,6 +90,8 @@ pub struct SourcedTrack {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DiskMatchEntry {
+    #[serde(default)]
+    schema_ver: u32,
     provider: AudioProvider,
     matched_id: String,
     matched_title: String,
@@ -98,10 +104,26 @@ struct DiskMatchEntry {
 }
 
 #[derive(Clone, Debug)]
-struct ProxyStreamTarget {
-    url: String,
-    ua: String,
-    created: Instant,
+enum ProxyStreamTarget {
+    Upstream {
+        url: String,
+        ua: String,
+        created: Instant,
+    },
+    Buffered {
+        data: Arc<Vec<u8>>,
+        content_type: String,
+        created: Instant,
+    },
+}
+
+impl ProxyStreamTarget {
+    fn created(&self) -> Instant {
+        match self {
+            ProxyStreamTarget::Upstream { created, .. } => *created,
+            ProxyStreamTarget::Buffered { created, .. } => *created,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -260,13 +282,13 @@ async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
     let key = format!("s{id}");
     {
         let mut map = proxy_stream_map().write().await;
-        if map.len() > 500 {
-            let cutoff = Duration::from_secs(2 * 3600);
-            map.retain(|_, v| v.created.elapsed() < cutoff);
+        if map.len() > 250 {
+            let cutoff = Duration::from_secs(90 * 60);
+            map.retain(|_, v| v.created().elapsed() < cutoff);
         }
         map.insert(
             key.clone(),
-            ProxyStreamTarget {
+            ProxyStreamTarget::Upstream {
                 url,
                 ua,
                 created: Instant::now(),
@@ -274,6 +296,124 @@ async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
         );
     }
     Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    let port = ensure_proxy_server_port().await.ok()?;
+    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
+    let key = format!("b{id}");
+    {
+        let mut map = proxy_stream_map().write().await;
+        // Ограничиваем количество буферизованных аудиотреков в RAM (до ~24 треков ~70-90 МБ)
+        let mut buf_keys: Vec<(String, Instant)> = map
+            .iter()
+            .filter_map(|(k, v)| match v {
+                ProxyStreamTarget::Buffered { created, .. } => Some((k.clone(), *created)),
+                _ => None,
+            })
+            .collect();
+        if buf_keys.len() >= 24 {
+            buf_keys.sort_by_key(|(_, ts)| *ts);
+            let drop_n = buf_keys.len() - 20;
+            for (old_k, _) in buf_keys.into_iter().take(drop_n) {
+                map.remove(&old_k);
+            }
+        }
+        map.insert(
+            key.clone(),
+            ProxyStreamTarget::Buffered {
+                data: Arc::new(data),
+                content_type: content_type.to_string(),
+                created: Instant::now(),
+            },
+        );
+    }
+    Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+async fn serve_buffered_to_socket(
+    mut socket: TcpStream,
+    data: Arc<Vec<u8>>,
+    content_type: &str,
+    range_hdr: Option<String>,
+    head_only: bool,
+) {
+    let total = data.len();
+    if total == 0 {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let (status_line, start, end, content_range_hdr) = if let Some(ref rh) = range_hdr {
+        if let Some(spec) = rh.trim().strip_prefix("bytes=") {
+            let first_range = spec.split(',').next().unwrap_or("").trim();
+            if let Some((s_str, e_str)) = first_range.split_once('-') {
+                let s_str = s_str.trim();
+                let e_str = e_str.trim();
+                let parsed = if s_str.is_empty() {
+                    // bytes=-SUFFIX
+                    e_str.parse::<usize>().ok().map(|suf| {
+                        let start = total.saturating_sub(suf);
+                        (start, total - 1)
+                    })
+                } else {
+                    s_str.parse::<usize>().ok().map(|s| {
+                        let e = if e_str.is_empty() {
+                            total - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                        };
+                        (s, e)
+                    })
+                };
+                match parsed {
+                    Some((s, e)) if s < total && s <= e => (
+                        "HTTP/1.1 206 Partial Content",
+                        s,
+                        e,
+                        Some(format!("Content-Range: bytes {s}-{e}/{total}\r\n")),
+                    ),
+                    _ => {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                }
+            } else {
+                ("HTTP/1.1 200 OK", 0, total - 1, None)
+            }
+        } else {
+            ("HTTP/1.1 200 OK", 0, total - 1, None)
+        }
+    } else {
+        ("HTTP/1.1 200 OK", 0, total - 1, None)
+    };
+
+    let len = end - start + 1;
+    let mut header = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
+    );
+    if let Some(cr) = content_range_hdr {
+        header.push_str(&cr);
+    }
+    header.push_str("Connection: close\r\n\r\n");
+
+    if socket.write_all(header.as_bytes()).await.is_err() || head_only {
+        return;
+    }
+    let slice = &data[start..=end];
+    for chunk in slice.chunks(65536) {
+        if socket.write_all(chunk).await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn handle_proxy_http(mut socket: TcpStream) {
@@ -328,7 +468,16 @@ async fn handle_proxy_http(mut socket: TcpStream) {
         return;
     };
 
-    stream_upstream_to_socket(socket, &t.url, &t.ua, range_hdr, head_only).await;
+    match t {
+        ProxyStreamTarget::Upstream { url, ua, .. } => {
+            stream_upstream_to_socket(socket, &url, &ua, range_hdr, head_only).await;
+        }
+        ProxyStreamTarget::Buffered {
+            data, content_type, ..
+        } => {
+            serve_buffered_to_socket(socket, data, &content_type, range_hdr, head_only).await;
+        }
+    }
 }
 
 /// Проксирует поток с поддержкой `Range` (перемотка) и CORS.
@@ -439,6 +588,29 @@ async fn validate_stream_url(url: &str, ua: &str) -> bool {
         Ok(Ok(resp)) => resp.status().is_success() || resp.status().as_u16() == 206,
         _ => false,
     }
+}
+
+/// Полная валидация аудиопотока: для `googlevideo.com` дополнительно проверяет смещение 1.5 МБ
+/// (`206` или `416` для коротких файлов = поток НЕ режется YouTube 403 на 0:56!).
+async fn validate_full_stream_url(url: &str, ua: &str) -> bool {
+    if !validate_stream_url(url, ua).await {
+        return false;
+    }
+    if url.contains("googlevideo.com") {
+        let req2 = stream_client()
+            .get(url)
+            .header(USER_AGENT, ua)
+            .header(RANGE, "bytes=1500000-1500001")
+            .send();
+        return match tokio::time::timeout(Duration::from_secs(2), req2).await {
+            Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                code == 200 || code == 206 || code == 416
+            }
+            _ => false,
+        };
+    }
+    true
 }
 
 // ============================================================================
@@ -969,98 +1141,463 @@ async fn resolve_from_jiosaavn(
 }
 
 // ============================================================================
-// ИСТОЧНИК 2A (WINDOWS): YT-DLP (АНАЛОГ YtDlpEngine В SPOTUBE)
+// ИСТОЧНИК 2: SOUNDCLOUD API (160kbps НЕЗАШИФРОВАННЫЙ AAC fMP4 / PROGRESSIVE)
 // ============================================================================
 
-#[cfg(target_os = "windows")]
-async fn resolve_from_ytdlp(
+fn sc_client_id_cache() -> &'static RwLock<Option<(String, Instant)>> {
+    static CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+async fn get_soundcloud_client_id() -> Option<String> {
+    if let Some((cid, ts)) = sc_client_id_cache().read().await.clone() {
+        if ts.elapsed() < Duration::from_secs(6 * 3600) {
+            return Some(cid);
+        }
+    }
+
+    let html = tokio::time::timeout(
+        Duration::from_secs(4),
+        http_client().get("https://soundcloud.com").send(),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .text()
+    .await
+    .ok()?;
+
+    static RE_JS: OnceLock<Regex> = OnceLock::new();
+    static RE_CID: OnceLock<Regex> = OnceLock::new();
+    let re_js = RE_JS
+        .get_or_init(|| Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[0-9a-zA-Z\-]+\.js"#).unwrap());
+    let re_cid = RE_CID.get_or_init(|| Regex::new(r#"client_id:"([a-zA-Z0-9]{20,40})""#).unwrap());
+
+    let mut urls: Vec<String> = re_js.find_iter(&html).map(|m| m.as_str().to_string()).collect();
+    urls.dedup();
+    // Последние бандлы SoundCloud содержат client_id
+    for js_url in urls.into_iter().rev().take(6) {
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(3), http_client().get(&js_url).send()).await
+        {
+            if let Ok(js) = resp.text().await {
+                if let Some(cap) = re_cid.captures(&js) {
+                    let cid = cap[1].to_string();
+                    *sc_client_id_cache().write().await = Some((cid.clone(), Instant::now()));
+                    eprintln!("[SpotiRust][SoundCloud] extracted client_id={cid}");
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn download_soundcloud_hls_fmp4(m3u8_url: &str) -> Option<(Vec<u8>, &'static str)> {
+    let m3u8_bytes = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream_client()
+            .get(m3u8_url)
+            .header(USER_AGENT, WEB_UA)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .bytes()
+    .await
+    .ok()?;
+
+    let txt = String::from_utf8_lossy(&m3u8_bytes);
+    // Отбрасываем DRM / SAMPLE-AES зашифрованные потоки
+    if txt.contains("#EXT-X-KEY") {
+        return None;
+    }
+
+    static RE_MAP: OnceLock<Regex> = OnceLock::new();
+    let re_map = RE_MAP.get_or_init(|| Regex::new(r#"#EXT-X-MAP:URI="([^"]+)""#).unwrap());
+    let init_url = re_map.captures(&txt).map(|c| c[1].to_string());
+    let seg_urls: Vec<String> = txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("http"))
+        .map(ToString::to_string)
+        .collect();
+    if seg_urls.is_empty() || seg_urls.len() > 140 {
+        return None;
+    }
+
+    let mut all_urls: Vec<String> = Vec::with_capacity(seg_urls.len() + 1);
+    let content_type = if let Some(iu) = init_url {
+        all_urls.push(iu);
+        "audio/mp4"
+    } else {
+        "audio/mpeg"
+    };
+    all_urls.extend(seg_urls);
+
+    let total_parts = all_urls.len();
+    let mut parts: Vec<Option<Vec<u8>>> = vec![None; total_parts];
+    let mut queue = all_urls.into_iter().enumerate();
+    let mut set = JoinSet::new();
+
+    for _ in 0..10 {
+        if let Some((idx, url)) = queue.next() {
+            set.spawn(async move {
+                let bytes = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    stream_client().get(&url).header(USER_AGENT, WEB_UA).send(),
+                )
+                .await
+                .ok()?
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .bytes()
+                .await
+                .ok()?;
+                Some((idx, bytes.to_vec()))
+            });
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Some((idx, bytes))))) => {
+                parts[idx] = Some(bytes);
+                if let Some((nidx, nurl)) = queue.next() {
+                    set.spawn(async move {
+                        let bytes = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            stream_client().get(&nurl).header(USER_AGENT, WEB_UA).send(),
+                        )
+                        .await
+                        .ok()?
+                        .ok()?
+                        .error_for_status()
+                        .ok()?
+                        .bytes()
+                        .await
+                        .ok()?;
+                        Some((nidx, bytes.to_vec()))
+                    });
+                }
+            }
+            Ok(Some(_)) => {
+                set.abort_all();
+                return None;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                return None;
+            }
+        }
+    }
+
+    let mut stitched = Vec::new();
+    for p in parts {
+        let bytes = p?;
+        stitched.extend_from_slice(&bytes);
+    }
+    if stitched.len() < 16_384 {
+        return None;
+    }
+    Some((stitched, content_type))
+}
+
+#[derive(Clone, Debug)]
+struct ScResolved {
+    proxy_url: String,
+    id: String,
+    title: String,
+    artist: String,
+    duration_sec: u64,
+    score: i32,
+    quality: String,
+}
+
+async fn resolve_from_soundcloud(
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
-) -> Option<Vec<(MatchCandidate, i32)>> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+) -> Option<ScResolved> {
+    let cid = get_soundcloud_client_id().await?;
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let q = format!("{primary_artist} {clean_title}");
+    let url = format!(
+        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=10",
+        urlencoding::encode(&q),
+        cid
+    );
 
-    let mut exe_candidates: Vec<PathBuf> = Vec::new();
+    let resp = tokio::time::timeout(Duration::from_secs(4), http_client().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let items = json["collection"].as_array()?;
+
+    // Храним метаданные трансcode URL и track_authorization отдельно по id
+    let mut meta_by_id: HashMap<String, (String, String, bool, String)> = HashMap::new();
+    let mut cands = Vec::new();
+
+    for item in items {
+        let dur_ms = item["duration"].as_u64().unwrap_or(0);
+        let dur_sec = dur_ms / 1000;
+        if dur_sec < 45 {
+            continue;
+        }
+        if expected_duration_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 18 {
+            continue;
+        }
+        let Some(transcodings) = item["media"]["transcodings"].as_array() else {
+            continue;
+        };
+        // Берём ТОЛЬКО незашифрованные потоки (protocol == "progressive" или "hls", snipped == false)
+        let chosen_tc = transcodings
+            .iter()
+            .find(|tc| {
+                tc["format"]["protocol"].as_str() == Some("progressive")
+                    && tc["snipped"].as_bool() != Some(true)
+            })
+            .or_else(|| {
+                transcodings.iter().find(|tc| {
+                    tc["format"]["protocol"].as_str() == Some("hls")
+                        && tc["format"]["mime_type"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .starts_with("audio/mp4")
+                        && tc["snipped"].as_bool() != Some(true)
+                })
+            })
+            .or_else(|| {
+                transcodings.iter().find(|tc| {
+                    tc["format"]["protocol"].as_str() == Some("hls")
+                        && tc["snipped"].as_bool() != Some(true)
+                })
+            });
+        let Some(tc) = chosen_tc else {
+            continue;
+        };
+        let Some(tc_url) = tc["url"].as_str() else {
+            continue;
+        };
+        let is_progressive = tc["format"]["protocol"].as_str() == Some("progressive");
+        let preset = tc["preset"].as_str().unwrap_or("aac_160k").to_string();
+        let ta = item["track_authorization"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let sc_id = item["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
+        if sc_id.is_empty() {
+            continue;
+        }
+        let sc_title = item["title"].as_str().unwrap_or_default().to_string();
+        let sc_user = item["user"]["username"].as_str().unwrap_or_default().to_string();
+        meta_by_id.insert(sc_id.clone(), (tc_url.to_string(), ta, is_progressive, preset.clone()));
+        cands.push(MatchCandidate {
+            id: sc_id,
+            title: sc_title,
+            artist_or_channel: sc_user,
+            duration_sec: Some(dur_sec),
+            is_ytm_song: false,
+            direct_url: None,
+            user_agent: WEB_UA.to_string(),
+            quality_tag: preset,
+        });
+    }
+
+    let (accepted, _) = evaluate_and_rank(cands, expected_duration_sec, artist, title, 180);
+    for (cand, sc) in accepted.into_iter().take(2) {
+        let Some((tc_url, ta, is_progressive, preset)) = meta_by_id.get(&cand.id).cloned() else {
+            continue;
+        };
+        let mut resolve_url = format!("{tc_url}?client_id={cid}");
+        if !ta.is_empty() {
+            resolve_url.push_str(&format!("&track_authorization={}", urlencoding::encode(&ta)));
+        }
+        let Ok(Ok(r)) =
+            tokio::time::timeout(Duration::from_secs(4), http_client().get(&resolve_url).send())
+                .await
+        else {
+            continue;
+        };
+        if !r.status().is_success() {
+            continue;
+        }
+        let Ok(j) = r.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(media_url) = j["url"].as_str() else {
+            continue;
+        };
+
+        if is_progressive {
+            if validate_stream_url(media_url, WEB_UA).await {
+                if let Some(proxy_url) =
+                    register_proxy_stream(media_url.to_string(), WEB_UA.to_string()).await
+                {
+                    return Some(ScResolved {
+                        proxy_url,
+                        id: cand.id,
+                        title: cand.title,
+                        artist: cand.artist_or_channel,
+                        duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                        score: sc,
+                        quality: preset,
+                    });
+                }
+            }
+        } else if let Some((stitched, ct)) = download_soundcloud_hls_fmp4(media_url).await {
+            let kb = stitched.len() / 1024;
+            if let Some(proxy_url) = register_buffered_stream(stitched, ct).await {
+                eprintln!(
+                    "[SpotiRust][SoundCloud] BUFFERED fMP4 {kb}KB ({preset}, {ct}) for \"{} - {}\"",
+                    cand.artist_or_channel, cand.title
+                );
+                return Some(ScResolved {
+                    proxy_url,
+                    id: cand.id,
+                    title: cand.title,
+                    artist: cand.artist_or_channel,
+                    duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                    score: sc,
+                    quality: preset,
+                });
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// ИСТОЧНИК 3A (WINDOWS): YT-DLP AUTO-ENGINE (АНАЛОГ YtDlpEngine В SPOTUBE)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+fn ytdlp_download_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(target_os = "windows")]
+fn find_ytdlp_binary() -> Option<PathBuf> {
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             let local = dir.join("yt-dlp.exe");
             if local.exists() {
-                exe_candidates.push(local);
+                return Some(local);
             }
         }
     }
     if let Some(data_dir) = dirs::data_local_dir() {
         let app_ytdlp = data_dir.join("spotirust").join("yt-dlp.exe");
-        if app_ytdlp.exists() {
-            exe_candidates.push(app_ytdlp);
+        if app_ytdlp.exists() && std::fs::metadata(&app_ytdlp).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+            return Some(app_ytdlp);
         }
-    }
-    exe_candidates.push(PathBuf::from("yt-dlp"));
-
-    let primary_artist = crate::artist::primary_artist_name(artist);
-    let clean_title = crate::lyrics::clean_track_title(title);
-    let search_arg = format!("ytsearch3:{primary_artist} {clean_title} audio");
-
-    for bin in exe_candidates {
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.args([
-            "--no-playlist",
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio",
-            "--dump-json",
-            &search_arg,
-        ])
-        .creation_flags(CREATE_NO_WINDOW);
-
-        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(9), cmd.output()).await else {
-            continue;
-        };
-        if !out.status.success() {
-            continue;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut cands = Vec::new();
-        for line in stdout.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let Some(audio_url) = v["url"].as_str().filter(|u| u.starts_with("http")) else {
-                continue;
-            };
-            let ua = v["http_headers"]["User-Agent"]
-                .as_str()
-                .unwrap_or(WEB_UA)
-                .to_string();
-            cands.push(MatchCandidate {
-                id: v["id"].as_str().unwrap_or_default().to_string(),
-                title: v["title"].as_str().unwrap_or_default().to_string(),
-                artist_or_channel: v["channel"]
-                    .as_str()
-                    .or_else(|| v["uploader"].as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                duration_sec: v["duration"].as_f64().filter(|&d| d > 0.0).map(|d| d as u64),
-                is_ytm_song: false,
-                direct_url: Some(audio_url.to_string()),
-                user_agent: ua,
-                quality_tag: "m4a".to_string(),
-            });
-        }
-        let (accepted, _) = evaluate_and_rank(cands, expected_duration_sec, artist, title, -120);
-        if !accepted.is_empty() {
-            return Some(accepted);
-        }
-        break;
     }
     None
 }
 
+/// На Windows автоматически однократно скачивает официальный `yt-dlp.exe` в `%LOCALAPPDATA%\spotirust\yt-dlp.exe`,
+/// если его нет рядом с `.exe` (как в Spotube `YtDlpEngine`).
+#[cfg(target_os = "windows")]
+pub async fn ensure_ytdlp_ready() -> Option<PathBuf> {
+    if let Some(p) = find_ytdlp_binary() {
+        return Some(p);
+    }
+    let _guard = ytdlp_download_lock().lock().await;
+    if let Some(p) = find_ytdlp_binary() {
+        return Some(p);
+    }
+    let dir = dirs::data_local_dir()?.join("spotirust");
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join("yt-dlp.exe");
+    let tmp = dir.join("yt-dlp.exe.tmp");
+
+    eprintln!("[SpotiRust][yt-dlp] Автозагрузка yt-dlp.exe в {}...", target.display());
+    let dl_client = reqwest::Client::builder()
+        .user_agent(WEB_UA)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .ok()?;
+    let resp = dl_client
+        .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        eprintln!("[SpotiRust][yt-dlp] Не удалось скачать yt-dlp.exe: HTTP {}", resp.status());
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 1_000_000 {
+        return None;
+    }
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+        eprintln!("[SpotiRust][yt-dlp] Готово ({} МБ)!", bytes.len() / 1_048_576);
+        return Some(target);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    None
+}
+
 #[cfg(not(target_os = "windows"))]
-async fn resolve_from_ytdlp(
-    _artist: &str,
-    _title: &str,
-    _expected_duration_sec: u64,
-) -> Option<Vec<(MatchCandidate, i32)>> {
+pub async fn ensure_ytdlp_ready() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+async fn run_ytdlp_for_video(vid: &str, format_spec: &str) -> Option<(String, String)> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let bin = match find_ytdlp_binary() {
+        Some(p) => p,
+        None => PathBuf::from("yt-dlp"),
+    };
+    let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        format_spec,
+        "--dump-json",
+        &watch_url,
+    ])
+    .creation_flags(CREATE_NO_WINDOW);
+
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().next()?;
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let media_url = v["url"].as_str()?.to_string();
+    let ua = v["http_headers"]["User-Agent"]
+        .as_str()
+        .unwrap_or(WEB_UA)
+        .to_string();
+    if validate_full_stream_url(&media_url, &ua).await {
+        Some((media_url, ua))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn run_ytdlp_for_video(_vid: &str, _format_spec: &str) -> Option<(String, String)> {
     None
 }
 
@@ -1365,7 +1902,7 @@ async fn resolve_stream_from_innertube(
             })
         })?;
     let audio_url = best["url"].as_str()?.to_string();
-    if validate_stream_url(&audio_url, ua).await {
+    if validate_full_stream_url(&audio_url, ua).await {
         Some((audio_url, ua.to_string(), AudioProvider::InnerTube))
     } else {
         None
@@ -1447,9 +1984,14 @@ async fn resolve_stream_from_invidious(
     }
 }
 
-/// Параллельно извлекает прямой `audio/mp4` поток для YouTube `video_id`:
-/// InnerTube (`IOS`, `ANDROID`, `ANDROID_VR`) + Piped + Invidious.
+/// Параллельно извлекает полный проверенный `audio/mp4` поток для YouTube `video_id`:
+/// Windows `yt-dlp` (первый и самый надёжный — 206 до конца трека!) + InnerTube (`IOS`, `ANDROID`, `ANDROID_VR`) + Piped + Invidious.
 async fn extract_yt_audio_stream(vid: &str) -> Option<(String, String, AudioProvider)> {
+    // На Windows сначала пробуем yt-dlp напрямую по проверенному video_id (без 403 после 1 МБ!)
+    if let Some((u, ua)) = run_ytdlp_for_video(vid, "bestaudio[ext=m4a]/bestaudio").await {
+        return Some((u, ua, AudioProvider::YtDlp));
+    }
+
     let mut set = JoinSet::new();
     {
         let v = vid.to_string();
@@ -1562,8 +2104,11 @@ pub async fn resolve_audio_url(
         let disk = load_disk_cache().await;
         if let Some(entry) = disk.get(clean_id).cloned() {
             let age = now_unix_secs().saturating_sub(entry.cached_at_unix);
-            // Если URL свежий и проходит быструю проверку Range: bytes=0-1 -> мгновенный запуск без поиска!
-            if age < DISK_URL_TTL_SECS && validate_stream_url(&entry.audio_url, &entry.user_agent).await {
+            // Принимаем только актуальную схему кэша + полную проверку потока (без 403 после 1 МБ!)
+            if entry.schema_ver == DISK_CACHE_SCHEMA_VER
+                && age < DISK_URL_TTL_SECS
+                && validate_full_stream_url(&entry.audio_url, &entry.user_agent).await
+            {
                 if let Some(proxy_url) =
                     register_proxy_stream(entry.audio_url.clone(), entry.user_agent.clone()).await
                 {
@@ -1589,10 +2134,15 @@ pub async fn resolve_audio_url(
                     }
                     return Ok(sourced);
                 }
-            } else if matches!(
-                entry.provider,
-                AudioProvider::InnerTube | AudioProvider::Piped | AudioProvider::Invidious
-            ) && entry.matched_id.len() == 11
+            } else if entry.schema_ver == DISK_CACHE_SCHEMA_VER
+                && matches!(
+                    entry.provider,
+                    AudioProvider::YtDlp
+                        | AudioProvider::InnerTube
+                        | AudioProvider::Piped
+                        | AudioProvider::Invidious
+                )
+                && entry.matched_id.len() == 11
             {
                 // URL протух, но matched_id (YouTube video_id) уже известен -> обновляем только поток без поиска!
                 if let Some((fresh_url, ua, prov)) = extract_yt_audio_stream(&entry.matched_id).await {
@@ -1614,6 +2164,7 @@ pub async fn resolve_audio_url(
                         save_disk_match(
                             clean_id,
                             DiskMatchEntry {
+                                schema_ver: DISK_CACHE_SCHEMA_VER,
                                 provider: prov,
                                 matched_id: entry.matched_id,
                                 matched_title: entry.matched_title,
@@ -1684,6 +2235,7 @@ pub async fn resolve_audio_url(
             save_disk_match(
                 clean_id,
                 DiskMatchEntry {
+                    schema_ver: DISK_CACHE_SCHEMA_VER,
                     provider: AudioProvider::JioSaavn,
                     matched_id: win.id,
                     matched_title: win.title,
@@ -1707,70 +2259,34 @@ pub async fn resolve_audio_url(
     }
 
     // ------------------------------------------------------------------------
-    // ИСТОЧНИК 2A: Windows yt-dlp (если установлен)
+    // ИСТОЧНИК 2: SoundCloud (160kbps незашифрованный AAC fMP4 в локальном RAM-буфере, 0% 403!)
     // ------------------------------------------------------------------------
-    if let Some(dlp_ranked) = resolve_from_ytdlp(artist, title, expected_duration_sec).await {
-        let mut valid_streams: Vec<(MatchCandidate, i32, String)> = Vec::new();
-        for (cand, sc) in dlp_ranked.into_iter().take(3) {
-            if let Some(ref raw_url) = cand.direct_url {
-                if validate_stream_url(raw_url, &cand.user_agent).await {
-                    if let Some(proxy_url) =
-                        register_proxy_stream(raw_url.clone(), cand.user_agent.clone()).await
-                    {
-                        valid_streams.push((cand, sc, proxy_url));
-                        if valid_streams.len() >= 2 {
-                            break;
-                        }
-                    }
-                }
-            }
+    if let Some(sc_res) = resolve_from_soundcloud(artist, title, expected_duration_sec).await {
+        let sourced = SourcedTrack {
+            stream_url: sc_res.proxy_url,
+            fallback_urls: Vec::new(),
+            provider: AudioProvider::SoundCloud.as_str().to_string(),
+            matched_id: sc_res.id,
+            matched_title: sc_res.title,
+            matched_artist: sc_res.artist,
+            duration_sec: sc_res.duration_sec,
+            score: sc_res.score,
+        };
+        eprintln!(
+            "[SpotiRust][SourcedTrack] SELECTED source=SoundCloud ({}) | \"{}\" - \"{}\" | dur={}s | score={}",
+            sc_res.quality, sourced.matched_artist, sourced.matched_title, sourced.duration_sec, sourced.score
+        );
+        if let Some(key) = cache_key {
+            memory_cache()
+                .write()
+                .await
+                .insert(key, (sourced.clone(), Instant::now()));
         }
-        if !valid_streams.is_empty() {
-            let (win, win_score, main_proxy) = valid_streams.remove(0);
-            let fallbacks: Vec<String> = valid_streams.into_iter().map(|(_, _, u)| u).collect();
-            let raw_url = win.direct_url.clone().unwrap_or_default();
-            let dur = win.duration_sec.unwrap_or(expected_duration_sec);
-            let sourced = SourcedTrack {
-                stream_url: main_proxy,
-                fallback_urls: fallbacks,
-                provider: AudioProvider::YtDlp.as_str().to_string(),
-                matched_id: win.id.clone(),
-                matched_title: win.title.clone(),
-                matched_artist: win.artist_or_channel.clone(),
-                duration_sec: dur,
-                score: win_score,
-            };
-            eprintln!(
-                "[SpotiRust][SourcedTrack] SELECTED source=yt-dlp | \"{}\" - \"{}\" | dur={}s | score={}",
-                sourced.matched_artist, sourced.matched_title, dur, win_score
-            );
-            save_disk_match(
-                clean_id,
-                DiskMatchEntry {
-                    provider: AudioProvider::YtDlp,
-                    matched_id: win.id,
-                    matched_title: win.title,
-                    matched_artist: win.artist_or_channel,
-                    duration_sec: dur,
-                    score: win_score,
-                    audio_url: raw_url,
-                    user_agent: win.user_agent,
-                    cached_at_unix: now_unix_secs(),
-                },
-            )
-            .await;
-            if let Some(key) = cache_key {
-                memory_cache()
-                    .write()
-                    .await
-                    .insert(key, (sourced.clone(), Instant::now()));
-            }
-            return Ok(sourced);
-        }
+        return Ok(sourced);
     }
 
     // ------------------------------------------------------------------------
-    // ИСТОЧНИК 2B + 3: YouTube Music / YouTube MatchAlgorithm -> InnerTube + Piped / Invidious
+    // ИСТОЧНИК 3: YouTube Music / YouTube MatchAlgorithm -> Windows yt-dlp + InnerTube + Piped / Invidious
     // ------------------------------------------------------------------------
     let ytm_q = format!("{primary_artist} {clean_title}");
     let yt_q = format!("{primary_artist} - {clean_title}");
@@ -1921,6 +2437,7 @@ pub async fn resolve_audio_url(
     save_disk_match(
         clean_id,
         DiskMatchEntry {
+            schema_ver: DISK_CACHE_SCHEMA_VER,
             provider: prov,
             matched_id: win.id,
             matched_title: win.title,
@@ -2206,6 +2723,16 @@ async fn resolve_video_from_innertube(
 }
 
 async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
+    // На Windows сначала пробуем yt-dlp для полного 480p/720p H.264 MP4 клипа без 403
+    if let Some(found) = run_ytdlp_for_video(
+        vid,
+        "bestvideo[ext=mp4][height<=720][vcodec^=avc1]/best[ext=mp4][height<=720]",
+    )
+    .await
+    {
+        return Some(found);
+    }
+
     let mut set = JoinSet::new();
     {
         let v = vid.to_string();
@@ -2508,11 +3035,18 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_spotube_sourced_track_jiosaavn_and_fallback() {
+        let local_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
         for (tid, art, title, dur) in [
-            ("sp:saavn_spotube_1", "Arijit Singh", "Kesariya", 268u64),
-            ("sp:santiz_spotube_1", "Santiz", "Забытый бала", 222u64),
-            ("sp:yasmi_spotube_1", "YASMI", "Давай заново 2", 94u64),
-            ("sp:weeknd_spotube_1", "The Weeknd", "Blinding Lights", 200u64),
+            ("sp:saavn_v2_1", "Arijit Singh", "Kesariya", 268u64),
+            ("sp:bbt_v2_1", "Big Baby Tape", "Gimme The Loot", 133u64),
+            ("sp:santiz_v2_1", "Santiz", "Забытый бала", 222u64),
+            ("sp:yasmi_v2_1", "YASMI", "Давай заново 2", 94u64),
+            ("sp:weeknd_v2_1", "The Weeknd", "Blinding Lights", 200u64),
         ] {
             let t0 = std::time::Instant::now();
             let res = super::resolve_audio_url(tid, art, title, dur * 1000)
@@ -2520,6 +3054,44 @@ mod tests {
                 .expect("track must resolve to direct <audio> stream");
             let ms = t0.elapsed().as_millis();
             assert!(res.stream_url.starts_with("http://127.0.0.1:"));
+
+            // Имитируем точный запрос WebView2 <audio>: GET с Range: bytes=0-65535 + проверка CORS + проверка >1.5MB
+            let r1 = local_client
+                .get(&res.stream_url)
+                .header(reqwest::header::RANGE, "bytes=0-65535")
+                .send()
+                .await
+                .expect("proxy start request must succeed");
+            assert!(
+                r1.status().as_u16() == 200 || r1.status().as_u16() == 206,
+                "start status for {} - {} was {}",
+                art,
+                title,
+                r1.status()
+            );
+            assert_eq!(
+                r1.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+            let start_bytes = r1.bytes().await.expect("must read audio bytes");
+            assert!(start_bytes.len() >= 16384, "too few start bytes");
+
+            let r2 = local_client
+                .get(&res.stream_url)
+                .header(reqwest::header::RANGE, "bytes=1500000-1504095")
+                .send()
+                .await
+                .expect("proxy mid request must succeed");
+            let mid_code = r2.status().as_u16();
+            assert!(
+                mid_code == 200 || mid_code == 206 || mid_code == 416,
+                "1.5MB range for {} - {} failed with {}",
+                art,
+                title,
+                mid_code
+            );
 
             let t1 = std::time::Instant::now();
             let res_cached = super::resolve_audio_url(tid, art, title, dur * 1000)
@@ -2529,8 +3101,8 @@ mod tests {
             assert_eq!(res.provider, res_cached.provider);
             assert!(cached_ms < 50);
             println!(
-                "LIVE SPOTUBE OK: {} - {} -> provider={} id={} score={} url={} (first={}ms, cached={}ms)",
-                art, title, res.provider, res.matched_id, res.score, res.stream_url, ms, cached_ms
+                "LIVE FULL-AUDIO OK: {} - {} -> provider={} id={} score={} start={}B mid_http={} (first={}ms, cached={}ms)",
+                art, title, res.provider, res.matched_id, res.score, start_bytes.len(), mid_code, ms, cached_ms
             );
         }
     }
