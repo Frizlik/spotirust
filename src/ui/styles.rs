@@ -68,6 +68,17 @@ html, body { background: #000000; color: var(--text-base); user-select: none; -w
 .top-search-input { flex: 1; min-width: 0; background: transparent; border: none; color: var(--text-base); font-size: 14px; font-weight: 400; outline: none; }
 .top-search-input::placeholder { color: var(--text-subdued); }
 .search-divider { width: 1px; height: 24px; background: var(--essential-subdued); opacity: 0.4; flex-shrink: 0; }
+.top-search-box { position: relative; flex: 1; max-width: 474px; display: flex; }
+.top-search-box .top-search-wrap { width: 100%; max-width: none; }
+.search-dropdown { position: absolute; top: 54px; left: 0; right: 0; background: #242424; border-radius: 8px; padding: 8px; box-shadow: 0 16px 32px rgba(0, 0, 0, 0.55); z-index: 250; display: flex; flex-direction: column; gap: 2px; max-height: 440px; overflow-y: auto; border: 1px solid rgba(255, 255, 255, 0.08); }
+.search-dd-head { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-subdued); padding: 6px 10px 4px; }
+.search-dd-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; cursor: pointer; background: transparent; border: none; color: var(--text-base); text-align: left; width: 100%; transition: background-color 0.12s var(--encore-productive); }
+.search-dd-row:hover { background: rgba(255, 255, 255, 0.1); }
+.search-dd-img { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; background: #333; flex-shrink: 0; }
+.search-dd-img.round { border-radius: 9999px; }
+.search-dd-meta { min-width: 0; flex: 1; }
+.search-dd-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-dd-sub { font-size: 12px; color: var(--text-subdued); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .icon-btn { background: none; border: none; color: var(--text-subdued); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 6px; border-radius: 9999px; transition: color 0.15s var(--encore-productive), background-color 0.15s var(--encore-productive), transform 0.12s var(--encore-productive); }
 .icon-btn:hover { color: var(--text-base); background: var(--background-tinted-base); }
 .icon-btn:active { background: var(--background-tinted-press); transform: scale(0.96); }

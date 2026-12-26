@@ -1,4 +1,5 @@
 mod artist;
+mod audio_source;
 mod auth;
 mod cookies;
 mod library;
@@ -7,7 +8,6 @@ mod spotify;
 mod ui;
 mod updater;
 mod webapi;
-mod youtube;
 
 use artist::{ArtistProfile, ArtistSummary, PublicSearchCatalog};
 use dioxus::prelude::*;
@@ -72,6 +72,7 @@ fn App() -> Element {
         right_panel_open: use_signal(|| true),
         right_view: use_signal(|| RightView::NowPlaying),
         show_profile_menu: use_signal(|| false),
+        show_search_dropdown: use_signal(|| false),
         show_mobile_now_playing: use_signal(|| false),
         context_menu: use_signal(|| Option::<TrackMenuState>::None),
 
@@ -91,7 +92,6 @@ fn App() -> Element {
         gapless_enabled: use_signal(|| true),
         volume_pct: use_signal(|| 85u32),
         is_muted: use_signal(|| false),
-        yt_player_url: use_signal(String::new),
         current_track: use_signal(|| Option::<Track>::None),
         current_idx: use_signal(|| Option::<usize>::None),
         play_gen: use_signal(|| 0u64),
@@ -145,13 +145,10 @@ fn App() -> Element {
         let _ = document::eval(
             r#"
 window.__spDeck = window.__spDeck || (function() {
-    let iframeReady = false;
-    let pendingCmds = [];
     let lastActiveLyricIdx = -1;
     let currentReqId = 0;
 
-    // Прямой двухдековый HTML5 <audio> движок (основной: JioSaavn / yt-dlp / InnerTube через 127.0.0.1 Range-прокси)
-    let mode = 'audio'; // 'audio' | 'yt'
+    // Чистый двухдековый HTML5 <audio> движок (архитектура Spotube: JioSaavn / yt-dlp / InnerTube / Piped через 127.0.0.1 Range-прокси)
     let activeDeck = 0;
     let masterVol = 85;
     let crossfadeSec = 5;
@@ -159,34 +156,11 @@ window.__spDeck = window.__spDeck || (function() {
     let nextAudioReady = false;
     let fading = false;
     let fadeTimer = null;
-    let deckPayloads = [null, null];
+    let deckFallbacks = [[], []];
     let audioBound = false;
 
     function getAudio(idx) {
         return document.getElementById('sp-audio-' + idx);
-    }
-
-    function frameWin() {
-        const f = document.getElementById('sp-yt-frame');
-        return f && f.contentWindow ? f.contentWindow : null;
-    }
-
-    function sendYt(payload) {
-        const msg = Object.assign({ type: 'spCmd' }, payload);
-        const w = frameWin();
-        if (w && iframeReady) {
-            w.postMessage(msg, '*');
-        } else {
-            pendingCmds.push(msg);
-        }
-    }
-
-    function flushYt() {
-        const w = frameWin();
-        if (!w) return;
-        while (pendingCmds.length > 0) {
-            w.postMessage(pendingCmds.shift(), '*');
-        }
     }
 
     function fmt(sec) {
@@ -194,6 +168,26 @@ window.__spDeck = window.__spDeck || (function() {
         const m = Math.floor(sec / 60);
         const s = Math.floor(sec % 60);
         return m + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    function updateSyncedLyrics(curSec) {
+        const nodes = document.querySelectorAll('.lyric-line[data-ts]');
+        if (!nodes.length) { lastActiveLyricIdx = -1; return; }
+        let activeIdx = -1;
+        for (let i = 0; i < nodes.length; i++) {
+            const ts = parseFloat(nodes[i].dataset.ts || '0');
+            if (curSec + 0.25 >= ts) activeIdx = i;
+            else break;
+        }
+        if (activeIdx === lastActiveLyricIdx) return;
+        lastActiveLyricIdx = activeIdx;
+        for (let i = 0; i < nodes.length; i++) {
+            nodes[i].classList.toggle('active', i === activeIdx);
+            nodes[i].classList.toggle('past', i < activeIdx);
+        }
+        if (activeIdx >= 0) {
+            try { nodes[activeIdx].scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+        }
     }
 
     function updateProgressUi(cur, dur) {
@@ -237,7 +231,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function resetAudioDeck(idx) {
-        deckPayloads[idx] = null;
+        deckFallbacks[idx] = [];
         const a = getAudio(idx);
         if (!a) return;
         try {
@@ -273,7 +267,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function startAudioCrossfade() {
-        if (fading || !nextAudioReady || mode !== 'audio') return;
+        if (fading || !nextAudioReady) return;
         const cur = getAudio(activeDeck);
         const nxt = getAudio(1 - activeDeck);
         if (!cur || !nxt || !nxt.getAttribute('src')) return;
@@ -312,15 +306,15 @@ window.__spDeck = window.__spDeck || (function() {
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
             el.addEventListener('playing', () => {
-                if (mode !== 'audio' || idx !== activeDeck) return;
+                if (idx !== activeDeck) return;
                 triggerState(true);
             });
             el.addEventListener('pause', () => {
-                if (mode !== 'audio' || idx !== activeDeck || el.ended || fading) return;
+                if (idx !== activeDeck || el.ended || fading) return;
                 triggerState(false);
             });
             el.addEventListener('timeupdate', () => {
-                if (mode !== 'audio' || idx !== activeDeck) return;
+                if (idx !== activeDeck) return;
                 const dur = el.duration;
                 const cur = el.currentTime || 0;
                 if (isFinite(dur) && dur > 0) {
@@ -332,7 +326,7 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             });
             el.addEventListener('ended', () => {
-                if (mode !== 'audio' || idx !== activeDeck) return;
+                if (idx !== activeDeck) return;
                 if (fading) {
                     finishAudioFadeNow();
                     return;
@@ -358,72 +352,20 @@ window.__spDeck = window.__spDeck || (function() {
                 if (btn) btn.click();
             });
             el.addEventListener('error', () => {
-                if (mode !== 'audio' || idx !== activeDeck) return;
+                if (idx !== activeDeck) return;
                 if (!el.getAttribute('src')) return;
-                const pl = deckPayloads[idx];
-                resetAudioDeck(idx);
-                if (pl && pl.ytIds && pl.ytIds.length > 0) {
-                    // Прозрачный резерв, если прямой поток оборвался
-                    mode = 'yt';
-                    sendYt({ cmd: 'playNow', ids: pl.ytIds, reqId: currentReqId });
+                const nextFallback = (deckFallbacks[idx] || []).shift();
+                if (nextFallback) {
+                    el.src = nextFallback;
+                    el.load();
+                    const pr = el.play();
+                    if (pr && typeof pr.catch === 'function') pr.catch(() => {});
                 } else {
-                    triggerError('Ошибка декодирования прямого аудиопотока.');
+                    resetAudioDeck(idx);
+                    triggerError('Аудиопоток вернул ошибку при воспроизведении (403/декодер).');
                 }
             });
         });
-    }
-
-    function updateSyncedLyrics(curSec) {
-        const nodes = document.querySelectorAll('.lyric-line[data-ts]');
-        if (!nodes.length) { lastActiveLyricIdx = -1; return; }
-        let activeIdx = -1;
-        for (let i = 0; i < nodes.length; i++) {
-            const ts = parseFloat(nodes[i].dataset.ts || '0');
-            if (curSec + 0.25 >= ts) activeIdx = i;
-            else break;
-        }
-        if (activeIdx === lastActiveLyricIdx) return;
-        lastActiveLyricIdx = activeIdx;
-        for (let i = 0; i < nodes.length; i++) {
-            nodes[i].classList.toggle('active', i === activeIdx);
-            nodes[i].classList.toggle('past', i < activeIdx);
-        }
-        if (activeIdx >= 0) {
-            try { nodes[activeIdx].scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
-        }
-    }
-
-    window.addEventListener('message', function(ev) {
-        const d = ev.data;
-        if (!d || d.type !== 'spDeck') return;
-        if (d.event === 'ready') {
-            iframeReady = true;
-            flushYt();
-            return;
-        }
-        if (mode !== 'yt') return;
-        if (d.event === 'timeupdate') {
-            updateProgressUi(d.current, d.duration);
-        } else if (d.event === 'state') {
-            triggerState(!!d.playing);
-        } else if (d.event === 'crossfade_advance') {
-            lastActiveLyricIdx = -1;
-            const btn = document.getElementById('sp-crossfade-advance');
-            if (btn) btn.click();
-        } else if (d.event === 'ended') {
-            lastActiveLyricIdx = -1;
-            const btn = document.getElementById('sp-ended-trigger');
-            if (btn) btn.click();
-        } else if (d.event === 'error') {
-            triggerError(d.reason || ('Ошибка воспроизведения (код ' + (d.code || 'сети') + ')'));
-        }
-    });
-
-    function normalizePayload(raw) {
-        if (Array.isArray(raw)) {
-            return { streamUrl: null, source: 'YouTube-Backup', ytIds: raw };
-        }
-        return raw || { streamUrl: null, source: '', ytIds: [] };
     }
 
     return {
@@ -437,11 +379,9 @@ window.__spDeck = window.__spDeck || (function() {
             nextAudioReady = false;
             resetAudioDeck(0);
             resetAudioDeck(1);
-            pendingCmds = pendingCmds.filter(m => m.cmd !== 'playNow' && m.cmd !== 'preloadNext' && m.cmd !== 'beginRequest');
             resetProgressUi();
-            sendYt({ cmd: 'beginRequest', reqId: currentReqId });
         },
-        playNow(rawPayload, reqId) {
+        playNow(sourced, reqId) {
             ensureAudioListeners();
             const id = reqId != null ? Number(reqId) : (currentReqId + 1);
             if (id < currentReqId) return;
@@ -449,120 +389,91 @@ window.__spDeck = window.__spDeck || (function() {
             lastActiveLyricIdx = -1;
             clearFade();
             nextAudioReady = false;
-            pendingCmds = pendingCmds.filter(m => m.cmd !== 'playNow' && m.cmd !== 'preloadNext');
             resetProgressUi();
 
-            const payload = normalizePayload(rawPayload);
-            // При новом клике ОБЯЗАТЕЛЬНО ставим на паузу и сбрасываем src неактивной деки
+            // При новом клике принудительно ставим на паузу и сбрасываем src неактивной деки
             resetAudioDeck(1 - activeDeck);
 
-            if (payload.streamUrl) {
-                mode = 'audio';
-                sendYt({ cmd: 'beginRequest', reqId: currentReqId });
-                const cur = getAudio(activeDeck);
-                if (!cur) return;
-                try { cur.pause(); } catch (_) {}
-                deckPayloads[activeDeck] = payload;
-                cur.volume = Math.max(0, Math.min(1, masterVol / 100));
-                cur.src = payload.streamUrl;
-                cur.load();
-                const pr = cur.play();
-                if (pr && typeof pr.catch === 'function') {
-                    pr.catch(() => {});
-                }
-            } else if (payload.ytIds && payload.ytIds.length > 0) {
-                mode = 'yt';
+            if (!sourced || !sourced.streamUrl) {
                 resetAudioDeck(activeDeck);
-                sendYt({ cmd: 'playNow', ids: payload.ytIds, reqId: currentReqId });
-            } else {
                 triggerError('Нет доступного аудиопотока для этого трека.');
+                return;
+            }
+            const cur = getAudio(activeDeck);
+            if (!cur) return;
+            try { cur.pause(); } catch (_) {}
+            deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
+            cur.volume = Math.max(0, Math.min(1, masterVol / 100));
+            cur.src = sourced.streamUrl;
+            cur.load();
+            const pr = cur.play();
+            if (pr && typeof pr.catch === 'function') {
+                pr.catch(() => {});
             }
         },
-        preloadNext(rawPayload, reqId) {
+        preloadNext(sourced, reqId) {
             ensureAudioListeners();
             if (reqId != null && Number(reqId) !== currentReqId) return;
-            const payload = normalizePayload(rawPayload);
-            if (mode === 'audio' && payload.streamUrl) {
-                const othIdx = 1 - activeDeck;
-                const oth = getAudio(othIdx);
-                if (!oth) return;
-                resetAudioDeck(othIdx);
-                deckPayloads[othIdx] = payload;
-                oth.volume = 0;
-                oth.src = payload.streamUrl;
-                oth.load();
-                nextAudioReady = true;
-            } else if (mode === 'yt' && payload.ytIds && payload.ytIds.length > 0) {
-                sendYt({ cmd: 'preloadNext', ids: payload.ytIds, reqId: currentReqId });
-            }
+            if (!sourced || !sourced.streamUrl) return;
+            const othIdx = 1 - activeDeck;
+            const oth = getAudio(othIdx);
+            if (!oth) return;
+            resetAudioDeck(othIdx);
+            deckFallbacks[othIdx] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
+            oth.volume = 0;
+            oth.src = sourced.streamUrl;
+            oth.load();
+            nextAudioReady = true;
         },
         toggle() {
             ensureAudioListeners();
-            if (mode === 'audio') {
-                if (fading) finishAudioFadeNow();
-                const cur = getAudio(activeDeck);
-                if (!cur || !cur.getAttribute('src')) return;
-                if (cur.paused) {
-                    cur.volume = Math.max(0, Math.min(1, masterVol / 100));
-                    cur.play().catch(() => {});
-                } else {
-                    cur.pause();
-                }
-                return;
+            if (fading) finishAudioFadeNow();
+            const cur = getAudio(activeDeck);
+            if (!cur || !cur.getAttribute('src')) return;
+            if (cur.paused) {
+                cur.volume = Math.max(0, Math.min(1, masterVol / 100));
+                cur.play().catch(() => {});
+            } else {
+                cur.pause();
             }
-            sendYt({ cmd: 'toggle' });
         },
         seek(pct) {
             const p = Number(pct);
-            if (mode === 'audio') {
-                if (fading) finishAudioFadeNow();
-                const cur = getAudio(activeDeck);
-                if (cur && isFinite(cur.duration) && cur.duration > 0) {
-                    cur.currentTime = (p / 100) * cur.duration;
-                }
-                return;
+            if (fading) finishAudioFadeNow();
+            const cur = getAudio(activeDeck);
+            if (cur && isFinite(cur.duration) && cur.duration > 0) {
+                cur.currentTime = (p / 100) * cur.duration;
             }
-            sendYt({ cmd: 'seek', pct: p });
         },
         seekToSec(sec) {
             const t = Math.max(0, Number(sec) || 0);
-            if (mode === 'audio') {
-                if (fading) finishAudioFadeNow();
-                const cur = getAudio(activeDeck);
-                if (cur && cur.getAttribute('src')) {
-                    cur.currentTime = t;
-                    cur.play().catch(() => {});
-                }
-                return;
+            if (fading) finishAudioFadeNow();
+            const cur = getAudio(activeDeck);
+            if (cur && cur.getAttribute('src')) {
+                cur.currentTime = t;
+                cur.play().catch(() => {});
             }
-            sendYt({ cmd: 'seekToSec', sec: t });
         },
         setVolume(vol) {
             masterVol = Math.max(0, Math.min(100, Number(vol)));
-            if (mode === 'audio' && !fading) {
+            if (!fading) {
                 const cur = getAudio(activeDeck);
                 if (cur) cur.volume = masterVol / 100;
             }
-            sendYt({ cmd: 'setVolume', vol: masterVol });
         },
         setCrossfade(sec) {
             crossfadeSec = Math.max(0, Math.min(12, Number(sec) | 0));
-            sendYt({ cmd: 'setCrossfade', sec: crossfadeSec });
         },
         setGapless(enabled) {
             gaplessEnabled = !!enabled;
-            sendYt({ cmd: 'setGapless', enabled: gaplessEnabled });
         }
     };
 })();
 "#,
         );
 
-        let mut yt_url = state.yt_player_url;
         spawn(async move {
-            if let Ok(url) = youtube::ensure_yt_player_url().await {
-                yt_url.set(url);
-            }
+            let _ = audio_source::ensure_proxy_server_port().await;
         });
 
         let mut token = state.token;
@@ -817,19 +728,9 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             }
 
-            // ОСНОВНОЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (JioSaavn / yt-dlp / InnerTube через Range-прокси 127.0.0.1)
+            // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (JioSaavn / yt-dlp / InnerTube / Piped через Range-прокси 127.0.0.1, без iframe!)
             audio { id: "sp-audio-0", preload: "auto", style: "display:none;" }
             audio { id: "sp-audio-1", preload: "auto", style: "display:none;" }
-
-            // РЕЗЕРВНЫЙ ДВУХДЕКОВЫЙ YOUTUBE IFRAME ПЛЕЕР (используется только если прямой поток недоступен)
-            if !state.yt_player_url.read().is_empty() {
-                iframe {
-                    id: "sp-yt-frame",
-                    src: "{state.yt_player_url}",
-                    allow: "autoplay; encrypted-media",
-                    style: "position:fixed;left:-238px;bottom:0;width:240px;height:240px;opacity:0.001;pointer-events:none;border:0;z-index:-1;",
-                }
-            }
 
             // СКРЫТЫЕ ТРИГГЕРЫ СИНХРОНИЗАЦИИ UI С ДВУХДЕКОВЫМ ДВИЖКОМ
             button {
@@ -905,7 +806,7 @@ window.__spDeck = window.__spDeck || (function() {
 
                             if let Some(after_tr) = list.get(idx + 2).cloned() {
                                 spawn(async move {
-                                    if let Ok(ids) = youtube::resolve_audio_url(
+                                    if let Ok(sourced) = audio_source::resolve_audio_url(
                                         &after_tr.id,
                                         &after_tr.artist,
                                         &after_tr.title,
@@ -916,7 +817,7 @@ window.__spDeck = window.__spDeck || (function() {
                                         if *state.play_gen.read() != gen {
                                             return;
                                         }
-                                        if let Ok(j) = serde_json::to_string(&ids) {
+                                        if let Ok(j) = serde_json::to_string(&sourced) {
                                             let _ = document::eval(&format!(
                                                 "window.__spDeck?.preloadNext({j}, {gen})"
                                             ));
@@ -936,7 +837,7 @@ window.__spDeck = window.__spDeck || (function() {
                                             let mut q = queue.read().clone();
                                             q.extend(more);
                                             queue.set(q);
-                                            if let Ok(ids) = youtube::resolve_audio_url(
+                                            if let Ok(sourced) = audio_source::resolve_audio_url(
                                                 &first_more.id,
                                                 &first_more.artist,
                                                 &first_more.title,
@@ -947,7 +848,7 @@ window.__spDeck = window.__spDeck || (function() {
                                                 if *state.play_gen.read() != gen {
                                                     return;
                                                 }
-                                                if let Ok(j) = serde_json::to_string(&ids) {
+                                                if let Ok(j) = serde_json::to_string(&sourced) {
                                                     let _ = document::eval(&format!(
                                                         "window.__spDeck?.preloadNext({j}, {gen})"
                                                     ));

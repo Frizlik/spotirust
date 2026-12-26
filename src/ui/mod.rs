@@ -14,12 +14,12 @@ pub mod styles;
 pub mod topbar;
 
 use crate::artist::{self as artist_api, ArtistAlbum, ArtistProfile, ArtistSummary, PublicSearchCatalog};
+use crate::audio_source;
 use crate::auth;
 use crate::library;
 use crate::lyrics::{self as lyrics_api, LyricsData};
 use crate::spotify::{Album, Playlist, Track};
 use crate::updater::UpdateInfo;
-use crate::youtube;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -107,6 +107,7 @@ pub struct AppState {
     pub right_panel_open: Signal<bool>,
     pub right_view: Signal<RightView>,
     pub show_profile_menu: Signal<bool>,
+    pub show_search_dropdown: Signal<bool>,
     pub show_mobile_now_playing: Signal<bool>,
     pub context_menu: Signal<Option<TrackMenuState>>,
 
@@ -128,7 +129,6 @@ pub struct AppState {
     pub gapless_enabled: Signal<bool>,
     pub volume_pct: Signal<u32>,
     pub is_muted: Signal<bool>,
-    pub yt_player_url: Signal<String>,
     pub current_track: Signal<Option<Track>>,
     pub current_idx: Signal<Option<usize>>,
     pub play_gen: Signal<u64>,
@@ -265,8 +265,10 @@ impl AppState {
         let mut hist_sig = self.nav_history;
         let mut pos_sig = self.nav_pos;
         let mut menu_sig = self.show_profile_menu;
+        let mut dd_sig = self.show_search_dropdown;
         let mut ctx_sig = self.context_menu;
         menu_sig.set(false);
+        dd_sig.set(false);
         ctx_sig.set(None);
 
         if self.current_page() == next {
@@ -477,25 +479,26 @@ impl AppState {
             }
         });
 
-        // Официальный трек из YouTube Music (с кэшем по track_id + логом + жёстким фильтром) + предзагрузка следующего
+        // Резолв трека по модели Spotube SourcedTrack (JioSaavn -> yt-dlp -> InnerTube/Piped/Invidious + кэш по track_id)
         let track_dur_ms = track.duration_ms;
-        let track_id_for_yt = track.id.clone();
+        let track_id_for_src = track.id.clone();
         spawn(async move {
-            match youtube::resolve_audio_url(
-                &track_id_for_yt,
+            match audio_source::resolve_audio_url(
+                &track_id_for_src,
                 &track.artist,
                 &track.title,
                 track_dur_ms,
             )
             .await
             {
-                Ok(ids) => {
+                Ok(sourced) => {
                     if *play_gen.read() != gen {
                         return;
                     }
-                    if let Ok(ids_json) = serde_json::to_string(&ids) {
-                        let _ =
-                            document::eval(&format!("window.__spDeck?.playNow({ids_json}, {gen})"));
+                    if let Ok(sourced_json) = serde_json::to_string(&sourced) {
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.playNow({sourced_json}, {gen})"
+                        ));
                         is_playing.set(true);
                         status.set(String::new());
                     }
@@ -503,7 +506,7 @@ impl AppState {
                     let next_list = queue_sig.read().clone();
                     if let Some(next_tr) = next_list.get(idx + 1).cloned() {
                         spawn(async move {
-                            if let Ok(next_ids) = youtube::resolve_audio_url(
+                            if let Ok(next_sourced) = audio_source::resolve_audio_url(
                                 &next_tr.id,
                                 &next_tr.artist,
                                 &next_tr.title,
@@ -514,7 +517,7 @@ impl AppState {
                                 if *play_gen.read() != gen {
                                     return;
                                 }
-                                if let Ok(njson) = serde_json::to_string(&next_ids) {
+                                if let Ok(njson) = serde_json::to_string(&next_sourced) {
                                     let _ = document::eval(&format!(
                                         "window.__spDeck?.preloadNext({njson}, {gen})"
                                     ));
@@ -712,6 +715,7 @@ impl AppState {
         let mut artist_gen = self.artist_gen;
         let mut last_artist_req = self.last_artist_req;
         let mut show_profile_menu = self.show_profile_menu;
+        let mut show_search_dropdown = self.show_search_dropdown;
         let mut context_menu = self.context_menu;
         let mut is_err = self.is_err;
         let mut status = self.status;
@@ -750,8 +754,9 @@ impl AppState {
         last_artist_req.set((clean.clone(), resolved_sp_id.clone()));
 
         let tok_opt = self.token.read().clone();
-        // Закрываем меню/выпадашки и явно переключаем экран на Artist
+        // Закрываем меню/выпадашку поиска и явно переключаем экран на Artist
         show_profile_menu.set(false);
+        show_search_dropdown.set(false);
         context_menu.set(None);
         self.navigate(Page::Artist);
         artist_error.set(None);
@@ -803,7 +808,7 @@ impl AppState {
 
             let oauth_sess = tok_opt.as_ref().and_then(|s| s.oauth());
             let fetch_res = tokio::time::timeout(
-                std::time::Duration::from_secs(12),
+                std::time::Duration::from_secs(14),
                 artist_api::fetch_artist_profile_with_session(
                     &clean,
                     sp_id.as_deref(),
@@ -850,6 +855,18 @@ impl AppState {
     }
 
     pub fn run_search(&self, raw_query: String) {
+        let mut show_search_dropdown = self.show_search_dropdown;
+        show_search_dropdown.set(false);
+        self.navigate(Page::Search);
+        self.execute_search(raw_query, true);
+    }
+
+    /// Фоновый быстрый поиск для выпадашки в Topbar (без переключения страницы)
+    pub fn run_search_background(&self, raw_query: String) {
+        self.execute_search(raw_query, false);
+    }
+
+    fn execute_search(&self, raw_query: String, show_status: bool) {
         let mut search_query = self.search_query;
         let mut search_loading = self.search_loading;
         let mut search_tracks = self.search_tracks;
@@ -858,18 +875,22 @@ impl AppState {
         let mut is_err = self.is_err;
 
         let q = raw_query.trim().to_string();
-        search_query.set(q.clone());
-        self.navigate(Page::Search);
+        if show_status {
+            search_query.set(q.clone());
+        }
         if q.is_empty() {
             search_tracks.set(Vec::new());
             search_catalog.set(PublicSearchCatalog::default());
+            search_loading.set(false);
             return;
         }
 
         let tok_opt = self.token.read().clone();
         search_loading.set(true);
-        is_err.set(false);
-        status.set(format!("Ищу «{q}»..."));
+        if show_status {
+            is_err.set(false);
+            status.set(format!("Ищу «{q}»..."));
+        }
         spawn(async move {
             let sp_fut = async {
                 match tok_opt {
@@ -879,6 +900,11 @@ impl AppState {
             };
             let (sp_res_opt, mut pub_cat) =
                 tokio::join!(sp_fut, artist_api::search_public_catalog(&q));
+
+            // Если пользователь уже ввёл другой запрос — не перезаписываем более свежие результаты
+            if search_query.read().trim() != q {
+                return;
+            }
 
             let mut merged_tracks = pub_cat.tracks.clone();
             if let Some(sp_res) = sp_res_opt {
@@ -910,7 +936,6 @@ impl AppState {
                 let mut merged_artists: Vec<artist_api::RelatedArtist> = Vec::new();
                 let mut seen_names: HashSet<String> = HashSet::new();
 
-                // Сначала артисты из Spotify (с точным artist.id) — подтягиваем картинку из Deezer, если у Web-трека была обложка трека
                 let dz_img_by_name: HashMap<String, (String, u64)> = pub_cat
                     .artists
                     .iter()
@@ -973,7 +998,9 @@ impl AppState {
             search_tracks.set(merged_tracks);
             search_catalog.set(pub_cat);
             search_loading.set(false);
-            status.set(String::new());
+            if show_status {
+                status.set(String::new());
+            }
         });
     }
 
