@@ -43,7 +43,6 @@ global-hotkey = "0.6"
 cc = "1"
 
 [profile.release]
-strip = "debuginfo"
 
 [profile.wasm-dev]
 inherits = "dev"

@@ -96,6 +96,21 @@ jobs:
       - name: Build Android ARM64 project
         run: |
           set -o pipefail
+          if ! cargo rustc --target aarch64-linux-android --release --no-default-features --features mobile -- \
+            -Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES -Clink-arg=-Wl,--export-dynamic \
+            2>&1 | tee /tmp/android_cargo.log; then
+            python3 - <<'PY'
+          import re
+          txt = open('/tmp/android_cargo.log', encoding='utf-8', errors='replace').read()
+          txt = re.sub(r'\x1b\[[0-9;]*m', '', txt)
+          lines = [l.strip() for l in txt.splitlines() if l.strip()]
+          errs = [l for l in lines if re.search(r'error|undefined|cannot find|ld\.lld|clang|failed', l, re.I)]
+          for l in (errs[-10:] if errs else lines[-12:]):
+              print("::error title=AndroidCargo::" + l[:300])
+          PY
+            exit 1
+          fi
+          ls -lh target/aarch64-linux-android/release/spotirust
           if ! dx --verbose build --platform android --arch arm64 --release --features mobile --no-default-features 2>&1 | tee /tmp/android_dx.log; then
             python3 - <<'PY'
           import re
@@ -103,8 +118,7 @@ jobs:
           txt = re.sub(r'\x1b\[[0-9;]*m', '', txt)
           lines = [l.strip() for l in txt.splitlines() if l.strip()]
           errs = [l for l in lines if re.search(r'error|failed|exception|caused by|cannot find|not found|undefined|linker', l, re.I)]
-          tail = (errs[-10:] if errs else lines[-12:])
-          for l in tail:
+          for l in (errs[-10:] if errs else lines[-12:]):
               print("::error title=AndroidBuild::" + l[:300])
           PY
             exit 1
