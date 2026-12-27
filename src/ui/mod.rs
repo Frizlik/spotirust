@@ -1550,7 +1550,7 @@ impl AppState {
         modal.set(false);
         let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
-        let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+        let _ = document::eval(&format!("window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"));
         self.show_toast(format!("Переключаю на: {}...", cand.title), false);
 
         let task = spawn_forever(async move {
@@ -2327,7 +2327,7 @@ impl AppState {
         let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
         self.clear_loop_ab();
-        let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+        let _ = document::eval(&format!("window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"));
 
         // Мгновенно обновляем UI до начала debounce и сетевого поиска
         current_idx.set(Some(idx));

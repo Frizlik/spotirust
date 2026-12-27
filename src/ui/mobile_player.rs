@@ -24,7 +24,7 @@ pub fn MobileLibraryView() -> Element {
 
     rsx! {
         div { class: "center-scroll",
-            div { class: "center-pad", style: "padding-top:16px;",
+            div { class: "center-pad mob-safe-top", style: "padding-top:16px;",
                 div { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;",
                     div { class: "section-title", "Моя медиатека" }
                     div { style: "display:flex;align-items:center;gap:6px;",
@@ -120,9 +120,13 @@ pub fn MobileLibraryView() -> Element {
 pub fn MobileChrome() -> Element {
     let state = use_context::<AppState>();
     let mut show_np = state.show_mobile_now_playing;
+    let mut show_profile_menu = state.show_profile_menu;
+    let mut show_login_modal = state.show_login_modal;
     let mut autoplay_wave = state.autoplay_wave;
 
     let cur_page = state.current_page();
+    let can_back = state.can_go_back()
+        && !matches!(cur_page, Page::Home | Page::Search | Page::Library | Page::Lyrics);
     let cur_track = state.current_track.read().clone();
     let is_playing = *state.is_playing.read();
     let shuffle_on = *state.shuffle_enabled.read();
@@ -131,24 +135,120 @@ pub fn MobileChrome() -> Element {
     let wave_on = *autoplay_wave.read();
     let source_badge = state.current_audio_badge.read().clone();
     let np_open = *show_np.read();
+    let profile_open = *show_profile_menu.read();
+    let is_logged_in = state.token.read().is_some();
+    let display_name = state
+        .user_name
+        .read()
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Гость".to_string());
+    let cur_prov = *state.active_provider.read();
+    let other_prov = cur_prov.other();
 
     rsx! {
-        // Плавающий мини-плеер над нижней навигацией
+        // Плавающая кнопка «Назад» на вложенных экранах (плейлист / артист / альбом / настройки)
+        if can_back {
+            button {
+                class: "mob-back-fab",
+                title: "Назад",
+                onclick: move |_| state.go_back(),
+                ChevronLeft { size: 20 }
+            }
+        }
+
+        // Мобильное меню профиля (открывается по тапу на круглую аватарку на Главной)
+        if profile_open {
+            div {
+                class: "mob-profile-backdrop",
+                onclick: move |_| show_profile_menu.set(false),
+            }
+            div { class: "mob-profile-sheet",
+                div { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px;",
+                    div { style: "min-width:0;",
+                        div { style: "font-size:18px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;", "{display_name}" }
+                        div { style: "font-size:12px;color:var(--text-subdued);margin-top:2px;",
+                            "{cur_prov.display_name()}"
+                        }
+                    }
+                    button {
+                        class: "icon-btn",
+                        onclick: move |_| show_profile_menu.set(false),
+                        CloseIcon { size: 18 }
+                    }
+                }
+                div { class: "menu-sep" }
+                if !is_logged_in {
+                    button {
+                        class: "green-pill-btn",
+                        style: "justify-content:center;padding:10px 16px;",
+                        onclick: move |_| {
+                            show_profile_menu.set(false);
+                            show_login_modal.set(true);
+                        },
+                        "Войти в аккаунт"
+                    }
+                }
+                button {
+                    class: "menu-item",
+                    onclick: move |_| {
+                        show_profile_menu.set(false);
+                        state.switch_provider(other_prov);
+                    },
+                    span { "Сменить платформу (→ {other_prov.display_name()})" }
+                }
+                button {
+                    class: "menu-item",
+                    onclick: move |_| {
+                        show_profile_menu.set(false);
+                        state.navigate(Page::Settings);
+                    },
+                    span { "Настройки" }
+                    SettingsIcon { size: 16 }
+                }
+                button {
+                    class: "menu-item",
+                    onclick: move |_| {
+                        show_profile_menu.set(false);
+                        state.navigate(Page::Stats);
+                    },
+                    span { "Статистика" }
+                    StatsChartIcon { size: 16 }
+                }
+                if is_logged_in {
+                    div { class: "menu-sep" }
+                    button {
+                        class: "menu-item",
+                        style: "color:var(--text-negative);",
+                        onclick: move |_| {
+                            show_profile_menu.set(false);
+                            state.logout_active_provider();
+                        },
+                        span { "Выйти" }
+                    }
+                }
+            }
+        }
+
+        // Плавающий мини-плеер над нижней навигацией (56px, с оттенком обложки и 2px полосой прогресса)
         if let Some(tr) = cur_track.clone() {
             {
                 let liked = state.is_liked(&tr.id);
                 let tr_like = tr.clone();
+                let tint = accent_color_for(&tr.title);
                 rsx! {
                     div {
                         class: "mobile-mini-player",
+                        style: "background: linear-gradient(95deg, {tint} 0%, #242424 100%);",
                         onclick: move |_| show_np.set(true),
-                        img { class: "cover", style: "width:42px;height:42px;", src: "{tr.cover_url}" }
-                        div { class: "meta",
-                            div { class: "title", "{tr.title}" }
-                            div { class: "sub", "{tr.artist}" }
+                        img { class: "mob-mini-cover", src: "{tr.cover_url}" }
+                        div { class: "mob-mini-meta",
+                            div { class: "mob-mini-title", "{tr.title}" }
+                            div { class: "mob-mini-sub", "{tr.artist}" }
                         }
                         button {
                             class: if liked { "icon-btn on" } else { "icon-btn" },
+                            style: "flex-shrink:0;",
                             onclick: move |ev| {
                                 ev.stop_propagation();
                                 state.toggle_like(tr_like.clone());
@@ -157,7 +257,7 @@ pub fn MobileChrome() -> Element {
                         }
                         button {
                             class: "icon-btn",
-                            style: "color:#fff;",
+                            style: "color:#fff;flex-shrink:0;",
                             onclick: move |ev| {
                                 ev.stop_propagation();
                                 state.toggle_play();
@@ -190,7 +290,7 @@ pub fn MobileChrome() -> Element {
                 class: if cur_page == Page::Library || cur_page == Page::Playlist { "nav-item active" } else { "nav-item" },
                 onclick: move |_| state.navigate(Page::Library),
                 LibraryIcon { size: 22, filled: cur_page == Page::Library || cur_page == Page::Playlist }
-                span { "Медиатека" }
+                span { "Моя медиатека" }
             }
         }
 
@@ -204,14 +304,20 @@ pub fn MobileChrome() -> Element {
                     let art_click = tr.artist.clone();
                     let art_id = Some(tr.artist_id.clone());
                     let dur_text = tr.duration_str();
-                    let lyr_preview = state.current_lyrics.read().as_ref().map(|l| {
-                        if l.instrumental {
+                    let lyr_info = state.current_lyrics.read().as_ref().map(|l| {
+                        let src_badge = if l.source.is_empty() {
+                            "LRCLIB".to_string()
+                        } else {
+                            l.source.clone()
+                        };
+                        let text = if l.instrumental {
                             "Инструментальная композиция".to_string()
                         } else if !l.synced.is_empty() {
-                            l.synced.iter().take(6).map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n")
+                            l.synced.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n")
                         } else {
-                            l.plain.lines().take(6).collect::<Vec<_>>().join("\n")
-                        }
+                            l.plain.clone()
+                        };
+                        (src_badge, text)
                     });
                     rsx! {
                         div {
@@ -224,9 +330,9 @@ pub fn MobileChrome() -> Element {
                                     onclick: move |_| show_np.set(false),
                                     ChevronDown { size: 24 }
                                 }
-                                div { style: "text-align:center;",
+                                div { style: "text-align:center;min-width:0;padding:0 8px;",
                                     div { style: "font-size:11px;text-transform:uppercase;letter-spacing:0.8px;color:rgba(255,255,255,0.75);", "СЕЙЧАС ИГРАЕТ" }
-                                    div { style: "font-size:13px;font-weight:700;", "{state.queue_title}" }
+                                    div { style: "font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;", "{state.queue_title}" }
                                 }
                                 button {
                                     class: "icon-btn",
@@ -242,10 +348,11 @@ pub fn MobileChrome() -> Element {
                             img { class: "mob-np-cover", src: "{tr.cover_url}" }
 
                             div { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;max-width:360px;width:100%;margin:0 auto;",
-                                div { style: "min-width:0;",
+                                div { style: "min-width:0;flex:1;",
                                     div { style: "font-size:22px;font-weight:900;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;", "{tr.title}" }
                                     div {
                                         class: "right-track-artist",
+                                        style: "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;",
                                         onclick: move |_| {
                                             show_np.set(false);
                                             state.open_artist(art_click.clone(), art_id.clone());
@@ -255,6 +362,7 @@ pub fn MobileChrome() -> Element {
                                 }
                                 button {
                                     class: if liked { "icon-btn on" } else { "icon-btn" },
+                                    style: "flex-shrink:0;",
                                     onclick: move |_| state.toggle_like(tr_like.clone()),
                                     HeartIcon { size: 24, filled: liked }
                                 }
@@ -298,9 +406,9 @@ pub fn MobileChrome() -> Element {
                                     class: "mob-np-play",
                                     onclick: move |_| state.toggle_play(),
                                     if is_playing {
-                                        PauseIcon { size: 26, color: "#000000" }
+                                        PauseIcon { size: 28, color: "#000000" }
                                     } else {
-                                        PlayIcon { size: 26, color: "#000000" }
+                                        PlayIcon { size: 28, color: "#000000" }
                                     }
                                 }
                                 button {
@@ -325,7 +433,7 @@ pub fn MobileChrome() -> Element {
                                 }
                             }
 
-                            // Удобные доп. действия для Android 16 (Волна + Источник)
+                            // Удобные доп. действия (Волна + Источник)
                             div { style: "display:flex;align-items:center;justify-content:center;gap:10px;max-width:360px;width:100%;margin:-4px auto 0;flex-wrap:wrap;",
                                 button {
                                     class: if wave_on { "action-pill-btn on" } else { "action-pill-btn" },
@@ -353,22 +461,42 @@ pub fn MobileChrome() -> Element {
                                 }
                             }
 
-                            // Карточка текста песни прямо под кнопками
+                            // Скроллящаяся карточка текста песни (LRCLIB / Genius) прямо снизу
                             div {
-                                class: "lyrics-card-mini",
-                                style: "max-width:360px;width:100%;margin:6px auto 0;padding:16px;",
-                                onclick: move |_| {
-                                    show_np.set(false);
-                                    state.navigate(Page::Lyrics);
-                                },
-                                div { style: "display:flex;justify-content:space-between;align-items:center;",
-                                    span { style: "font-size:14px;font-weight:800;", "Текст песни" }
-                                    span { style: "font-size:12px;font-weight:700;opacity:0.85;", "На весь экран" }
+                                class: "lyrics-card-mini mob-np-lyrics-card",
+                                div {
+                                    style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;",
+                                    div { style: "display:flex;align-items:center;gap:8px;",
+                                        span { style: "font-size:15px;font-weight:800;", "Текст песни" }
+                                        if let Some((ref badge, _)) = lyr_info {
+                                            span {
+                                                style: "font-size:10px;font-weight:700;padding:2px 7px;border-radius:9999px;background:rgba(0,0,0,0.28);color:#fff;",
+                                                "{badge}"
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        class: "pill",
+                                        style: "padding:4px 10px;font-size:11px;background:rgba(0,0,0,0.3);color:#fff;",
+                                        onclick: move |_| {
+                                            show_np.set(false);
+                                            state.navigate(Page::Lyrics);
+                                        },
+                                        "На весь экран"
+                                    }
                                 }
-                                if let Some(prev) = lyr_preview {
-                                    div { class: "lyrics-card-mini-text", style: "font-size:15px;-webkit-line-clamp:6;", "{prev}" }
+                                if let Some((_, prev)) = lyr_info {
+                                    div { class: "mob-np-lyrics-scroll", "{prev}" }
                                 } else {
-                                    div { class: "lyrics-card-mini-text", style: "opacity:0.7;", "Открыть экран текста песни" }
+                                    div {
+                                        class: "lyrics-card-mini-text",
+                                        style: "opacity:0.75;",
+                                        onclick: move |_| {
+                                            show_np.set(false);
+                                            state.navigate(Page::Lyrics);
+                                        },
+                                        "Загрузить текст песни (LRCLIB / Genius)"
+                                    }
                                 }
                             }
                         }

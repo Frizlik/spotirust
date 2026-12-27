@@ -3,11 +3,95 @@
 //   mode == 0 (Spotify): HttpOnly cookie `sp_dc` from WKHTTPCookieStore
 //   mode == 1 (Yandex):  OAuth `access_token` from redirect URL / location.hash
 
+#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+
+// MARK: - Native iOS Audio Session (Playback even in Silent mode & Lock Screen) + WKWebView Configuration
+
+static void spotirust_activate_playback_session(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [session setCategory:AVAudioSessionCategoryPlayback
+                    mode:AVAudioSessionModeDefault
+                 options:0
+                   error:&err];
+    [session setActive:YES error:&err];
+}
+
+void spotirust_ios_configure_audio(void) {
+    if ([NSThread isMainThread]) {
+        spotirust_activate_playback_session();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            spotirust_activate_playback_session();
+        });
+    }
+}
+
+@interface WKWebView (SpotiRustAudio)
+- (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
+@end
+
+@implementation WKWebView (SpotiRustAudio)
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 1. Swizzle WKWebView initWithFrame:configuration: using an init-family selector
+        //    so ARC ownership is exact and Dioxus/wry's main WKWebView automatically allows
+        //    inline media playback without user gesture blocks and edge-to-edge safe-area layout.
+        Class wkClass = [WKWebView class];
+        Method origMethod = class_getInstanceMethod(wkClass, @selector(initWithFrame:configuration:));
+        Method swizMethod = class_getInstanceMethod(wkClass, @selector(initWithSpotiRustFrame:configuration:));
+        if (origMethod && swizMethod) {
+            method_exchangeImplementations(origMethod, swizMethod);
+        }
+
+        // 2. Activate AVAudioSessionCategoryPlayback at launch and keep it active across
+        //    foreground switches & phone call / Siri interruptions.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            spotirust_activate_playback_session();
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            spotirust_activate_playback_session();
+                        }];
+            [nc addObserverForName:AVAudioSessionInterruptionNotification
+                            object:[AVAudioSession sharedInstance]
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
+                            if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                                spotirust_activate_playback_session();
+                            }
+                        }];
+        });
+    });
+}
+
+- (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
+    WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
+    cfg.allowsInlineMediaPlayback = YES;
+    cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    self = [self initWithSpotiRustFrame:frame configuration:cfg];
+    if (self) {
+        self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        self.scrollView.bounces = NO;
+        self.opaque = NO;
+        self.backgroundColor = [UIColor blackColor];
+        self.scrollView.backgroundColor = [UIColor blackColor];
+    }
+    return self;
+}
+
+@end
 
 static NSString * _Nullable spotirust_extract_access_token(NSString * _Nullable urlStr) {
     if (!urlStr || urlStr.length == 0) {

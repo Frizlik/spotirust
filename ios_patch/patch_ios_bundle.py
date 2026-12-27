@@ -103,6 +103,7 @@ def patch_info_plist(app_dir: str, version: str, icon_png: str) -> str:
             "MinimumOSVersion": "15.0",
             "DTPlatformName": "iphoneos",
             "UIDeviceFamily": [1, 2],
+            "UILaunchScreen": {},
             "UIBackgroundModes": ["audio"],
             "NSAppTransportSecurity": {
                 "NSAllowsLocalNetworking": True,

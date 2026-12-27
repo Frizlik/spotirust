@@ -594,7 +594,11 @@ async fn serve_buffered_to_socket(
     }
 
     let (status_line, start, end, content_range_hdr) = if let Some(ref rh) = range_hdr {
-        if let Some(spec) = rh.trim().strip_prefix("bytes=") {
+        let trimmed = rh.trim();
+        let spec_opt = trimmed
+            .strip_prefix("bytes=")
+            .or_else(|| trimmed.strip_prefix("BYTES="));
+        if let Some(spec) = spec_opt {
             let first_range = spec.split(',').next().unwrap_or("").trim();
             if let Some((s_str, e_str)) = first_range.split_once('-') {
                 let s_str = s_str.trim();
@@ -748,8 +752,30 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
     }
 }
 
+fn parse_requested_byte_range(range_hdr: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = range_hdr.trim();
+    let spec = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))?;
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    let s = s_str.trim().parse::<u64>().ok()?;
+    let e = if e_str.trim().is_empty() {
+        None
+    } else {
+        Some(e_str.trim().parse::<u64>().ok()?)
+    };
+    if let Some(end) = e {
+        if end < s {
+            return None;
+        }
+    }
+    Some((s, e))
+}
+
 /// Проксирует поток с поддержкой `Range` (перемотка) и CORS.
-/// Корректно нормализует `Content-Type` (`audio/mp4` / `audio/mpeg`), отдаёт `206 Partial Content` / `200 OK`,
+/// Корректно нормализует `Content-Type` (`audio/mp4` / `audio/mpeg`), отдаёт строгий `206 Partial Content`
+/// для `Range: bytes=0-1` (обязательный probe iOS AVPlayer) и всех диапазонов,
 /// `Accept-Ranges: bytes`, `Content-Length`, `Content-Range`, повторяет транзиентные обрывы 5xx/сети и
 /// автоматически переключается на ограниченный 1 МБ чанк при `403` на открытом `Range`.
 async fn stream_upstream_to_socket(
@@ -759,6 +785,7 @@ async fn stream_upstream_to_socket(
     range_hdr: Option<String>,
     head_only: bool,
 ) {
+    let parsed_range = range_hdr.as_deref().and_then(parse_requested_byte_range);
     let send_once = |range_opt: Option<String>| async move {
         let mut req = if head_only {
             stream_client().head(audio_url).header(USER_AGENT, ua)
@@ -798,12 +825,7 @@ async fn stream_upstream_to_socket(
     // Если CDN (в т.ч. googlevideo) вернул 403 на открытый Range (`bytes=0-` или без Range) —
     // пробуем ограниченный чанк 1 МБ (`206 Partial Content`), а для начала трека — чистый запрос без Range.
     if resp.status().as_u16() == 403 && !head_only {
-        let start_byte: u64 = range_hdr
-            .as_deref()
-            .and_then(|r| r.trim().strip_prefix("bytes="))
-            .and_then(|r| r.split('-').next())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let start_byte: u64 = parsed_range.map(|(s, _)| s).unwrap_or(0);
         let bounded = format!("bytes={start_byte}-{}", start_byte + 1_048_575);
         if let Ok(Ok(r2)) = send_once(Some(bounded)).await {
             if r2.status().is_success() || r2.status().as_u16() == 206 {
@@ -818,10 +840,7 @@ async fn stream_upstream_to_socket(
 
     // 416 Range Not Satisfiable при перемотке -> корректно отдаём 416 или пробуем без Range если start == 0
     if resp.status().as_u16() == 416 {
-        let is_zero = range_hdr
-            .as_deref()
-            .map(|r| r.trim().starts_with("bytes=0-"))
-            .unwrap_or(false);
+        let is_zero = parsed_range.map(|(s, _)| s == 0).unwrap_or(false);
         if is_zero {
             if let Ok(Ok(r2)) = send_once(None).await {
                 resp = r2;
@@ -848,31 +867,105 @@ async fn stream_upstream_to_socket(
         return;
     }
 
-    let status_line = if status_code == 206 {
-        "HTTP/1.1 206 Partial Content"
-    } else {
-        "HTTP/1.1 200 OK"
-    };
     let content_type = normalize_audio_content_type(
         resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
         audio_url,
     );
-    let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
-    );
-    if let Some(cl) = resp
+    let upstream_cl: Option<u64> = resp
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
-    {
-        header.push_str(&format!("Content-Length: {cl}\r\n"));
-    }
-    if let Some(cr) = resp
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let upstream_cr: Option<String> = resp
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
-    {
+        .map(|s| s.trim().to_string());
+
+    // Строгая обработка iOS probe (`Range: bytes=0-1`) и конечных диапазонов,
+    // даже если апстрим CDN проигнорировал Range и вернул 200 OK со всем файлом!
+    if status_code == 200 {
+        if let Some((req_start, Some(req_end))) = parsed_range {
+            let need = req_end.saturating_sub(req_start).saturating_add(1);
+            if req_start == 0 && need <= 2 * 1024 * 1024 {
+                if head_only {
+                    let total = upstream_cl.unwrap_or(req_end + 1).max(req_end + 1);
+                    let eff_end = req_end.min(total - 1);
+                    let eff_len = eff_end - req_start + 1;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    return;
+                }
+                let mut slice = Vec::with_capacity(need.min(65536) as usize);
+                while (slice.len() as u64) < need {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let rem = (need as usize).saturating_sub(slice.len());
+                            let take = rem.min(chunk.len());
+                            slice.extend_from_slice(&chunk[..take]);
+                            if slice.len() as u64 >= need {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if slice.is_empty() {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let actual_len = slice.len() as u64;
+                let actual_end = req_start + actual_len - 1;
+                let total_str = upstream_cl
+                    .map(|t| t.max(actual_end + 1).to_string())
+                    .unwrap_or_else(|| "*".to_string());
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{actual_end}/{total_str}\r\nContent-Length: {actual_len}\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(header.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&slice).await;
+                    let _ = socket.flush().await;
+                }
+                return;
+            }
+        }
+    }
+
+    // Если клиент запросил `Range: bytes=0-` и апстрим вернул 200 OK с известным Content-Length,
+    // отдаём iOS-совместимый `206 Partial Content` с полным `Content-Range: bytes 0-(N-1)/N`.
+    let synth_206_open = status_code == 200
+        && matches!(parsed_range, Some((0, None)))
+        && upstream_cl.map(|t| t > 0).unwrap_or(false);
+
+    let status_line = if status_code == 206 || synth_206_open {
+        "HTTP/1.1 206 Partial Content"
+    } else {
+        "HTTP/1.1 200 OK"
+    };
+    let mut header = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
+    );
+    if let Some(cl) = upstream_cl {
+        header.push_str(&format!("Content-Length: {cl}\r\n"));
+    }
+    if let Some(ref cr) = upstream_cr {
         header.push_str(&format!("Content-Range: {cr}\r\n"));
+    } else if synth_206_open {
+        if let Some(total) = upstream_cl {
+            header.push_str(&format!(
+                "Content-Range: bytes 0-{}/{}\r\n",
+                total.saturating_sub(1),
+                total
+            ));
+        }
+    } else if status_code == 206 {
+        if let Some((s, Some(e))) = parsed_range {
+            header.push_str(&format!("Content-Range: bytes {s}-{e}/*\r\n"));
+        }
     }
     header.push_str("Connection: close\r\n\r\n");
 
@@ -5087,5 +5180,71 @@ mod tests {
             normalize_audio_content_type(None, "https://rr1.googlevideo.com/videoplayback"),
             "audio/mp4"
         );
+    }
+
+    #[test]
+    fn parses_ios_probe_byte_ranges() {
+        use super::parse_requested_byte_range;
+
+        assert_eq!(parse_requested_byte_range("bytes=0-1"), Some((0, Some(1))));
+        assert_eq!(parse_requested_byte_range("BYTES=0-"), Some((0, None)));
+        assert_eq!(parse_requested_byte_range("bytes=1024-2047"), Some((1024, Some(2047))));
+        assert_eq!(parse_requested_byte_range("bytes=50-10"), None);
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_strict_206_for_ios_bytes_0_1_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock upstream that ignores Range and always returns 200 OK with full 64-byte payload
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let payload: Vec<u8> = (0u8..64u8).collect();
+        let up_payload = payload.clone();
+        let up_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    up_payload.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&up_payload).await;
+            }
+        });
+
+        let up_url = format!("http://127.0.0.1:{up_port}/track.m4a");
+        let proxy_url = super::register_proxy_stream(up_url, "SpotiRustTest/1.0".into())
+            .await
+            .expect("proxy registered");
+
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&proxy_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .expect("proxy probe ok");
+
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1/64")
+        );
+        assert_eq!(
+            resp.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("audio/mp4")
+        );
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), &[0u8, 1u8]);
+        let _ = up_task.await;
     }
 }

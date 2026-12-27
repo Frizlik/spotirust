@@ -30,6 +30,12 @@ pub fn HomeView() -> Element {
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Гость".to_string());
+    let avatar_letter = display_name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "S".to_string());
+    let mut show_profile_menu = state.show_profile_menu;
 
     let playlists = state.playlists.read().clone();
     let made_for_you = state.made_for_you.read().clone();
@@ -46,8 +52,17 @@ pub fn HomeView() -> Element {
     rsx! {
         div { class: "center-scroll",
             div { class: "home-grad",
-                // Верхние таблетки фильтров 1-в-1 Spotify Desktop
+                // Верхние таблетки фильтров (на мобилке в одной строке с круглой аватаркой слева)
                 div { class: "home-pills",
+                    button {
+                        class: "mob-home-avatar",
+                        title: "{display_name}",
+                        onclick: move |_| {
+                            let cur = *show_profile_menu.read();
+                            show_profile_menu.set(!cur);
+                        },
+                        "{avatar_letter}"
+                    }
                     button {
                         class: if cur_filter == HomeFilter::All { "pill active" } else { "pill" },
                         onclick: move |_| filter.set(HomeFilter::All),

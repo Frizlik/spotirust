@@ -87,7 +87,7 @@ pub fn SearchView() -> Element {
 
     rsx! {
         div { class: "center-scroll",
-            div { class: "center-pad", style: "padding-top:16px;",
+            div { class: "center-pad mob-safe-top", style: "padding-top:16px;",
                 // Строка поиска (удобна на мобилке и для быстрого ввода прямо на экране Поиска)
                 div { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px;",
                     div { class: "top-search-wrap", style: "max-width:560px;",

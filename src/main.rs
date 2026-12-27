@@ -113,6 +113,15 @@ fn main() {
 #[cfg(not(feature = "desktop"))]
 fn main() {
     install_panic_hook();
+    #[cfg(target_os = "ios")]
+    {
+        extern "C" {
+            fn spotirust_ios_configure_audio();
+        }
+        unsafe {
+            spotirust_ios_configure_audio();
+        }
+    }
     dioxus::launch(App);
 }
 
@@ -350,6 +359,10 @@ window.__spDeck = window.__spDeck || (function() {
     let userScrollPauseUntil = 0;
     let dynamicThemeOn = false;
     let lastThemeCover = '';
+    const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
+        || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    const deckUnlocked = [false, false];
 
     // Web Audio API граф (создаётся строго один раз!):
     // MediaElementSource(0/1) -> deckGains[0/1] -> eqFilters[0..9] -> panner8d -> (dryGain + convolver->wetGain) -> analyser -> destination
@@ -389,6 +402,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function setDeckGain(idx, gain01, immediate) {
+        if (IS_IOS) return;
         const v = Math.max(0, Math.min(1, Number(gain01) || 0));
         const el = getAudio(idx);
         if (wiredDecks[idx] && deckGains[idx] && audioCtx) {
@@ -412,6 +426,12 @@ window.__spDeck = window.__spDeck || (function() {
 
     function initAudioGraphOnce() {
         if (audioGraphInitialized) return;
+        // На iOS WKWebView подключение <audio> к AudioContext.createMediaElementSource
+        // вызывает полную тишину — оставляем нативный HTML5-вывод звука.
+        if (IS_IOS) {
+            audioGraphInitialized = true;
+            return;
+        }
         const a0 = getAudio(0);
         const a1 = getAudio(1);
         if (!a0 || !a1) return;
@@ -527,14 +547,61 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
+    function unlockDecks() {
+        resumeAnalyser();
+        [0, 1].forEach((idx) => {
+            const el = getAudio(idx);
+            if (!el) return;
+            try {
+                el.playsInline = true;
+                el.setAttribute('playsinline', '');
+                el.setAttribute('webkit-playsinline', 'true');
+                if (IS_IOS) el.removeAttribute('crossorigin');
+            } catch (_) {}
+            if (!IS_IOS || deckUnlocked[idx]) return;
+            const curSrc = el.getAttribute('src') || '';
+            if (curSrc && !curSrc.startsWith('data:audio/wav')) {
+                if (!el.paused) deckUnlocked[idx] = true;
+                return;
+            }
+            try {
+                el.src = SILENT_WAV;
+                const pr = el.play();
+                if (pr && typeof pr.then === 'function') {
+                    pr.then(() => {
+                        try { el.pause(); } catch (_) {}
+                        deckUnlocked[idx] = true;
+                    }).catch(() => {});
+                } else {
+                    try { el.pause(); } catch (_) {}
+                    deckUnlocked[idx] = true;
+                }
+            } catch (_) {}
+        });
+    }
+
     function safePlay(el) {
         if (!el) return;
         try {
             const pr = el.play();
             if (pr && typeof pr.catch === 'function') {
-                pr.catch(() => {});
+                pr.catch((err) => {
+                    if (!err) return;
+                    const name = String(err.name || 'PlayError');
+                    if (name === 'AbortError') return;
+                    const msg = String(err.message || err);
+                    const src = String(el.currentSrc || el.getAttribute('src') || '');
+                    const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
+                    if (IS_IOS || name === 'NotAllowedError' || name === 'NotSupportedError') {
+                        triggerError('Audio ' + name + ': ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
+                    }
+                });
             }
-        } catch (_) {}
+        } catch (err) {
+            if (IS_IOS && err) {
+                triggerError('Audio play() error: ' + String(err.message || err));
+            }
+        }
     }
 
     function resumeAnalyser() {
@@ -826,14 +893,15 @@ window.__spDeck = window.__spDeck || (function() {
         if (transitionTimer) { clearInterval(transitionTimer); transitionTimer = null; }
     }
 
-    function resetAudioDeck(idx) {
+    function resetAudioDeck(idx, keepIosUnlock) {
         deckFallbacks[idx] = [];
         setDeckGain(idx, 0, true);
         const a = getAudio(idx);
         if (!a) return;
         try {
             a.pause();
-            if (!wiredDecks[idx]) a.volume = 0;
+            if (!IS_IOS && !wiredDecks[idx]) a.volume = 0;
+            if (IS_IOS && keepIosUnlock) return;
             a.removeAttribute('src');
             a.load();
         } catch (_) {}
@@ -933,13 +1001,18 @@ window.__spDeck = window.__spDeck || (function() {
         initAudioGraphOnce();
         resumeAnalyser();
         applyRateToElement(nxt);
-        setDeckGain(nxtIdx, masterVol / 100, true);
-        setDeckGain(oldIdx, 0, true);
+        if (IS_IOS) {
+            const old = getAudio(oldIdx);
+            if (old) { try { old.pause(); } catch (_) {} }
+        } else {
+            setDeckGain(nxtIdx, masterVol / 100, true);
+            setDeckGain(oldIdx, 0, true);
+        }
         safePlay(nxt);
         oldDeckResetTimer = setTimeout(() => {
             oldDeckResetTimer = null;
-            if (activeDeck !== oldIdx && !nextAudioReady) resetAudioDeck(oldIdx);
-        }, 25);
+            if (activeDeck !== oldIdx && !nextAudioReady) resetAudioDeck(oldIdx, IS_IOS);
+        }, IS_IOS ? 80 : 25);
 
         lastActiveLyricIdx = -1;
         listenAccumSec = 0;
@@ -1006,13 +1079,13 @@ window.__spDeck = window.__spDeck || (function() {
 
         if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return;
 
-        if (crossfadeSec > 0) {
+        if (crossfadeSec > 0 && !IS_IOS) {
             if (rem <= crossfadeSec && rem > 0.25) {
                 startAudioCrossfade();
             } else if (rem <= 0.25 && rem >= 0.0) {
                 startGaplessSwap();
             }
-        } else if (gaplessEnabled) {
+        } else if (gaplessEnabled || IS_IOS) {
             // Бесшовный Gapless: старт второй деки за ~0.15с до конца текущего трека
             if (rem <= 0.16 && rem >= 0.0) {
                 startGaplessSwap();
@@ -1043,14 +1116,24 @@ window.__spDeck = window.__spDeck || (function() {
             vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
         } catch (_) {}
 
-        const unlockIosAudio = () => { resumeAnalyser(); };
-        document.addEventListener('touchstart', unlockIosAudio, { once: true, passive: true });
-        document.addEventListener('pointerdown', unlockIosAudio, { once: true, passive: true });
+        const onFirstGesture = () => {
+            unlockDecks();
+            if (!IS_IOS || (deckUnlocked[0] && deckUnlocked[1])) {
+                document.removeEventListener('touchstart', onFirstGesture, true);
+                document.removeEventListener('click', onFirstGesture, true);
+            }
+        };
+        document.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
+        document.addEventListener('click', onFirstGesture, { capture: true, passive: true });
 
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
+            el.playsInline = true;
             el.setAttribute('playsinline', '');
             el.setAttribute('webkit-playsinline', 'true');
+            if (IS_IOS) {
+                try { el.removeAttribute('crossorigin'); } catch (_) {}
+            }
             el.addEventListener('playing', () => {
                 if (idx !== activeDeck) return;
                 resumeAnalyser();
@@ -1127,12 +1210,20 @@ window.__spDeck = window.__spDeck || (function() {
                     safePlay(el);
                 } else {
                     const errCode = el.error ? el.error.code : 0;
+                    const errNames = { 1: 'MEDIA_ERR_ABORTED', 2: 'MEDIA_ERR_NETWORK', 3: 'MEDIA_ERR_DECODE', 4: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
+                    const errLabel = errNames[errCode] || ('MEDIA_ERR_' + errCode);
+                    const badSrc = String(el.currentSrc || el.getAttribute('src') || '');
+                    const shortSrc = badSrc.length > 72 ? (badSrc.slice(0, 72) + '...') : badSrc;
+                    if (badSrc.startsWith('data:audio/wav')) return;
                     const resumeSec = (isFinite(el.currentTime) && el.currentTime > 3) ? el.currentTime : 0;
-                    resetAudioDeck(idx);
+                    resetAudioDeck(idx, IS_IOS);
                     if (errCode === 2 || errCode === 4) {
+                        if (IS_IOS) {
+                            triggerError(errLabel + (shortSrc ? ' [' + shortSrc + ']' : '') + ' — пробую другой источник...');
+                        }
                         triggerAudioRetry(errCode, currentReqId, resumeSec);
                     } else {
-                        triggerError('Ошибка воспроизведения потока (HTML5 код ' + errCode + '). Попробуй выбрать другой источник.');
+                        triggerError(errLabel + ' (код ' + errCode + ')' + (shortSrc ? ' [' + shortSrc + ']' : ''));
                     }
                 }
             });
@@ -1140,8 +1231,13 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     return {
+        unlock() {
+            ensureAudioListeners();
+            unlockDecks();
+        },
         beginRequest(reqId) {
             ensureAudioListeners();
+            unlockDecks();
             const id = Number(reqId) || (currentReqId + 1);
             if (id < currentReqId) return;
             currentReqId = id;
@@ -1153,8 +1249,8 @@ window.__spDeck = window.__spDeck || (function() {
             pendingPreload = null;
             stopTransitionMonitor();
             nextAudioReady = false;
-            resetAudioDeck(0);
-            resetAudioDeck(1);
+            resetAudioDeck(0, IS_IOS);
+            resetAudioDeck(1, IS_IOS);
             resetProgressUi();
         },
         playNow(sourced, reqId, resumeSec) {
@@ -2456,8 +2552,14 @@ if (!window.__spEscFsBound) {
             }
 
             // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (смонтирован в корне App, без display:none!)
-            audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
-            audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            // На iOS без crossorigin="anonymous", чтобы не блокировать прямые/локальные потоки в WKWebView
+            if cfg!(target_os = "ios") {
+                audio { id: "sp-audio-0", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+                audio { id: "sp-audio-1", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            } else {
+                audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+                audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            }
 
             // СКРЫТЫЕ ТРИГГЕРЫ СИНХРОНИЗАЦИИ UI С ДВУХДЕКОВЫМ ДВИЖКОМ (без display:none!)
             button {
@@ -2704,8 +2806,16 @@ if (!window.__spEscFsBound) {
             if *show_login_modal.read() {
                 div { class: "modal-bg",
                     div { class: "modal",
-                        h3 { "Выбор платформы и вход" }
-                        p { "Spotify и Яндекс Музыка работают полностью раздельно — медиатеки, лайки и очереди никогда не смешиваются." }
+                        div { class: "login-modal-head",
+                            h3 { class: "login-modal-title", "С возвращением!" }
+                            button {
+                                class: "icon-btn",
+                                title: "Закрыть",
+                                onclick: move |_| show_login_modal.set(false),
+                                CloseIcon { size: 18 }
+                            }
+                        }
+                        p { "Выбери платформу для входа. Spotify и Яндекс Музыка работают полностью раздельно — медиатеки, лайки и очереди никогда не смешиваются." }
                         div { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;",
                             button {
                                 class: if modal_provider == ActiveProvider::Spotify { "pill active" } else { "pill" },
