@@ -76,11 +76,16 @@ def generate_ios_icons(app_dir: str, icon_png: str) -> tuple[list[str], list[str
 
 def patch_info_plist(app_dir: str, version: str, icon_png: str) -> str:
     plist_path = os.path.join(app_dir, "Info.plist")
+    plist = {}
     if os.path.isfile(plist_path):
-        with open(plist_path, "rb") as f:
-            plist = plistlib.load(f)
-    else:
-        plist = {}
+        try:
+            with open(plist_path, "rb") as f:
+                loaded = plistlib.load(f)
+                if isinstance(loaded, dict):
+                    plist = loaded
+        except Exception as exc:
+            print(f"Warning: could not parse existing Info.plist ({exc}); regenerating cleanly", file=sys.stderr)
+            plist = {}
 
     exe_name = find_executable_name(app_dir, plist.get("CFBundleExecutable"))
 

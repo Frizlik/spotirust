@@ -91,8 +91,16 @@ jobs:
       - run: cargo binstall dioxus-cli@0.6.3 --no-confirm || cargo install dioxus-cli --version 0.6.3 --locked
       - name: Build Android ARM64 project
         run: |
-          set -euo pipefail
-          dx --verbose build --platform android --arch arm64 --release --features mobile --no-default-features
+          set -o pipefail
+          if ! dx --verbose build --platform android --arch arm64 --release --features mobile --no-default-features 2>&1 | tee /tmp/android_dx.log; then
+            {
+              echo "### Android dx build error (tail)"
+              echo '```'
+              tail -n 120 /tmp/android_dx.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Patch Android project with PlaybackService
         run: |
           set -euo pipefail
@@ -201,9 +209,19 @@ jobs:
           ls -la "$APP_DIR"
       - name: Patch Info.plist and package .ipa
         run: |
-          set -euo pipefail
+          set -o pipefail
           mkdir -p dist
-          python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png
+          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png 2>&1 | tee /tmp/ios_pack.log; then
+            {
+              echo "### iOS IPA packaging error"
+              echo "IOS_APP_DIR=$IOS_APP_DIR"
+              echo '```'
+              cat /tmp/ios_pack.log
+              ls -la "$IOS_APP_DIR" 2>&1 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           ls -lh dist/SpotiRust-iOS.ipa
       - uses: actions/upload-artifact@v4
         with:
