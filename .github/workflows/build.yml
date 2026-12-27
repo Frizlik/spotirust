@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-windows:
     name: Windows PC Setup (.exe)
@@ -46,7 +50,7 @@ jobs:
       - name: Checkout repository (SHA-256 compatible)
         run: |
           git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -93,12 +97,16 @@ jobs:
         run: |
           set -o pipefail
           if ! dx --verbose build --platform android --arch arm64 --release --features mobile --no-default-features 2>&1 | tee /tmp/android_dx.log; then
-            {
-              echo "### Android dx build error (tail)"
-              echo '```'
-              tail -n 120 /tmp/android_dx.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            python3 - <<'PY'
+          import re
+          txt = open('/tmp/android_dx.log', encoding='utf-8', errors='replace').read()
+          txt = re.sub(r'\x1b\[[0-9;]*m', '', txt)
+          lines = [l.strip() for l in txt.splitlines() if l.strip()]
+          errs = [l for l in lines if re.search(r'error|failed|exception|caused by|cannot find|not found|undefined|linker', l, re.I)]
+          tail = (errs[-10:] if errs else lines[-12:])
+          for l in tail:
+              print("::error title=AndroidBuild::" + l[:300])
+          PY
             exit 1
           fi
       - name: Patch Android project with PlaybackService
@@ -212,14 +220,13 @@ jobs:
           set -o pipefail
           mkdir -p dist
           if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png 2>&1 | tee /tmp/ios_pack.log; then
-            {
-              echo "### iOS IPA packaging error"
-              echo "IOS_APP_DIR=$IOS_APP_DIR"
-              echo '```'
-              cat /tmp/ios_pack.log
-              ls -la "$IOS_APP_DIR" 2>&1 || true
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
+            python3 - <<'PY'
+          import os
+          txt = open('/tmp/ios_pack.log', encoding='utf-8', errors='replace').read()
+          print("::error title=iOSPack::IOS_APP_DIR=" + os.environ.get("IOS_APP_DIR", ""))
+          for l in [x.strip() for x in txt.splitlines() if x.strip()][-10:]:
+              print("::error title=iOSPack::" + l[:300])
+          PY
             exit 1
           fi
           ls -lh dist/SpotiRust-iOS.ipa
