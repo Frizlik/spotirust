@@ -196,7 +196,7 @@ jobs:
 
   build-ios:
     name: iOS ARM64 (.ipa)
-    runs-on: macos-15
+    runs-on: macos-14
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
@@ -213,6 +213,7 @@ jobs:
           set -euo pipefail
           if ! dx build --platform ios --device true --arch arm64 --release --features mobile --no-default-features; then
             echo "dx build failed, falling back to cargo build for aarch64-apple-ios"
+            rm -rf target/dx/spotirust
           fi
           APP_DIR=$(find target/dx/spotirust -maxdepth 5 -type d -name "*.app" 2>/dev/null | head -n 1 || true)
           if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
