@@ -10,6 +10,49 @@ pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 const CALLBACK_ADDR: &str = "127.0.0.1:8888";
 const SCOPES: &str = "user-read-private user-library-read playlist-read-private playlist-read-collaborative user-top-read user-read-recently-played";
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActiveProvider {
+    #[default]
+    Spotify,
+    Yandex,
+}
+
+impl ActiveProvider {
+    pub fn subdir_name(self) -> &'static str {
+        match self {
+            ActiveProvider::Spotify => "spotify",
+            ActiveProvider::Yandex => "yandex",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ActiveProvider::Spotify => "Spotify",
+            ActiveProvider::Yandex => "Яндекс Музыка",
+        }
+    }
+
+    pub fn other(self) -> ActiveProvider {
+        match self {
+            ActiveProvider::Spotify => ActiveProvider::Yandex,
+            ActiveProvider::Yandex => ActiveProvider::Spotify,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct CachedProviderLibrary {
+    #[serde(default)]
+    pub playlists: Vec<crate::spotify::Playlist>,
+    #[serde(default)]
+    pub liked_tracks: Vec<crate::spotify::Track>,
+    #[serde(default)]
+    pub made_for_you: Vec<crate::spotify::Playlist>,
+    #[serde(default)]
+    pub new_releases: Vec<crate::spotify::Album>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct SpotifySession {
     pub client_id: String,
@@ -20,8 +63,12 @@ pub struct SpotifySession {
     pub expires_at: u64,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub active_provider: ActiveProvider,
+    #[serde(default)]
+    pub provider_selected: bool,
     #[serde(default)]
     pub spotify_client_id: String,
     #[serde(default)]
@@ -30,6 +77,110 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_viz_intensity")]
     pub viz_intensity: u32,
+    #[serde(default = "default_crossfade")]
+    pub crossfade_secs: u32,
+    #[serde(default = "default_true")]
+    pub gapless_enabled: bool,
+    #[serde(default = "default_volume")]
+    pub volume_pct: u32,
+    #[serde(default = "default_true")]
+    pub autoplay_wave: bool,
+    #[serde(default)]
+    pub music_only_mode: bool,
+    #[serde(default)]
+    pub dynamic_theme_enabled: bool,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default)]
+    pub bg_clip_ui_enabled: bool,
+    #[serde(default)]
+    pub ui_transparency_pct: u32,
+    #[serde(default = "default_true")]
+    pub discord_rpc_enabled: bool,
+    #[serde(default = "default_cache_limit_mb")]
+    pub audio_cache_limit_mb: u64,
+    #[serde(default = "default_true")]
+    pub auto_cache_audio: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq_preset")]
+    pub eq_preset: String,
+    #[serde(default = "default_eq_gains")]
+    pub eq_gains: [f32; 10],
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f32,
+    #[serde(default = "default_true")]
+    pub preserves_pitch: bool,
+    // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, Reverb/8D, локальные файлы
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
+    #[serde(default = "default_hk_play_pause")]
+    pub hotkey_play_pause: String,
+    #[serde(default = "default_hk_next")]
+    pub hotkey_next: String,
+    #[serde(default = "default_hk_prev")]
+    pub hotkey_prev: String,
+    #[serde(default = "default_hk_like")]
+    pub hotkey_like: String,
+    #[serde(default = "default_hk_vol_up")]
+    pub hotkey_vol_up: String,
+    #[serde(default = "default_hk_vol_down")]
+    pub hotkey_vol_down: String,
+    #[serde(default = "default_visualizer_mode")]
+    pub visualizer_mode: String,
+    #[serde(default)]
+    pub reverb_pct: u32,
+    #[serde(default)]
+    pub audio_8d_enabled: bool,
+    #[serde(default)]
+    pub local_files_enabled: bool,
+    #[serde(default)]
+    pub local_files_dirs: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            active_provider: ActiveProvider::Spotify,
+            provider_selected: false,
+            spotify_client_id: String::new(),
+            update_repo: crate::updater::DEFAULT_UPDATE_REPO.to_string(),
+            auto_check_updates: true,
+            viz_intensity: default_viz_intensity(),
+            crossfade_secs: default_crossfade(),
+            gapless_enabled: true,
+            volume_pct: default_volume(),
+            autoplay_wave: true,
+            music_only_mode: false,
+            dynamic_theme_enabled: false,
+            ui_theme: default_ui_theme(),
+            bg_clip_ui_enabled: false,
+            ui_transparency_pct: 0,
+            discord_rpc_enabled: true,
+            audio_cache_limit_mb: default_cache_limit_mb(),
+            auto_cache_audio: true,
+            eq_enabled: false,
+            eq_preset: default_eq_preset(),
+            eq_gains: default_eq_gains(),
+            playback_rate: default_playback_rate(),
+            preserves_pitch: true,
+            minimize_to_tray: true,
+            global_hotkeys_enabled: true,
+            hotkey_play_pause: default_hk_play_pause(),
+            hotkey_next: default_hk_next(),
+            hotkey_prev: default_hk_prev(),
+            hotkey_like: default_hk_like(),
+            hotkey_vol_up: default_hk_vol_up(),
+            hotkey_vol_down: default_hk_vol_down(),
+            visualizer_mode: default_visualizer_mode(),
+            reverb_pct: 0,
+            audio_8d_enabled: false,
+            local_files_enabled: false,
+            local_files_dirs: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -40,39 +191,146 @@ fn default_viz_intensity() -> u32 {
     75
 }
 
+fn default_crossfade() -> u32 {
+    5
+}
+
+fn default_volume() -> u32 {
+    100
+}
+
+fn default_cache_limit_mb() -> u64 {
+    2048
+}
+
+fn default_eq_preset() -> String {
+    "Flat".to_string()
+}
+
+fn default_eq_gains() -> [f32; 10] {
+    [0.0; 10]
+}
+
+fn default_playback_rate() -> f32 {
+    1.0
+}
+
+fn default_ui_theme() -> String {
+    "classic".to_string()
+}
+
+fn default_visualizer_mode() -> String {
+    "bars".to_string()
+}
+
+fn default_hk_play_pause() -> String {
+    "Ctrl+Alt+P".to_string()
+}
+
+fn default_hk_next() -> String {
+    "Ctrl+Alt+Right".to_string()
+}
+
+fn default_hk_prev() -> String {
+    "Ctrl+Alt+Left".to_string()
+}
+
+fn default_hk_like() -> String {
+    "Ctrl+Alt+L".to_string()
+}
+
+fn default_hk_vol_up() -> String {
+    "Ctrl+Alt+Up".to_string()
+}
+
+fn default_hk_vol_down() -> String {
+    "Ctrl+Alt+Down".to_string()
+}
+
 pub fn app_config_dir() -> PathBuf {
-    let mut dir = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let mut dir = dirs::config_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir);
     dir.push("spotirust");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-fn session_path() -> PathBuf {
-    let mut dir = app_config_dir();
-    dir.push("session_pkce.json");
+pub fn app_data_dir() -> PathBuf {
+    let mut dir = dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.push("spotirust");
+    let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Изолированная подпапка провайдера: `%APPDATA%\spotirust\spotify\` или `%APPDATA%\spotirust\yandex\`.
+pub fn provider_dir(provider: ActiveProvider) -> PathBuf {
+    let dir = app_config_dir().join(provider.subdir_name());
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn spotify_dir() -> PathBuf {
+    provider_dir(ActiveProvider::Spotify)
+}
+
+pub fn yandex_dir() -> PathBuf {
+    provider_dir(ActiveProvider::Yandex)
+}
+
+fn session_path() -> PathBuf {
+    spotify_dir().join("auth_session.json")
+}
+
+fn legacy_session_path() -> PathBuf {
+    app_config_dir().join("session_pkce.json")
 }
 
 fn config_path() -> PathBuf {
-    let mut dir = app_config_dir();
-    dir.push("config.json");
-    dir
+    app_config_dir().join("settings.json")
+}
+
+fn legacy_config_path() -> PathBuf {
+    app_config_dir().join("config.json")
 }
 
 pub fn load_config() -> AppConfig {
-    let mut cfg: AppConfig = std::fs::read_to_string(config_path())
-        .ok()
+    let raw = std::fs::read_to_string(config_path())
+        .or_else(|_| std::fs::read_to_string(legacy_config_path()))
+        .ok();
+    let mut cfg: AppConfig = raw
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(AppConfig {
-            spotify_client_id: String::new(),
-            update_repo: crate::updater::DEFAULT_UPDATE_REPO.to_string(),
-            auto_check_updates: true,
-            viz_intensity: default_viz_intensity(),
-        });
+        .unwrap_or_default();
     if cfg.update_repo.trim().is_empty() {
         cfg.update_repo = crate::updater::DEFAULT_UPDATE_REPO.to_string();
     }
     cfg.viz_intensity = cfg.viz_intensity.min(100);
+    cfg.crossfade_secs = cfg.crossfade_secs.min(12);
+    cfg.volume_pct = cfg.volume_pct.min(100);
+    cfg.playback_rate = cfg.playback_rate.clamp(0.5, 1.5);
+    cfg.audio_cache_limit_mb = cfg.audio_cache_limit_mb.clamp(128, 32768);
+    cfg.ui_transparency_pct = cfg.ui_transparency_pct.min(85);
+    cfg.reverb_pct = cfg.reverb_pct.min(100);
+    if !matches!(
+        cfg.visualizer_mode.as_str(),
+        "off" | "bars" | "wave" | "pulse"
+    ) {
+        cfg.visualizer_mode = default_visualizer_mode();
+    }
+    if !matches!(
+        cfg.ui_theme.as_str(),
+        "classic" | "amoled" | "ocean" | "crimson" | "amethyst" | "dynamic"
+    ) {
+        cfg.ui_theme = if cfg.dynamic_theme_enabled {
+            "dynamic".to_string()
+        } else {
+            "classic".to_string()
+        };
+    } else if cfg.dynamic_theme_enabled && cfg.ui_theme == "classic" {
+        cfg.ui_theme = "dynamic".to_string();
+    }
     cfg
 }
 
@@ -82,12 +340,53 @@ pub fn save_config(cfg: &AppConfig) {
     }
 }
 
+pub fn load_provider_library_cache(provider: ActiveProvider) -> Option<CachedProviderLibrary> {
+    let path = provider_dir(provider).join("library.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_provider_library_cache(provider: ActiveProvider, lib: &CachedProviderLibrary) {
+    let path = provider_dir(provider).join("library.json");
+    if let Ok(json) = serde_json::to_string(lib) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn clear_provider_library_cache(provider: ActiveProvider) {
+    let _ = std::fs::remove_file(provider_dir(provider).join("library.json"));
+}
+
+pub fn load_provider_local_likes(provider: ActiveProvider) -> Vec<crate::spotify::Track> {
+    let path = provider_dir(provider).join("local_likes.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_provider_local_likes(provider: ActiveProvider, tracks: &[crate::spotify::Track]) {
+    let path = provider_dir(provider).join("local_likes.json");
+    if let Ok(json) = serde_json::to_string(tracks) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 pub fn load_saved_session() -> Option<SpotifySession> {
-    let data = std::fs::read_to_string(session_path()).ok()?;
+    let path = session_path();
+    let legacy = legacy_session_path();
+    let (data, from_legacy) = match std::fs::read_to_string(&path) {
+        Ok(d) => (d, false),
+        Err(_) => (std::fs::read_to_string(&legacy).ok()?, true),
+    };
     let sess: SpotifySession = serde_json::from_str(&data).ok()?;
     if sess.access_token.trim().is_empty() && sess.refresh_token.trim().is_empty() {
         None
     } else {
+        if from_legacy {
+            save_session(&sess);
+            let _ = std::fs::remove_file(&legacy);
+        }
         Some(sess)
     }
 }
@@ -100,6 +399,7 @@ pub fn save_session(sess: &SpotifySession) {
 
 pub fn clear_session() {
     let _ = std::fs::remove_file(session_path());
+    let _ = std::fs::remove_file(legacy_session_path());
 }
 
 fn now_unix() -> u64 {
@@ -405,7 +705,27 @@ pub fn open_developer_dashboard() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_callback_request_line, pkce_challenge};
+    use super::{parse_callback_request_line, pkce_challenge, provider_dir, ActiveProvider};
+
+    #[test]
+    fn provider_directories_are_strictly_isolated() {
+        let sp = provider_dir(ActiveProvider::Spotify);
+        let ym = provider_dir(ActiveProvider::Yandex);
+        assert_ne!(sp, ym);
+        assert_eq!(sp.file_name().and_then(|s| s.to_str()), Some("spotify"));
+        assert_eq!(ym.file_name().and_then(|s| s.to_str()), Some("yandex"));
+        assert_eq!(ActiveProvider::Spotify.other(), ActiveProvider::Yandex);
+        assert_eq!(ActiveProvider::Yandex.other(), ActiveProvider::Spotify);
+
+        let j_sp = serde_json::to_string(&ActiveProvider::Spotify).unwrap();
+        let j_ym = serde_json::to_string(&ActiveProvider::Yandex).unwrap();
+        assert_eq!(j_sp, "\"spotify\"");
+        assert_eq!(j_ym, "\"yandex\"");
+        assert_eq!(
+            serde_json::from_str::<ActiveProvider>(&j_ym).unwrap(),
+            ActiveProvider::Yandex
+        );
+    }
 
     #[test]
     fn pkce_challenge_matches_rfc7636_vector() {

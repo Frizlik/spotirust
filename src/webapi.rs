@@ -38,17 +38,28 @@ pub struct WebSession {
 }
 
 fn web_session_path() -> std::path::PathBuf {
-    let mut dir = app_config_dir();
-    dir.push("web_session.json");
-    dir
+    crate::auth::spotify_dir().join("web_session.json")
+}
+
+fn legacy_web_session_path() -> std::path::PathBuf {
+    app_config_dir().join("web_session.json")
 }
 
 pub fn load_saved_web_session() -> Option<WebSession> {
-    let data = std::fs::read_to_string(web_session_path()).ok()?;
+    let path = web_session_path();
+    let legacy = legacy_web_session_path();
+    let (data, from_legacy) = match std::fs::read_to_string(&path) {
+        Ok(d) => (d, false),
+        Err(_) => (std::fs::read_to_string(&legacy).ok()?, true),
+    };
     let sess: WebSession = serde_json::from_str(&data).ok()?;
     if sess.sp_dc.trim().is_empty() {
         None
     } else {
+        if from_legacy {
+            save_web_session(&sess);
+            let _ = std::fs::remove_file(&legacy);
+        }
         Some(sess)
     }
 }
@@ -61,6 +72,9 @@ pub fn save_web_session(sess: &WebSession) {
 
 pub fn clear_web_session() {
     let _ = std::fs::remove_file(web_session_path());
+    let _ = std::fs::remove_file(legacy_web_session_path());
+    let _ = std::fs::remove_dir_all(crate::auth::spotify_dir().join("browser_profile"));
+    let _ = std::fs::remove_dir_all(app_config_dir().join("spotify_browser_profile"));
 }
 
 fn now_ms() -> u64 {
@@ -744,15 +758,35 @@ pub async fn verify_session(sess: &WebSession) -> Result<String, String> {
         .to_string())
 }
 
-pub async fn connect_auto() -> Result<(WebSession, String), String> {
-    let sp_dc = crate::cookies::find_sp_dc().ok_or_else(|| {
-        "Не нашёл cookie sp_dc в браузерах. Открой open.spotify.com, войди в аккаунт, закрой браузер и попробуй снова — или вставь sp_dc вручную."
-            .to_string()
-    })?;
+/// Автоматический вход в Spotify:
+/// 1. Сначала пробует быстро прочитать уже существующий валидный `sp_dc` из браузеров (0 мс).
+/// 2. Если не нашёл или кука устарела — сам открывает сайт Spotify в отдельном окне Edge/Chrome/Brave,
+///    перехватывает `sp_dc` через CDP сразу после входа, проверяет и сохраняет сессию.
+pub async fn connect_auto_with_status<F>(mut on_status: F) -> Result<(WebSession, String), String>
+where
+    F: FnMut(String),
+{
+    if let Some(existing_sp_dc) = crate::cookies::find_sp_dc() {
+        let sess = WebSession {
+            sp_dc: existing_sp_dc,
+        };
+        if let Ok(name) = verify_session(&sess).await {
+            save_web_session(&sess);
+            return Ok((sess, name));
+        }
+    }
+
+    let sp_dc = crate::cookies::capture_sp_dc_via_browser(&mut on_status).await?;
+    on_status("Получил sp_dc! Проверяю сессию Spotify...".to_string());
     let sess = WebSession { sp_dc };
     let name = verify_session(&sess).await?;
     save_web_session(&sess);
     Ok((sess, name))
+}
+
+#[allow(dead_code)]
+pub async fn connect_auto() -> Result<(WebSession, String), String> {
+    connect_auto_with_status(|_| {}).await
 }
 
 pub async fn connect_with_sp_dc(raw: &str) -> Result<(WebSession, String), String> {

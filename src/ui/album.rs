@@ -1,7 +1,6 @@
 use crate::ui::icons::*;
 use crate::ui::{accent_color_for, format_total_duration, AppState, LoadState};
 use dioxus::prelude::*;
-use rand::seq::SliceRandom;
 
 #[component]
 pub fn AlbumView() -> Element {
@@ -10,6 +9,9 @@ pub fn AlbumView() -> Element {
     let retry_req = state.last_album_req.read().clone();
     let cur_id = state.current_track.read().as_ref().map(|t| t.id.clone());
     let is_playing = *state.is_playing.read();
+    let is_shuffle = *state.shuffle_enabled.read();
+    let cached_ids = state.cached_track_ids.read().clone();
+    let downloading_ids = state.downloading_track_ids.read().clone();
 
     rsx! {
         div {
@@ -49,10 +51,22 @@ pub fn AlbumView() -> Element {
                         let art_click = data.album.artist.clone();
                         let tracks_play = data.tracks.clone();
                         let tracks_shuf = data.tracks.clone();
+                        let tracks_dl = data.tracks.clone();
                         let alb_name_play = data.album.name.clone();
+                        let alb_type_play = data.record_type.clone();
                         let alb_cov_play = data.album.cover_url.clone();
                         let alb_name_shuf = data.album.name.clone();
+                        let alb_type_shuf = data.record_type.clone();
                         let alb_cov_shuf = data.album.cover_url.clone();
+                        let all_cached = !data.tracks.is_empty()
+                            && data
+                                .tracks
+                                .iter()
+                                .all(|t| !t.id.is_empty() && cached_ids.contains(&t.id));
+                        let any_downloading = data
+                            .tracks
+                            .iter()
+                            .any(|t| downloading_ids.contains(&t.id));
                         let rows: Vec<(usize, crate::spotify::Track)> = data.tracks.iter().cloned().enumerate().collect();
                         rsx! {
                             div {
@@ -85,35 +99,57 @@ pub fn AlbumView() -> Element {
                                     title: "Слушать альбом",
                                     onclick: move |_| {
                                         if !tracks_play.is_empty() {
-                                            let mut q = state.queue;
-                                            let mut qt = state.queue_title;
-                                            let mut qc = state.queue_cover;
-                                            q.set(tracks_play.clone());
-                                            qt.set(alb_name_play.clone());
-                                            qc.set(alb_cov_play.clone());
-                                            state.play_from_queue(0);
+                                            state.play_list_at(
+                                                tracks_play.clone(),
+                                                0,
+                                                alb_name_play.clone(),
+                                                alb_type_play.clone(),
+                                                alb_cov_play.clone(),
+                                                false,
+                                            );
                                         }
                                     },
                                     PlayIcon { size: 24, color: "#000000" }
                                 }
                                 button {
-                                    class: "icon-btn",
-                                    title: "Перемешать альбом",
+                                    class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
+                                    title: "Перемешать альбом (честный Fisher-Yates)",
                                     onclick: move |_| {
-                                        let mut list = tracks_shuf.clone();
-                                        if !list.is_empty() {
-                                            let mut rng = rand::thread_rng();
-                                            list.shuffle(&mut rng);
-                                            let mut q = state.queue;
+                                        if !tracks_shuf.is_empty() {
                                             let mut qt = state.queue_title;
+                                            let mut qs = state.queue_subtitle;
                                             let mut qc = state.queue_cover;
-                                            q.set(list);
+                                            let mut ql = state.queue_is_liked;
                                             qt.set(alb_name_shuf.clone());
+                                            qs.set(alb_type_shuf.clone());
                                             qc.set(alb_cov_shuf.clone());
-                                            state.play_from_queue(0);
+                                            ql.set(false);
+                                            state.shuffle_and_play_list(tracks_shuf.clone());
                                         }
                                     },
                                     ShuffleIcon { size: 22 }
+                                }
+                                button {
+                                    class: if all_cached { "action-pill-btn on" } else { "action-pill-btn" },
+                                    title: if all_cached {
+                                        "Весь альбом сохранён офлайн"
+                                    } else {
+                                        "Скачать все треки альбома в офлайн-кэш"
+                                    },
+                                    disabled: data.tracks.is_empty(),
+                                    onclick: move |_| {
+                                        state.download_tracks_batch(tracks_dl.clone());
+                                    },
+                                    DownloadCircleIcon { size: 16, downloaded: all_cached }
+                                    span {
+                                        if all_cached {
+                                            "Скачано"
+                                        } else if any_downloading {
+                                            "Скачивание..."
+                                        } else {
+                                            "Скачать"
+                                        }
+                                    }
                                 }
                             }
 
@@ -128,11 +164,30 @@ pub fn AlbumView() -> Element {
                                 {
                                     let is_cur = cur_id.as_deref() == Some(tr.id.as_str());
                                     let liked = state.is_liked(&tr.id);
+                                    let cached = cached_ids.contains(&tr.id);
+                                    let downloading = downloading_ids.contains(&tr.id);
+                                    let dl_class = if cached {
+                                        "dl-btn cached"
+                                    } else if downloading {
+                                        "dl-btn loading"
+                                    } else {
+                                        "dl-btn"
+                                    };
+                                    let dl_title = if cached {
+                                        "Сохранено офлайн"
+                                    } else if downloading {
+                                        "Скачивается..."
+                                    } else {
+                                        "Скачать офлайн"
+                                    };
                                     let all_tr = data.tracks.clone();
                                     let alb_t = data.album.name.clone();
+                                    let alb_rt = data.record_type.clone();
                                     let alb_c = data.album.cover_url.clone();
+                                    let tr_dl = tr.clone();
                                     let tr_like = tr.clone();
                                     let tr_menu = tr.clone();
+                                    let tr_ctx = tr.clone();
                                     let art_c = tr.artist.clone();
                                     let art_id_c = Some(tr.artist_id.clone());
                                     rsx! {
@@ -140,13 +195,19 @@ pub fn AlbumView() -> Element {
                                             key: "alb-row-{tr.id}-{i}",
                                             class: if is_cur { "track-row album-mode playing" } else { "track-row album-mode" },
                                             onclick: move |_| {
-                                                let mut q = state.queue;
-                                                let mut qt = state.queue_title;
-                                                let mut qc = state.queue_cover;
-                                                q.set(all_tr.clone());
-                                                qt.set(alb_t.clone());
-                                                qc.set(alb_c.clone());
-                                                state.play_from_queue(i);
+                                                state.play_list_at(
+                                                    all_tr.clone(),
+                                                    i,
+                                                    alb_t.clone(),
+                                                    alb_rt.clone(),
+                                                    alb_c.clone(),
+                                                    false,
+                                                );
+                                            },
+                                            oncontextmenu: move |ev| {
+                                                ev.prevent_default();
+                                                let coords = ev.client_coordinates();
+                                                state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                             },
                                             div { class: "track-num-cell",
                                                 span { class: "row-num-idle",
@@ -169,6 +230,15 @@ pub fn AlbumView() -> Element {
                                             }
                                             div { class: "track-actions-cell",
                                                 button {
+                                                    class: "{dl_class}",
+                                                    title: "{dl_title}",
+                                                    onclick: move |ev| {
+                                                        ev.stop_propagation();
+                                                        state.download_track(tr_dl.clone());
+                                                    },
+                                                    DownloadCircleIcon { size: 15, downloaded: cached }
+                                                }
+                                                button {
                                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
                                                     title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                                     onclick: move |ev| {
@@ -180,6 +250,7 @@ pub fn AlbumView() -> Element {
                                                 div { class: "dur", "{tr.duration_str()}" }
                                                 button {
                                                     class: "row-action-btn",
+                                                    title: "Ещё действия",
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         let coords = ev.client_coordinates();

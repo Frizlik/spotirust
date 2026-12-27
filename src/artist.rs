@@ -153,6 +153,116 @@ pub fn primary_artist_name(artist_field: &str) -> String {
         .to_string()
 }
 
+fn normalize_artist_key(s: &str) -> String {
+    // NFD-свёртка для русской «й» и ё -> е + оставляем только буквы и цифры в нижнем регистре
+    let folded = s.replace("и\u{0306}", "й").replace("И\u{0306}", "й");
+    folded
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn artist_word_tokens(s: &str) -> Vec<String> {
+    let folded = s.replace("и\u{0306}", "й").replace("И\u{0306}", "й");
+    folded
+        .to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Строгое совпадение имени артиста (регистр/пробелы/пунктуация/транслит игнорируются,
+/// но разные имена вроде «YASMI» и «Yasmine» НИКОГДА не считаются одинаковыми).
+pub fn artist_names_match(a: &str, b: &str) -> bool {
+    let ka = normalize_artist_key(a);
+    let kb = normalize_artist_key(b);
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    let ta = normalize_artist_key(&crate::audio_source::translit_ru_to_lat_pub(&ka));
+    let tb = normalize_artist_key(&crate::audio_source::translit_ru_to_lat_pub(&kb));
+    !ta.is_empty() && ta == tb
+}
+
+/// Совпадение для профиля артиста: допускает дуэты вида «Miyagi & Andy Panda» при запросе «Miyagi»,
+/// но гарантированно отклоняет чужих артистов с похожим началом («Yasmine» != «YASMI»).
+pub fn artist_names_match_profile(candidate: &str, requested: &str) -> bool {
+    if artist_names_match(candidate, requested) {
+        return true;
+    }
+    if candidate.contains('&') || candidate.contains('×') {
+        let prim = primary_artist_name(candidate);
+        if artist_names_match(&prim, requested) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Выбирает лучшего артиста из выдачи Deezer: сначала точное совпадение (по максимуму фанатов),
+/// затем дуэт/группу с тем же основным именем, затем совпадение всех слов целиком — никогда
+/// не подсовывает «Yasmine» или «Yasmine Hamdan» вместо «YASMI».
+fn pick_best_deezer_artist<'a>(
+    items: &'a [serde_json::Value],
+    want: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(exact) = items
+        .iter()
+        .filter(|a| {
+            a["name"]
+                .as_str()
+                .map(|n| artist_names_match(n, want))
+                .unwrap_or(false)
+        })
+        .max_by_key(|a| a["nb_fan"].as_u64().unwrap_or(0))
+    {
+        return Some(exact);
+    }
+
+    if let Some(duo) = items
+        .iter()
+        .filter(|a| {
+            a["name"]
+                .as_str()
+                .map(|n| artist_names_match_profile(n, want))
+                .unwrap_or(false)
+        })
+        .max_by_key(|a| a["nb_fan"].as_u64().unwrap_or(0))
+    {
+        return Some(duo);
+    }
+
+    let want_tokens = artist_word_tokens(want);
+    if !want_tokens.is_empty() {
+        if let Some(token_hit) = items
+            .iter()
+            .filter(|a| {
+                a["name"]
+                    .as_str()
+                    .map(|n| {
+                        let c_tokens = artist_word_tokens(n);
+                        want_tokens
+                            .iter()
+                            .all(|wt| c_tokens.iter().any(|ct| ct == wt))
+                    })
+                    .unwrap_or(false)
+            })
+            .max_by_key(|a| a["nb_fan"].as_u64().unwrap_or(0))
+        {
+            return Some(token_hit);
+        }
+    }
+
+    None
+}
+
 fn decode_html_entities(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -393,7 +503,7 @@ pub async fn fetch_artist_summary(
     }
 
     let dz_url = format!(
-        "https://api.deezer.com/search/artist?q={}&limit=1",
+        "https://api.deezer.com/search/artist?q={}&limit=10",
         urlencoding::encode(&name_q)
     );
     let sp_fut = async {
@@ -402,12 +512,25 @@ pub async fn fetch_artist_summary(
             None => None,
         }
     };
-    let (sp_opt, dz_opt) = tokio::join!(sp_fut, get_json(&dz_url));
+    let (mut sp_opt, dz_opt) = tokio::join!(sp_fut, get_json(&dz_url));
+
+    if let Some(ref sp) = sp_opt {
+        if !sp.name.is_empty()
+            && !artist_names_match_profile(&sp.name, &name_q)
+            && !artist_names_match_profile(&sp.name, raw_artist.trim())
+        {
+            eprintln!(
+                "[SpotiRust][Artist] summary: rejecting mismatched Spotify SSR name=\"{}\" for requested=\"{}\"",
+                sp.name, name_q
+            );
+            sp_opt = None;
+        }
+    }
 
     let dz_a = dz_opt
         .as_ref()
         .and_then(|j| j["data"].as_array())
-        .and_then(|arr| arr.first());
+        .and_then(|arr| pick_best_deezer_artist(arr, &name_q));
 
     if sp_opt.is_none() && dz_a.is_none() {
         return None;
@@ -482,12 +605,17 @@ pub async fn get_cached_artist_profile(
     spotify_artist_id: Option<&str>,
 ) -> Option<ArtistProfile> {
     let cache = profile_cache().read().await;
+    let name_q = primary_artist_name(raw_artist);
     if let Some(id) = spotify_artist_id.filter(|id| is_valid_spotify_id(id)) {
         if let Some(prof) = cache.get(&format!("id:{id}")).cloned() {
-            return Some(prof);
+            if name_q.is_empty()
+                || artist_names_match_profile(&prof.name, &name_q)
+                || artist_names_match_profile(&prof.name, raw_artist.trim())
+            {
+                return Some(prof);
+            }
         }
     }
-    let name_q = primary_artist_name(raw_artist);
     if !name_q.is_empty() {
         if let Some(prof) = cache.get(&format!("name:{}", name_q.to_lowercase())).cloned() {
             return Some(prof);
@@ -512,7 +640,7 @@ pub async fn fetch_artist_profile_with_session(
     }
 
     let search_url = format!(
-        "https://api.deezer.com/search/artist?q={}&limit=1",
+        "https://api.deezer.com/search/artist?q={}&limit=10",
         urlencoding::encode(&name_q)
     );
     let sp_pub_fut = async {
@@ -528,13 +656,42 @@ pub async fn fetch_artist_profile_with_session(
         }
     };
 
-    let (sp_opt, sp_bundle_opt, search_json) =
+    let (mut sp_opt, mut sp_bundle_opt, search_json) =
         tokio::join!(sp_pub_fut, sp_api_fut, get_json(&search_url));
+
+    let mut sp_id_rejected = false;
+    if let Some(ref sp) = sp_opt {
+        if !sp.name.is_empty()
+            && !artist_names_match_profile(&sp.name, &name_q)
+            && !artist_names_match_profile(&sp.name, raw_artist.trim())
+        {
+            eprintln!(
+                "[SpotiRust][Artist] rejecting mismatched Spotify SSR name=\"{}\" for requested=\"{}\" (id={:?})",
+                sp.name, name_q, sp_id
+            );
+            sp_opt = None;
+            sp_id_rejected = true;
+        }
+    }
+    if let Some((Some(ref d), _, _)) = sp_bundle_opt {
+        if !d.name.is_empty()
+            && !artist_names_match_profile(&d.name, &name_q)
+            && !artist_names_match_profile(&d.name, raw_artist.trim())
+        {
+            eprintln!(
+                "[SpotiRust][Artist] rejecting mismatched Spotify OAuth name=\"{}\" for requested=\"{}\" (id={:?})",
+                d.name, name_q, sp_id
+            );
+            sp_bundle_opt = None;
+            sp_id_rejected = true;
+        }
+    }
+    let effective_sp_id = if sp_id_rejected { None } else { sp_id };
 
     let artist_obj = search_json
         .as_ref()
         .and_then(|j| j["data"].as_array())
-        .and_then(|arr| arr.first());
+        .and_then(|arr| pick_best_deezer_artist(arr, &name_q));
 
     let has_sp_bundle = sp_bundle_opt
         .as_ref()
@@ -617,7 +774,7 @@ pub async fn fetch_artist_profile_with_session(
                             id,
                             title,
                             artist: artist_str,
-                            artist_id: sp_id
+                            artist_id: effective_sp_id
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("dz:{dz_id}")),
                             album_id,
@@ -854,7 +1011,7 @@ pub async fn fetch_artist_profile_with_session(
         related,
     };
 
-    let sum_key = format!("{}|{}", name_q.to_lowercase(), sp_id.unwrap_or(""));
+    let sum_key = format!("{}|{}", name_q.to_lowercase(), effective_sp_id.unwrap_or(""));
     summary_cache().write().await.insert(
         sum_key,
         ArtistSummary {
@@ -873,7 +1030,7 @@ pub async fn fetch_artist_profile_with_session(
         format!("name:{}", artist_name.to_lowercase()),
         profile.clone(),
     );
-    if let Some(id) = sp_id {
+    if let Some(id) = effective_sp_id {
         pcache.insert(format!("id:{id}"), profile.clone());
     }
 
@@ -1243,8 +1400,9 @@ pub async fn find_and_fetch_deezer_album(
 #[cfg(test)]
 mod tests {
     use super::{
-        format_count, is_valid_spotify_id, parse_monthly_listeners_from_html, parse_spotify_bio,
-        parse_spotify_top_tracks, primary_artist_name,
+        artist_names_match, artist_names_match_profile, format_count, is_valid_spotify_id,
+        parse_monthly_listeners_from_html, parse_spotify_bio, parse_spotify_top_tracks,
+        pick_best_deezer_artist, primary_artist_name,
     };
 
     #[test]
@@ -1259,6 +1417,35 @@ mod tests {
     fn extracts_primary_artist() {
         assert_eq!(primary_artist_name("MiyaGi & Endspiel, Rem Digga"), "MiyaGi");
         assert_eq!(primary_artist_name("YASMI"), "YASMI");
+    }
+
+    #[test]
+    fn rejects_yasmine_for_yasmi_and_accepts_case_variants() {
+        assert!(artist_names_match("YASMI", "Yasmi"));
+        assert!(artist_names_match("YASMI", "yasmi"));
+        assert!(artist_names_match("Скриптонит", "Skriptonit"));
+        assert!(!artist_names_match("Yasmine", "YASMI"));
+        assert!(!artist_names_match("Yasmine Hamdan", "YASMI"));
+        assert!(!artist_names_match_profile("Yasmine", "YASMI"));
+        assert!(!artist_names_match_profile("Yasmine Hamdan", "YASMI"));
+        assert!(artist_names_match_profile("Miyagi & Andy Panda", "Miyagi"));
+    }
+
+    #[test]
+    fn picks_exact_deezer_artist_over_more_popular_prefix_collision() {
+        let items = vec![
+            serde_json::json!({ "id": 1632428, "name": "Yasmine", "nb_fan": 459833 }),
+            serde_json::json!({ "id": 123539182, "name": "Yasmi", "nb_fan": 54 }),
+            serde_json::json!({ "id": 106670252, "name": "YASMI", "nb_fan": 336 }),
+        ];
+        let best = pick_best_deezer_artist(&items, "YASMI").expect("must pick YASMI");
+        assert_eq!(best["id"].as_u64(), Some(106670252));
+
+        let only_wrong = vec![
+            serde_json::json!({ "id": 1632428, "name": "Yasmine", "nb_fan": 459833 }),
+            serde_json::json!({ "id": 9999, "name": "Yasmine Hamdan", "nb_fan": 31798 }),
+        ];
+        assert!(pick_best_deezer_artist(&only_wrong, "YASMI").is_none());
     }
 
     #[test]

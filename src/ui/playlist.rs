@@ -1,7 +1,6 @@
 use crate::ui::icons::*;
 use crate::ui::{accent_color_for, format_total_duration, AppState};
 use dioxus::prelude::*;
-use rand::seq::SliceRandom;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TrackSort {
@@ -28,6 +27,19 @@ pub fn PlaylistView() -> Element {
     let pf_q = playlist_filter.read().trim().to_lowercase();
     let cur_id = state.current_track.read().as_ref().map(|t| t.id.clone());
     let is_playing = *state.is_playing.read();
+    let is_shuffle = *state.shuffle_enabled.read();
+    let cached_ids = state.cached_track_ids.read().clone();
+    let downloading_ids = state.downloading_track_ids.read().clone();
+    let all_cached = !queue_snapshot.is_empty()
+        && queue_snapshot
+            .iter()
+            .all(|t| !t.id.is_empty() && cached_ids.contains(&t.id));
+    let any_downloading = queue_snapshot
+        .iter()
+        .any(|t| downloading_ids.contains(&t.id));
+    let dup_count = state.count_playlist_duplicates();
+    let queue_for_shuffle = queue_snapshot.clone();
+    let queue_for_download = queue_snapshot.clone();
 
     let accent = if is_liked_pl {
         "#5038a0"
@@ -98,26 +110,58 @@ pub fn PlaylistView() -> Element {
                     class: "big-play-btn",
                     title: "Воспроизвести",
                     onclick: move |_| {
-                        if !state.queue.read().is_empty() {
+                        let has_tracks = { !state.queue.read().is_empty() };
+                        if has_tracks {
                             state.play_from_queue(0);
                         }
                     },
                     PlayIcon { size: 24, color: "#000000" }
                 }
                 button {
-                    class: "icon-btn",
-                    title: "Перемешать",
+                    class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
+                    title: "Перемешать (честный Fisher-Yates)",
                     onclick: move |_| {
-                        let mut q_sig = state.queue;
-                        let mut list = q_sig.read().clone();
-                        if !list.is_empty() {
-                            let mut rng = rand::thread_rng();
-                            list.shuffle(&mut rng);
-                            q_sig.set(list);
-                            state.play_from_queue(0);
-                        }
+                        state.shuffle_and_play_list(queue_for_shuffle.clone());
                     },
                     ShuffleIcon { size: 22 }
+                }
+                button {
+                    class: if all_cached { "action-pill-btn on" } else { "action-pill-btn" },
+                    title: if all_cached {
+                        "Все треки плейлиста сохранены офлайн"
+                    } else {
+                        "Скачать все треки плейлиста в офлайн-кэш"
+                    },
+                    disabled: queue_snapshot.is_empty(),
+                    onclick: move |_| {
+                        state.download_tracks_batch(queue_for_download.clone());
+                    },
+                    DownloadCircleIcon { size: 16, downloaded: all_cached }
+                    span {
+                        if all_cached {
+                            "Скачано"
+                        } else if any_downloading {
+                            "Скачивание..."
+                        } else {
+                            "Скачать"
+                        }
+                    }
+                }
+                button {
+                    class: if dup_count > 0 { "action-pill-btn on" } else { "action-pill-btn" },
+                    title: "Удалить дубликаты треков из текущего плейлиста",
+                    disabled: queue_snapshot.is_empty(),
+                    onclick: move |_| {
+                        state.remove_playlist_duplicates();
+                    },
+                    TrashIcon { size: 14 }
+                    span {
+                        if dup_count > 0 {
+                            "Убрать дубликаты ({dup_count})"
+                        } else {
+                            "Убрать дубликаты"
+                        }
+                    }
                 }
                 input {
                     class: "pl-filter-input",
@@ -155,8 +199,26 @@ pub fn PlaylistView() -> Element {
                 {
                     let is_cur = cur_id.as_deref() == Some(tr.id.as_str());
                     let liked = state.is_liked(&tr.id);
+                    let cached = cached_ids.contains(&tr.id);
+                    let downloading = downloading_ids.contains(&tr.id);
+                    let dl_class = if cached {
+                        "dl-btn cached"
+                    } else if downloading {
+                        "dl-btn loading"
+                    } else {
+                        "dl-btn"
+                    };
+                    let dl_title = if cached {
+                        "Сохранено офлайн"
+                    } else if downloading {
+                        "Скачивается..."
+                    } else {
+                        "Скачать офлайн"
+                    };
+                    let tr_dl = tr.clone();
                     let tr_like = tr.clone();
                     let tr_menu = tr.clone();
+                    let tr_ctx = tr.clone();
                     let tr_album_click = tr.clone();
                     let art_click = tr.artist.clone();
                     let art_id_click = Some(tr.artist_id.clone());
@@ -166,6 +228,11 @@ pub fn PlaylistView() -> Element {
                             key: "pl-row-{tr.id}-{orig_idx}",
                             class: if is_cur { "track-row playing" } else { "track-row" },
                             onclick: move |_| state.play_from_queue(orig_idx),
+                            oncontextmenu: move |ev| {
+                                ev.prevent_default();
+                                let coords = ev.client_coordinates();
+                                state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
+                            },
                             div { class: "track-num-cell",
                                 span { class: "row-num-idle",
                                     if is_cur {
@@ -204,6 +271,15 @@ pub fn PlaylistView() -> Element {
                             }
                             div { class: "track-date", "В медиатеке" }
                             div { class: "track-actions-cell",
+                                button {
+                                    class: "{dl_class}",
+                                    title: "{dl_title}",
+                                    onclick: move |ev| {
+                                        ev.stop_propagation();
+                                        state.download_track(tr_dl.clone());
+                                    },
+                                    DownloadCircleIcon { size: 15, downloaded: cached }
+                                }
                                 button {
                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
                                     title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },

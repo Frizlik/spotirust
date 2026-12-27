@@ -6,3 +6,6 @@
 .DS_Store
 Thumbs.db
 nul
+
+__pycache__/
+*.pyc

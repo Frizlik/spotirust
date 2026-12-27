@@ -10,17 +10,27 @@ pub mod right_panel;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
+pub mod stats;
 pub mod styles;
 pub mod topbar;
 
 use crate::artist::{self as artist_api, ArtistAlbum, ArtistProfile, ArtistSummary, PublicSearchCatalog};
 use crate::audio_source;
-use crate::auth;
+use crate::auth::{self, ActiveProvider};
+use crate::desktop_tray;
+use crate::discord_rpc;
 use crate::library;
+use crate::local_files;
 use crate::lyrics::{self as lyrics_api, LyricsData};
+use crate::media_controls;
+use crate::share_card;
 use crate::spotify::{Album, Playlist, Track};
+use crate::stats as stats_api;
 use crate::updater::UpdateInfo;
+use crate::webapi;
+use crate::yandex;
 use dioxus::prelude::*;
+use rand::seq::SliceRandom;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +43,41 @@ pub enum Page {
     Album,
     Lyrics,
     Settings,
+    Stats,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTimerMode {
+    Off,
+    UntilUnix(u64),
+    EndOfTrack,
+}
+
+pub const EQ_BAND_LABELS: [&str; 10] = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
+pub const EQ_PRESET_NAMES: [&str; 5] = ["Flat", "Bass Boost", "Rock", "Vocal", "Electronic"];
+
+pub fn eq_preset_gains(name: &str) -> [f32; 10] {
+    match name {
+        "Bass Boost" => [6.5, 5.5, 4.0, 2.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0],
+        "Rock" => [4.5, 3.0, 1.5, 0.0, -1.0, 0.5, 2.5, 3.5, 4.0, 3.5],
+        "Vocal" => [-2.0, -1.5, 0.0, 2.5, 4.0, 4.5, 3.0, 1.5, 0.0, -1.0],
+        "Electronic" => [5.0, 4.0, 1.5, 0.0, -1.5, 1.0, 2.0, 3.5, 4.5, 5.0],
+        _ => [0.0; 10],
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,20 +173,23 @@ pub struct AppState {
     pub show_mobile_now_playing: Signal<bool>,
     pub context_menu: Signal<Option<TrackMenuState>>,
 
-    // Авторизация и обновления
+    // Провайдер, авторизация и обновления
+    pub active_provider: Signal<ActiveProvider>,
+    pub provider_gen: Signal<u64>,
     pub token: Signal<Option<library::Session>>,
     pub user_name: Signal<Option<String>>,
     pub show_login_modal: Signal<bool>,
     pub show_update_modal: Signal<bool>,
     pub client_id_input: Signal<String>,
     pub spdc_input: Signal<String>,
+    pub yandex_token_input: Signal<String>,
     pub update_repo_input: Signal<String>,
     pub auto_check_updates: Signal<bool>,
     pub available_update: Signal<Option<UpdateInfo>>,
     pub update_status: Signal<String>,
     pub is_downloading_update: Signal<bool>,
 
-    // Аудиодвижок
+    // Аудиодвижок и честный Shuffle / Repeat
     pub crossfade_secs: Signal<u32>,
     pub gapless_enabled: Signal<bool>,
     pub volume_pct: Signal<u32>,
@@ -151,6 +199,72 @@ pub struct AppState {
     pub play_gen: Signal<u64>,
     pub is_playing: Signal<bool>,
     pub autoplay_wave: Signal<bool>,
+    pub shuffle_enabled: Signal<bool>,
+    pub original_queue: Signal<Vec<Track>>,
+    pub repeat_mode: Signal<RepeatMode>,
+
+    // 8 фич: «Только музыка», темы оформления, фон-клип + прозрачность, Discord RPC
+    pub music_only_mode: Signal<bool>,
+    pub dynamic_theme_enabled: Signal<bool>,
+    pub ui_theme: Signal<String>,
+    pub bg_clip_ui_enabled: Signal<bool>,
+    pub ui_transparency_pct: Signal<u32>,
+    pub lyrics_fullscreen: Signal<bool>,
+    pub discord_rpc_enabled: Signal<bool>,
+
+    // Звуковой комбайн (10-полосный EQ, скорость/pitch, A-B повтор, таймер сна)
+    pub show_dsp_panel: Signal<bool>,
+    pub eq_enabled: Signal<bool>,
+    pub eq_preset: Signal<String>,
+    pub eq_gains: Signal<[f32; 10]>,
+    pub playback_rate: Signal<f32>,
+    pub preserves_pitch: Signal<bool>,
+    pub reverb_pct: Signal<u32>,
+    pub audio_8d_enabled: Signal<bool>,
+    pub loop_a_sec: Signal<Option<f64>>,
+    pub loop_b_sec: Signal<Option<f64>>,
+    pub sleep_timer: Signal<SleepTimerMode>,
+    pub sleep_remaining_secs: Signal<u64>,
+
+    // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, перевод текста, локальные файлы
+    pub minimize_to_tray: Signal<bool>,
+    pub global_hotkeys_enabled: Signal<bool>,
+    pub hotkey_play_pause: Signal<String>,
+    pub hotkey_next: Signal<String>,
+    pub hotkey_prev: Signal<String>,
+    pub hotkey_like: Signal<String>,
+    pub hotkey_vol_up: Signal<String>,
+    pub hotkey_vol_down: Signal<String>,
+    pub visualizer_mode: Signal<String>,
+    pub translated_lyrics: Signal<Option<Vec<String>>>,
+    pub show_translated_lyrics: Signal<bool>,
+    pub translation_loading: Signal<bool>,
+    pub local_files_enabled: Signal<bool>,
+    pub local_files_dirs: Signal<Vec<String>>,
+    pub local_tracks: Signal<Vec<Track>>,
+    pub local_scanning: Signal<bool>,
+
+    // Ручной выбор источника (JioSaavn / YouTube / Офлайн) и офлайн-кэш
+    pub current_audio_badge: Signal<String>,
+    pub show_source_modal: Signal<bool>,
+    pub source_candidates: Signal<Vec<audio_source::AudioCandidate>>,
+    pub source_candidates_loading: Signal<bool>,
+    pub cached_track_ids: Signal<HashSet<String>>,
+    pub downloading_track_ids: Signal<HashSet<String>>,
+    pub audio_cache_limit_mb: Signal<u64>,
+    pub auto_cache_audio: Signal<bool>,
+
+    // Всплывающее уведомление (тост вместо зелёного баннера) и отменяемые фоновые задачи
+    pub toast_gen: Signal<u64>,
+    pub resolve_task: Signal<Option<Task>>,
+    pub preload_task: Signal<Option<Task>>,
+    pub metadata_task: Signal<Option<Task>>,
+    pub sync_task: Signal<Option<Task>>,
+    pub next_preloaded_badge: Signal<String>,
+    pub audio_retry_count: Signal<u8>,
+    pub audio_failed_providers: Signal<Vec<String>>,
+    pub audio_failed_ids: Signal<Vec<String>>,
+    pub current_matched_id: Signal<String>,
 
     // Медиатека и экраны
     pub made_for_you: Signal<Vec<Playlist>>,
@@ -167,6 +281,8 @@ pub struct AppState {
     pub search_loading: Signal<bool>,
     pub search_tracks: Signal<Vec<Track>>,
     pub search_catalog: Signal<PublicSearchCatalog>,
+    pub search_unreleased: Signal<Vec<Track>>,
+    pub search_unreleased_loading: Signal<bool>,
 
     // Активный плейлист / очередь
     pub queue_title: Signal<String>,
@@ -182,6 +298,8 @@ pub struct AppState {
     pub artist_state: Signal<LoadState<ArtistProfile>>,
     pub artist_gen: Signal<u64>,
     pub last_artist_req: Signal<(String, Option<String>)>,
+    pub artist_unreleased: Signal<LoadState<Vec<Track>>>,
+    pub artist_unreleased_for: Signal<String>,
     pub followed_artists: Signal<HashSet<String>>,
     pub current_artist_summary: Signal<Option<ArtistSummary>>,
 
@@ -289,9 +407,13 @@ impl AppState {
         let mut menu_sig = self.show_profile_menu;
         let mut dd_sig = self.show_search_dropdown;
         let mut ctx_sig = self.context_menu;
+        let mut lfs_sig = self.lyrics_fullscreen;
         menu_sig.set(false);
         dd_sig.set(false);
         ctx_sig.set(None);
+        if next != Page::Lyrics && { *lfs_sig.read() } {
+            lfs_sig.set(false);
+        }
 
         if self.current_page() == next {
             return;
@@ -334,47 +456,1287 @@ impl AppState {
     pub fn toggle_like(&self, track: Track) {
         let mut ids_sig = self.liked_ids;
         let mut cache_sig = self.liked_cache;
+        let prov = *self.active_provider.read();
+        let tok_opt = { self.token.read().clone() };
         let mut ids = ids_sig.read().clone();
         let mut list = cache_sig.read().clone();
-        if ids.remove(&track.id) {
+        let added = if ids.remove(&track.id) {
             list.retain(|t| t.id != track.id);
+            false
         } else {
             ids.insert(track.id.clone());
-            list.insert(0, track);
-        }
+            list.insert(0, track.clone());
+            true
+        };
         ids_sig.set(ids);
         cache_sig.set(list);
+
+        // Сохраняем локальные лайки строго в подпапку активного провайдера (`spotify/` или `yandex/`)
+        let mut local = auth::load_provider_local_likes(prov);
+        if added {
+            local.retain(|t| t.id != track.id);
+            local.insert(0, track.clone());
+        } else {
+            local.retain(|t| t.id != track.id);
+        }
+        auth::save_provider_local_likes(prov, &local);
+
+        // В режиме Яндекс Музыки синхронизируем лайк напрямую с аккаунтом Яндекса
+        if prov == ActiveProvider::Yandex {
+            if let Some(library::Session::Yandex(ys)) = tok_opt {
+                let tid = track.id.clone();
+                spawn_forever(async move {
+                    let _ = yandex::set_track_liked(&ys, &tid, added).await;
+                });
+            }
+        }
+    }
+
+    pub fn show_toast(&self, msg: impl Into<String>, err: bool) {
+        let mut status_sig = self.status;
+        let mut err_sig = self.is_err;
+        let mut tgen_sig = self.toast_gen;
+        let text = msg.into();
+        let next_gen = tgen_sig.read().wrapping_add(1);
+        tgen_sig.set(next_gen);
+        err_sig.set(err);
+        status_sig.set(text.clone());
+        if !text.is_empty() {
+            let delay_ms = if err { 5200 } else { 3000 };
+            spawn_forever(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if *tgen_sig.read() == next_gen {
+                    status_sig.set(String::new());
+                    err_sig.set(false);
+                }
+            });
+        }
+    }
+
+    pub fn persist_config(&self) {
+        let mut cfg = auth::load_config();
+        cfg.active_provider = *self.active_provider.read();
+        cfg.provider_selected = true;
+        cfg.viz_intensity = (*self.viz_intensity.read()).min(100);
+        cfg.crossfade_secs = (*self.crossfade_secs.read()).min(12);
+        cfg.gapless_enabled = *self.gapless_enabled.read();
+        cfg.volume_pct = (*self.volume_pct.read()).min(100);
+        cfg.autoplay_wave = *self.autoplay_wave.read();
+        cfg.music_only_mode = *self.music_only_mode.read();
+        cfg.dynamic_theme_enabled = *self.dynamic_theme_enabled.read();
+        cfg.ui_theme = self.ui_theme.read().clone();
+        cfg.bg_clip_ui_enabled = *self.bg_clip_ui_enabled.read();
+        cfg.ui_transparency_pct = (*self.ui_transparency_pct.read()).min(85);
+        cfg.discord_rpc_enabled = *self.discord_rpc_enabled.read();
+        cfg.audio_cache_limit_mb = *self.audio_cache_limit_mb.read();
+        cfg.auto_cache_audio = *self.auto_cache_audio.read();
+        cfg.eq_enabled = *self.eq_enabled.read();
+        cfg.eq_preset = self.eq_preset.read().clone();
+        cfg.eq_gains = *self.eq_gains.read();
+        cfg.playback_rate = *self.playback_rate.read();
+        cfg.preserves_pitch = *self.preserves_pitch.read();
+        cfg.reverb_pct = (*self.reverb_pct.read()).min(100);
+        cfg.audio_8d_enabled = *self.audio_8d_enabled.read();
+        cfg.minimize_to_tray = *self.minimize_to_tray.read();
+        cfg.global_hotkeys_enabled = *self.global_hotkeys_enabled.read();
+        cfg.hotkey_play_pause = self.hotkey_play_pause.read().clone();
+        cfg.hotkey_next = self.hotkey_next.read().clone();
+        cfg.hotkey_prev = self.hotkey_prev.read().clone();
+        cfg.hotkey_like = self.hotkey_like.read().clone();
+        cfg.hotkey_vol_up = self.hotkey_vol_up.read().clone();
+        cfg.hotkey_vol_down = self.hotkey_vol_down.read().clone();
+        cfg.visualizer_mode = self.visualizer_mode.read().clone();
+        cfg.local_files_enabled = *self.local_files_enabled.read();
+        cfg.local_files_dirs = self.local_files_dirs.read().clone();
+        auth::save_config(&cfg);
     }
 
     pub fn add_to_queue(&self, track: Track) {
         let mut q_sig = self.queue;
-        let mut status_sig = self.status;
-        let mut err_sig = self.is_err;
         let mut q = q_sig.read().clone();
-        let insert_at = (*self.current_idx.read())
-            .map(|i| (i + 1).min(q.len()))
-            .unwrap_or(q.len());
+        q.push(track.clone());
+        q_sig.set(q);
+        self.show_toast(
+            format!("Добавлено в очередь: {} — {}", track.artist, track.title),
+            false,
+        );
+    }
+
+    fn cancel_task_slot(mut sig: Signal<Option<Task>>) {
+        let prev = { *sig.read() };
+        sig.set(None);
+        if let Some(t) = prev {
+            t.cancel();
+        }
+    }
+
+    pub fn cancel_playback_tasks(&self) {
+        Self::cancel_task_slot(self.resolve_task);
+        Self::cancel_task_slot(self.preload_task);
+        Self::cancel_task_slot(self.metadata_task);
+    }
+
+    /// Положить в очередь весь список целиком и запустить воспроизведение с точного `idx`
+    pub fn play_list_at(
+        &self,
+        tracks: Vec<Track>,
+        idx: usize,
+        title: String,
+        subtitle: String,
+        cover: String,
+        is_liked: bool,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let target_idx = idx.min(tracks.len().saturating_sub(1));
+        let mut q_sig = self.queue;
+        let mut qt = self.queue_title;
+        let mut qs = self.queue_subtitle;
+        let mut qc = self.queue_cover;
+        let mut ql = self.queue_is_liked;
+        let mut shuf_sig = self.shuffle_enabled;
+        let mut orig_sig = self.original_queue;
+
+        shuf_sig.set(false);
+        orig_sig.set(Vec::new());
+        q_sig.set(tracks);
+        qt.set(title);
+        if !subtitle.is_empty() {
+            qs.set(subtitle);
+        }
+        if !cover.is_empty() {
+            qc.set(cover);
+        }
+        ql.set(is_liked);
+        self.play_from_queue(target_idx);
+    }
+
+    /// Безопасный переход на следующий трек без удержания Signal guard
+    pub fn play_next_track(&self) {
+        let cur_opt = { *self.current_idx.read() };
+        let q_len = { self.queue.read().len() };
+        if q_len == 0 {
+            return;
+        }
+        if let Some(idx) = cur_opt {
+            if idx + 1 < q_len {
+                self.play_from_queue(idx + 1);
+            } else {
+                self.on_track_ended();
+            }
+        } else {
+            self.play_from_queue(0);
+        }
+    }
+
+    /// Безопасный переход на предыдущий трек без удержания Signal guard
+    pub fn play_prev_track(&self) {
+        let cur_opt = { *self.current_idx.read() };
+        let q_len = { self.queue.read().len() };
+        if q_len == 0 {
+            return;
+        }
+        if let Some(idx) = cur_opt {
+            if idx > 0 && idx - 1 < q_len {
+                self.play_from_queue(idx - 1);
+            } else {
+                let _ = document::eval("window.__spDeck?.seekToSec(0)");
+            }
+        }
+    }
+
+    /// Фича 1: «Включить следующим» — вставка строго в `current_idx + 1` + мгновенный предзагруз
+    pub fn play_next(&self, track: Track) {
+        let mut q_sig = self.queue;
+        let mut q = { q_sig.read().clone() };
+        if q.is_empty() {
+            q.push(track.clone());
+            q_sig.set(q);
+            self.play_from_queue(0);
+            return;
+        }
+        let cur_opt = { *self.current_idx.read() };
+        let insert_at = cur_opt.map(|i| (i + 1).min(q.len())).unwrap_or(0);
         q.insert(insert_at, track.clone());
         q_sig.set(q);
-        err_sig.set(false);
-        status_sig.set(format!("Добавлено в очередь: {} — {}", track.artist, track.title));
+        self.preload_upcoming_track();
+        self.show_toast(
+            format!("Следующим: {} — {}", track.artist, track.title),
+            false,
+        );
+    }
+
+    /// Перезагрузить следующий трек (`current_idx + 1`) на вторую деку (с отменой предыдущей задачи)
+    pub fn preload_upcoming_track(&self) {
+        Self::cancel_task_slot(self.preload_task);
+        let cur_opt = { *self.current_idx.read() };
+        let Some(idx) = cur_opt else {
+            return;
+        };
+        let gen = { *self.play_gen.read() };
+        let next_tr = { self.queue.read().get(idx + 1).cloned() };
+        let play_gen = self.play_gen;
+        let mut next_badge_sig = self.next_preloaded_badge;
+        let mut preload_slot = self.preload_task;
+
+        if let Some(tr) = next_tr {
+            let task = spawn_forever(async move {
+                if let Ok(next_sourced) = audio_source::resolve_audio_url(
+                    &tr.id,
+                    &tr.artist,
+                    &tr.title,
+                    tr.duration_ms,
+                )
+                .await
+                {
+                    if { *play_gen.read() } != gen {
+                        return;
+                    }
+                    let badge =
+                        audio_source::AudioProvider::badge_label_from_str(&next_sourced.provider);
+                    next_badge_sig.set(badge.to_string());
+                    if let Ok(njson) = serde_json::to_string(&next_sourced) {
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.preloadNext({njson}, {gen})"
+                        ));
+                    }
+                }
+            });
+            preload_slot.set(task);
+        } else if *self.autoplay_wave.read() {
+            let cur_tr_opt = { self.current_track.read().clone() };
+            let tok_opt = { self.token.read().clone() };
+            let is_wave_pl = { self.active_playlist_id.read().as_str() == "wave" };
+            let provider_gen = self.provider_gen;
+            let pgen = { *provider_gen.read() };
+            if let (Some(cur_tr), Some(tok)) = (cur_tr_opt, tok_opt) {
+                let mut queue_sig = self.queue;
+                let existing_snap = { queue_sig.read().clone() };
+                let task = spawn_forever(async move {
+                    let fetched = match &tok {
+                        library::Session::Yandex(ys) if is_wave_pl => {
+                            yandex::generate_my_wave_next(ys, &existing_snap).await
+                        }
+                        _ => library::get_radio_for_track(&cur_tr, &tok).await,
+                    };
+                    if let Ok(more) = fetched {
+                        if { *play_gen.read() } != gen
+                            || { *provider_gen.read() } != pgen
+                            || more.is_empty()
+                        {
+                            return;
+                        }
+                        let mut q = { queue_sig.read().clone() };
+                        let unique_more = yandex::dedup_tracks_against(more, &q);
+                        let Some(first_more) = unique_more.first().cloned() else {
+                            return;
+                        };
+                        q.extend(unique_more);
+                        queue_sig.set(q);
+                        if let Ok(next_sourced) = audio_source::resolve_audio_url(
+                            &first_more.id,
+                            &first_more.artist,
+                            &first_more.title,
+                            first_more.duration_ms,
+                        )
+                        .await
+                        {
+                            if { *play_gen.read() } != gen || { *provider_gen.read() } != pgen {
+                                return;
+                            }
+                            let badge = audio_source::AudioProvider::badge_label_from_str(
+                                &next_sourced.provider,
+                            );
+                            next_badge_sig.set(badge.to_string());
+                            if let Ok(njson) = serde_json::to_string(&next_sourced) {
+                                let _ = document::eval(&format!(
+                                    "window.__spDeck?.preloadNext({njson}, {gen})"
+                                ));
+                            }
+                        }
+                    }
+                });
+                preload_slot.set(task);
+            }
+        }
+    }
+
+    /// Фича 1: Честный Fisher-Yates Shuffle без повторов до конца очереди (с сохранением и восстановлением порядка)
+    pub fn toggle_shuffle(&self) {
+        let mut shuf_sig = self.shuffle_enabled;
+        let mut q_sig = self.queue;
+        let mut orig_sig = self.original_queue;
+        let mut cur_sig = self.current_idx;
+
+        let next_state = !{ *shuf_sig.read() };
+        shuf_sig.set(next_state);
+
+        let cur_list = { q_sig.read().clone() };
+        if cur_list.len() <= 1 {
+            return;
+        }
+
+        if next_state {
+            orig_sig.set(cur_list.clone());
+            let cur_idx_opt = { *cur_sig.read() };
+            let mut rng = rand::thread_rng();
+            if let Some(ci) = cur_idx_opt.filter(|&i| i < cur_list.len()) {
+                if let Some(active) = cur_list.get(ci).cloned() {
+                    let mut rest: Vec<Track> = cur_list
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| if i != ci { Some(t) } else { None })
+                        .collect();
+                    rest.shuffle(&mut rng);
+                    let mut new_q = Vec::with_capacity(rest.len() + 1);
+                    new_q.push(active);
+                    new_q.extend(rest);
+                    q_sig.set(new_q);
+                    cur_sig.set(Some(0));
+                }
+            } else {
+                let mut shuffled = cur_list;
+                shuffled.shuffle(&mut rng);
+                q_sig.set(shuffled);
+            }
+            self.preload_upcoming_track();
+            self.show_toast("Перемешивание включено (Fisher-Yates)", false);
+        } else {
+            let saved = { orig_sig.read().clone() };
+            if !saved.is_empty() {
+                let cur_track_id = { self.current_track.read().as_ref().map(|t| t.id.clone()) };
+                let new_pos = cur_track_id
+                    .as_deref()
+                    .and_then(|id| saved.iter().position(|t| t.id == id));
+                q_sig.set(saved);
+                if let Some(pos) = new_pos {
+                    cur_sig.set(Some(pos));
+                }
+            }
+            orig_sig.set(Vec::new());
+            self.preload_upcoming_track();
+            self.show_toast("Перемешивание выключено", false);
+        }
+    }
+
+    /// Фича 1: Перемешать список по Фишеру-Йейтсу и запустить с 0-го трека
+    pub fn shuffle_and_play_list(&self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut orig_sig = self.original_queue;
+        let mut shuf_sig = self.shuffle_enabled;
+        let mut q_sig = self.queue;
+        orig_sig.set(tracks.clone());
+        let mut shuffled = tracks;
+        shuffled.shuffle(&mut rand::thread_rng());
+        shuf_sig.set(true);
+        q_sig.set(shuffled);
+        self.play_from_queue(0);
+    }
+
+    /// Фича 1: Перемешать только оставшуюся очередь (после текущего трека) по Фишеру-Йейтсу
+    pub fn shuffle_remaining_queue(&self) {
+        let mut q_sig = self.queue;
+        let mut q = q_sig.read().clone();
+        let start = (*self.current_idx.read()).map(|i| i + 1).unwrap_or(0);
+        if start + 1 >= q.len() {
+            self.show_toast("В оставшейся очереди недостаточно треков", false);
+            return;
+        }
+        if let Some(tail) = q.get_mut(start..) {
+            tail.shuffle(&mut rand::thread_rng());
+        }
+        q_sig.set(q);
+        self.preload_upcoming_track();
+        self.show_toast("Оставшаяся очередь перемешана", false);
+    }
+
+    pub fn sync_auto_advance_guard(&self) {
+        let suppress = *self.repeat_mode.read() == RepeatMode::One
+            || *self.sleep_timer.read() == SleepTimerMode::EndOfTrack;
+        let js_val = if suppress { "true" } else { "false" };
+        let _ = document::eval(&format!(
+            "window.__spDeck?.setSuppressAutoAdvance({js_val})"
+        ));
+    }
+
+    pub fn cycle_repeat_mode(&self) {
+        let mut rep = self.repeat_mode;
+        let next = match *rep.read() {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        };
+        rep.set(next);
+        self.sync_auto_advance_guard();
+        let msg = match next {
+            RepeatMode::Off => "Повтор выключен",
+            RepeatMode::All => "Повтор очереди",
+            RepeatMode::One => "Повтор одного трека",
+        };
+        self.show_toast(msg, false);
+    }
+
+    /// Фича 2: Убрать дубликаты из текущего плейлиста / очереди (по track.id или artist + title)
+    pub fn remove_playlist_duplicates(&self) -> usize {
+        let mut q_sig = self.queue;
+        let mut cur_sig = self.current_idx;
+        let list = q_sig.read().clone();
+        if list.is_empty() {
+            return 0;
+        }
+        let cur_idx_opt = *cur_sig.read();
+        let cur_track_id = cur_idx_opt
+            .and_then(|i| list.get(i))
+            .map(|t| t.id.clone());
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut deduped: Vec<Track> = Vec::with_capacity(list.len());
+        let mut removed = 0usize;
+
+        for tr in list {
+            let id_clean = tr.id.trim().to_string();
+            let norm_key = format!(
+                "{}|{}",
+                artist_api::primary_artist_name(&tr.artist).to_lowercase(),
+                crate::lyrics::clean_track_title(&tr.title).to_lowercase()
+            );
+            let is_dup_id = !id_clean.is_empty() && !seen_ids.insert(id_clean);
+            let is_dup_key = !norm_key.is_empty() && !seen_keys.insert(norm_key);
+            if is_dup_id || is_dup_key {
+                removed += 1;
+            } else {
+                deduped.push(tr);
+            }
+        }
+
+        if removed > 0 {
+            let new_cur = cur_track_id
+                .as_deref()
+                .and_then(|id| deduped.iter().position(|t| t.id == id))
+                .or_else(|| cur_idx_opt.map(|i| i.min(deduped.len().saturating_sub(1))));
+            q_sig.set(deduped);
+            cur_sig.set(new_cur);
+            self.preload_upcoming_track();
+            self.show_toast(format!("Удалено дубликатов: {removed}"), false);
+        } else {
+            self.show_toast("Дубликатов не найдено", false);
+        }
+        removed
+    }
+
+    pub fn count_playlist_duplicates(&self) -> usize {
+        let list = self.queue.read();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut dups = 0usize;
+        for tr in list.iter() {
+            let id_clean = tr.id.trim().to_string();
+            let norm_key = format!(
+                "{}|{}",
+                artist_api::primary_artist_name(&tr.artist).to_lowercase(),
+                crate::lyrics::clean_track_title(&tr.title).to_lowercase()
+            );
+            let is_dup_id = !id_clean.is_empty() && !seen_ids.insert(id_clean);
+            let is_dup_key = !norm_key.is_empty() && !seen_keys.insert(norm_key);
+            if is_dup_id || is_dup_key {
+                dups += 1;
+            }
+        }
+        dups
+    }
+
+    pub fn set_music_only_mode(&self, enabled: bool) {
+        let mut sig = self.music_only_mode;
+        sig.set(enabled);
+        self.persist_config();
+    }
+
+    /// Выбор темы интерфейса (`classic`, `amoled`, `ocean`, `crimson`, `amethyst`, `dynamic`)
+    pub fn set_ui_theme(&self, theme_id: &str) {
+        let valid = match theme_id {
+            "amoled" | "ocean" | "crimson" | "amethyst" | "dynamic" => theme_id,
+            _ => "classic",
+        };
+        let mut theme_sig = self.ui_theme;
+        let mut dyn_sig = self.dynamic_theme_enabled;
+        let is_dyn = valid == "dynamic";
+        theme_sig.set(valid.to_string());
+        dyn_sig.set(is_dyn);
+        self.persist_config();
+
+        let cover = {
+            self.current_track
+                .read()
+                .as_ref()
+                .map(|t| t.cover_url.clone())
+                .unwrap_or_default()
+        };
+        if let (Ok(t_json), Ok(c_json)) = (
+            serde_json::to_string(valid),
+            serde_json::to_string(&cover),
+        ) {
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setUiTheme({t_json}, {c_json})"
+            ));
+        }
+    }
+
+    /// Включение / выключение клипа текущего трека на фоне всего интерфейса
+    pub fn set_bg_clip_ui_enabled(&self, enabled: bool) {
+        let mut bg_sig = self.bg_clip_ui_enabled;
+        let mut trans_sig = self.ui_transparency_pct;
+        bg_sig.set(enabled);
+        if enabled && { *trans_sig.read() } == 0 {
+            trans_sig.set(42);
+        }
+        self.persist_config();
+        let trans_now = { *trans_sig.read() };
+        let flag = if enabled { "true" } else { "false" };
+        let _ = document::eval(&format!(
+            "try {{ localStorage.setItem('spotirust_bg_clip_ui', '{flag}'); localStorage.setItem('spotirust_ui_transparency', '{trans_now}'); }} catch(_) {{}}"
+        ));
+        if enabled {
+            self.load_current_clip();
+        }
+    }
+
+    /// Прозрачность панелей интерфейса (`0%` — непрозрачный, до `85%` — полупрозрачное стекло)
+    pub fn set_ui_transparency(&self, pct: u32) {
+        let mut trans_sig = self.ui_transparency_pct;
+        let clamped = pct.min(85);
+        trans_sig.set(clamped);
+        self.persist_config();
+        let _ = document::eval(&format!(
+            "try {{ localStorage.setItem('spotirust_ui_transparency', '{clamped}'); }} catch(_) {{}}"
+        ));
+    }
+
+    /// Фича 8: Динамическая тема под обложку
+    #[allow(dead_code)]
+    pub fn set_dynamic_theme(&self, enabled: bool) {
+        self.set_ui_theme(if enabled { "dynamic" } else { "classic" });
+    }
+
+    pub fn apply_dynamic_theme_js(&self, enabled: bool, cover_url: &str) {
+        if let Ok(cov_json) = serde_json::to_string(cover_url) {
+            let flag = if enabled { "true" } else { "false" };
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setDynamicTheme({flag}, {cov_json})"
+            ));
+        }
+    }
+
+    /// Фича 7: Discord RPC & Windows SMTC
+    pub fn set_discord_rpc_enabled(&self, enabled: bool) {
+        let mut sig = self.discord_rpc_enabled;
+        sig.set(enabled);
+        discord_rpc::set_enabled(enabled);
+        self.persist_config();
+        if enabled {
+            self.sync_external_presence(0.0);
+        }
+    }
+
+    pub fn sync_external_presence(&self, elapsed_sec: f64) {
+        let playing = { *self.is_playing.read() };
+        let cur_tr_opt = { self.current_track.read().clone() };
+        let rpc_on = { *self.discord_rpc_enabled.read() };
+        if let Some(tr) = cur_tr_opt {
+            let dur_sec = tr.duration_ms / 1000;
+            let title_js = serde_json::to_string(&tr.title).unwrap_or_else(|_| "\"\"".into());
+            let artist_js = serde_json::to_string(&tr.artist).unwrap_or_else(|_| "\"\"".into());
+            let album_js = serde_json::to_string(&tr.album_name).unwrap_or_else(|_| "\"\"".into());
+            let cover_js = serde_json::to_string(&tr.cover_url).unwrap_or_else(|_| "\"\"".into());
+            let playing_js = if playing { "true" } else { "false" };
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, {playing_js})"
+            ));
+            media_controls::set_metadata(
+                &tr.title,
+                &tr.artist,
+                &tr.album_name,
+                &tr.cover_url,
+                dur_sec,
+            );
+            media_controls::set_playback(playing, elapsed_sec);
+            if rpc_on {
+                discord_rpc::update_track(discord_rpc::RpcTrackInfo {
+                    title: tr.title,
+                    artist: tr.artist,
+                    album: tr.album_name,
+                    cover_url: tr.cover_url,
+                    duration_sec: dur_sec,
+                    elapsed_sec: elapsed_sec.max(0.0) as u64,
+                    is_playing: playing,
+                });
+            }
+        } else {
+            let _ = document::eval("window.__spDeck?.setMediaSession('', '', '', '', false)");
+            media_controls::set_stopped();
+            discord_rpc::clear();
+        }
+    }
+
+    pub fn record_current_listen(&self, listened_secs: u64) {
+        let cur_tr_opt = { self.current_track.read().clone() };
+        if let Some(tr) = cur_tr_opt {
+            let _ = stats_api::record_listen(&tr, listened_secs.max(30));
+        }
+    }
+
+    /// Фича 4: Web Audio API звуковой комбайн (10-полосный EQ, скорость/pitch, A-B повтор, таймер сна)
+    pub fn apply_dsp_to_js(&self) {
+        let eq_on = if *self.eq_enabled.read() { "true" } else { "false" };
+        let gains = *self.eq_gains.read();
+        let gains_json = serde_json::to_string(&gains).unwrap_or_else(|_| "[0,0,0,0,0,0,0,0,0,0]".into());
+        let rate = *self.playback_rate.read();
+        let pitch = if *self.preserves_pitch.read() { "true" } else { "false" };
+        let a_js = (*self.loop_a_sec.read())
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "null".into());
+        let b_js = (*self.loop_b_sec.read())
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "null".into());
+        let rev = (*self.reverb_pct.read()).min(100);
+        let a8d = if *self.audio_8d_enabled.read() { "true" } else { "false" };
+        let _ = document::eval(&format!(
+            "window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
+        ));
+    }
+
+    pub fn set_reverb_pct(&self, pct: u32) {
+        let mut sig = self.reverb_pct;
+        sig.set(pct.min(100));
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_audio_8d_enabled(&self, enabled: bool) {
+        let mut sig = self.audio_8d_enabled;
+        sig.set(enabled);
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn is_slowed_reverb_active(&self) -> bool {
+        let rate = *self.playback_rate.read();
+        let pitch = *self.preserves_pitch.read();
+        let rev = *self.reverb_pct.read();
+        (rate - 0.85).abs() < 0.03 && !pitch && rev >= 35
+    }
+
+    pub fn toggle_slowed_reverb_preset(&self) {
+        let mut r_sig = self.playback_rate;
+        let mut p_sig = self.preserves_pitch;
+        let mut rev_sig = self.reverb_pct;
+        if self.is_slowed_reverb_active() {
+            r_sig.set(1.0);
+            p_sig.set(true);
+            rev_sig.set(0);
+        } else {
+            r_sig.set(0.85);
+            p_sig.set(false);
+            rev_sig.set(45);
+        }
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_visualizer_mode(&self, mode: &str) {
+        let clean = match mode {
+            "off" | "bars" | "wave" | "pulse" => mode,
+            _ => "bars",
+        };
+        let mut sig = self.visualizer_mode;
+        sig.set(clean.to_string());
+        if let Ok(m_json) = serde_json::to_string(clean) {
+            let _ = document::eval(&format!("window.__spViz?.setMode({m_json})"));
+        }
+        self.persist_config();
+    }
+
+    pub fn set_minimize_to_tray(&self, enabled: bool) {
+        let mut sig = self.minimize_to_tray;
+        sig.set(enabled);
+        self.persist_config();
+        self.show_toast(
+            if enabled {
+                "Сворачивание в трей при закрытии включено (полный эффект после перезапуска)."
+            } else {
+                "При закрытии окно будет завершать приложение (после перезапуска)."
+            },
+            false,
+        );
+    }
+
+    pub fn current_hotkey_bindings(&self) -> desktop_tray::HotkeyBindings {
+        desktop_tray::HotkeyBindings {
+            enabled: *self.global_hotkeys_enabled.read(),
+            play_pause: self.hotkey_play_pause.read().clone(),
+            next: self.hotkey_next.read().clone(),
+            prev: self.hotkey_prev.read().clone(),
+            like: self.hotkey_like.read().clone(),
+            vol_up: self.hotkey_vol_up.read().clone(),
+            vol_down: self.hotkey_vol_down.read().clone(),
+        }
+    }
+
+    pub fn apply_hotkeys_now(&self) {
+        desktop_tray::update_hotkeys(self.current_hotkey_bindings());
+    }
+
+    pub fn set_global_hotkeys_enabled(&self, enabled: bool) {
+        let mut sig = self.global_hotkeys_enabled;
+        sig.set(enabled);
+        self.persist_config();
+        self.apply_hotkeys_now();
+    }
+
+    pub fn update_hotkey_slot(&self, slot: &str, raw_spec: String) {
+        let trimmed = raw_spec.trim();
+        let validated = if trimmed.is_empty() {
+            String::new()
+        } else {
+            match desktop_tray::validate_hotkey_str(trimmed) {
+                Ok(norm) => norm,
+                Err(e) => {
+                    self.show_toast(e, true);
+                    return;
+                }
+            }
+        };
+        match slot {
+            "play_pause" => {
+                let mut s = self.hotkey_play_pause;
+                s.set(validated);
+            }
+            "next" => {
+                let mut s = self.hotkey_next;
+                s.set(validated);
+            }
+            "prev" => {
+                let mut s = self.hotkey_prev;
+                s.set(validated);
+            }
+            "like" => {
+                let mut s = self.hotkey_like;
+                s.set(validated);
+            }
+            "vol_up" => {
+                let mut s = self.hotkey_vol_up;
+                s.set(validated);
+            }
+            "vol_down" => {
+                let mut s = self.hotkey_vol_down;
+                s.set(validated);
+            }
+            _ => return,
+        }
+        self.persist_config();
+        self.apply_hotkeys_now();
+        self.show_toast("Глобальные хоткеи обновлены", false);
+    }
+
+    pub fn toggle_translate_lyrics(&self) {
+        let mut show_sig = self.show_translated_lyrics;
+        let mut tr_sig = self.translated_lyrics;
+        let mut load_sig = self.translation_loading;
+
+        if *show_sig.read() {
+            show_sig.set(false);
+            return;
+        }
+        if tr_sig.read().is_some() {
+            show_sig.set(true);
+            return;
+        }
+        let Some(lyr) = self.current_lyrics.read().clone() else {
+            self.show_toast("Текст песни ещё не загружен.", true);
+            return;
+        };
+        let tid = self
+            .current_track
+            .read()
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let play_gen_sig = self.play_gen;
+        let gen = *play_gen_sig.read();
+        let state = *self;
+
+        load_sig.set(true);
+        spawn_forever(async move {
+            let res = lyrics_api::translate_lyrics_to_ru(&tid, &lyr).await;
+            if *play_gen_sig.read() != gen {
+                return;
+            }
+            load_sig.set(false);
+            match res {
+                Ok(lines) => {
+                    tr_sig.set(Some(lines));
+                    show_sig.set(true);
+                }
+                Err(e) => {
+                    state.show_toast(e, true);
+                }
+            }
+        });
+    }
+
+    pub fn set_local_files_enabled(&self, enabled: bool) {
+        let mut sig = self.local_files_enabled;
+        sig.set(enabled);
+        self.persist_config();
+        if enabled {
+            self.rescan_local_files();
+        }
+    }
+
+    pub fn add_local_folder(&self) {
+        let mut dirs_sig = self.local_files_dirs;
+        let mut en_sig = self.local_files_enabled;
+        let state = *self;
+        spawn_forever(async move {
+            let picked = tokio::task::spawn_blocking(local_files::pick_local_folder)
+                .await
+                .ok()
+                .flatten();
+            if let Some(folder) = picked {
+                let mut cur = dirs_sig.read().clone();
+                if !cur.iter().any(|d| d.eq_ignore_ascii_case(&folder)) {
+                    cur.push(folder);
+                    dirs_sig.set(cur);
+                    en_sig.set(true);
+                    state.persist_config();
+                    state.rescan_local_files();
+                }
+            }
+        });
+    }
+
+    pub fn remove_local_folder(&self, idx: usize) {
+        let mut dirs_sig = self.local_files_dirs;
+        let mut cur = dirs_sig.read().clone();
+        if idx < cur.len() {
+            cur.remove(idx);
+            dirs_sig.set(cur);
+            self.persist_config();
+            self.rescan_local_files();
+        }
+    }
+
+    pub fn rescan_local_files(&self) {
+        let dirs = self.local_files_dirs.read().clone();
+        let mut tracks_sig = self.local_tracks;
+        let mut scan_sig = self.local_scanning;
+        if dirs.is_empty() {
+            tracks_sig.set(Vec::new());
+            scan_sig.set(false);
+            return;
+        }
+        scan_sig.set(true);
+        spawn_forever(async move {
+            let found =
+                tokio::task::spawn_blocking(move || local_files::scan_local_folders(&dirs))
+                    .await
+                    .unwrap_or_default();
+            tracks_sig.set(found);
+            scan_sig.set(false);
+        });
+    }
+
+    pub fn open_local_files(&self, autoplay: bool) {
+        let tracks = self.local_tracks.read().clone();
+        self.open_playlist_view(
+            "Локальные файлы".into(),
+            "Плейлист • На этом ПК".into(),
+            "Локальные MP3, FLAC, WAV, M4A и OGG из выбранных папок".into(),
+            String::new(),
+            false,
+            "local_files".into(),
+            tracks,
+            autoplay,
+        );
+    }
+
+    pub fn copy_share_card(&self, track: Track, lyric_override: Option<String>) {
+        let lyric_text = lyric_override.unwrap_or_else(|| {
+            if self
+                .current_track
+                .read()
+                .as_ref()
+                .map(|t| t.id == track.id)
+                .unwrap_or(false)
+            {
+                if let Some(ref lyr) = *self.current_lyrics.read() {
+                    if let Some((_, line)) = lyr.synced.iter().find(|(_, s)| !s.trim().is_empty()) {
+                        return line.clone();
+                    }
+                    if let Some(line) = lyr.plain.lines().find(|s| !s.trim().is_empty()) {
+                        return line.trim().to_string();
+                    }
+                }
+            }
+            String::new()
+        });
+        let payload = serde_json::json!({
+            "title": track.title,
+            "artist": track.artist,
+            "album": track.album_name,
+            "coverUrl": track.cover_url,
+            "lyric": lyric_text,
+            "accent": accent_color_for(&track.artist),
+        });
+        if let Ok(json_str) = serde_json::to_string(&payload) {
+            let _ = document::eval(&format!("window.__spShareCard?.renderAndCopy({json_str})"));
+        }
+    }
+
+    pub fn handle_share_card_png_data(&self, data_url: String) {
+        if data_url.trim().is_empty() {
+            self.show_toast("Не удалось сгенерировать карточку трека.", true);
+            return;
+        }
+        let state = *self;
+        spawn_forever(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                share_card::copy_png_data_url_to_clipboard(&data_url)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Ошибка буфера обмена: {e}")));
+            match res {
+                Ok(()) => state.show_toast("Карточка скопирована в буфер обмена", false),
+                Err(e) => state.show_toast(e, true),
+            }
+        });
+    }
+
+    pub fn set_eq_enabled(&self, enabled: bool) {
+        let mut sig = self.eq_enabled;
+        sig.set(enabled);
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_eq_preset(&self, preset: &str) {
+        let mut p_sig = self.eq_preset;
+        let mut g_sig = self.eq_gains;
+        let mut on_sig = self.eq_enabled;
+        p_sig.set(preset.to_string());
+        g_sig.set(eq_preset_gains(preset));
+        if preset != "Flat" {
+            on_sig.set(true);
+        }
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_eq_band(&self, band_idx: usize, gain_db: f32) {
+        if band_idx >= 10 {
+            return;
+        }
+        let mut g_sig = self.eq_gains;
+        let mut p_sig = self.eq_preset;
+        let mut on_sig = self.eq_enabled;
+        let mut gains = *g_sig.read();
+        gains[band_idx] = gain_db.clamp(-12.0, 12.0);
+        g_sig.set(gains);
+        p_sig.set("Custom".to_string());
+        on_sig.set(true);
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_playback_rate(&self, rate: f32) {
+        let mut r_sig = self.playback_rate;
+        r_sig.set(rate.clamp(0.5, 1.5));
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_preserves_pitch(&self, preserve: bool) {
+        let mut p_sig = self.preserves_pitch;
+        p_sig.set(preserve);
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn clear_loop_ab(&self) {
+        let mut a = self.loop_a_sec;
+        let mut b = self.loop_b_sec;
+        a.set(None);
+        b.set(None);
+        let _ = document::eval("window.__spDeck?.setLoopAB(null, null)");
+    }
+
+    pub fn mark_loop_point(&self, is_b: bool) {
+        let cmd = if is_b {
+            "window.__spDeck?.captureLoopPoint('B')"
+        } else {
+            "window.__spDeck?.captureLoopPoint('A')"
+        };
+        let _ = document::eval(cmd);
+    }
+
+    pub fn set_sleep_timer_minutes(&self, mins: u64) {
+        let mut st = self.sleep_timer;
+        let mut rem = self.sleep_remaining_secs;
+        let deadline = now_unix_secs() + mins * 60;
+        st.set(SleepTimerMode::UntilUnix(deadline));
+        rem.set(mins * 60);
+        self.sync_auto_advance_guard();
+        self.show_toast(format!("Таймер сна: {mins} мин"), false);
+    }
+
+    pub fn set_sleep_timer_end_of_track(&self) {
+        let mut st = self.sleep_timer;
+        let mut rem = self.sleep_remaining_secs;
+        st.set(SleepTimerMode::EndOfTrack);
+        rem.set(0);
+        self.sync_auto_advance_guard();
+        self.show_toast("Таймер сна: пауза в конце трека", false);
+    }
+
+    pub fn cancel_sleep_timer(&self) {
+        let mut st = self.sleep_timer;
+        let mut rem = self.sleep_remaining_secs;
+        st.set(SleepTimerMode::Off);
+        rem.set(0);
+        self.sync_auto_advance_guard();
+        self.show_toast("Таймер сна отключён", false);
+    }
+
+    /// Фича 5: Ручной выбор источника трека (топ-8 кандидатов + track_overrides.json)
+    pub fn open_source_picker(&self) {
+        let Some(track) = self.current_track.read().clone() else {
+            return;
+        };
+        let mut modal = self.show_source_modal;
+        let mut loading = self.source_candidates_loading;
+        let mut cands = self.source_candidates;
+        modal.set(true);
+        loading.set(true);
+        cands.set(Vec::new());
+        spawn_forever(async move {
+            let found = audio_source::search_audio_candidates(
+                &track.artist,
+                &track.title,
+                track.duration_ms,
+            )
+            .await;
+            cands.set(found);
+            loading.set(false);
+        });
+    }
+
+    pub fn select_audio_candidate(&self, cand: audio_source::AudioCandidate) {
+        let cur_tr_opt = { self.current_track.read().clone() };
+        let Some(track) = cur_tr_opt else {
+            return;
+        };
+        self.cancel_playback_tasks();
+        let mut modal = self.show_source_modal;
+        let mut current_audio_source = self.current_audio_source;
+        let mut current_audio_badge = self.current_audio_badge;
+        let mut is_playing = self.is_playing;
+        let mut play_gen = self.play_gen;
+        let mut resolve_slot = self.resolve_task;
+        let state = *self;
+
+        modal.set(false);
+        let gen = { play_gen.read().wrapping_add(1) };
+        play_gen.set(gen);
+        let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+        self.show_toast(format!("Переключаю на: {}...", cand.title), false);
+
+        let task = spawn_forever(async move {
+            match audio_source::resolve_override_candidate(&track.id, &cand).await {
+                Ok(sourced) => {
+                    if { *play_gen.read() } != gen {
+                        return;
+                    }
+                    state.refresh_cached_ids();
+                    if let Ok(sjson) = serde_json::to_string(&sourced) {
+                        let badge = audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                        current_audio_badge.set(badge.to_string());
+                        current_audio_source.set(format!("{} • Выбрано вручную", sourced.provider));
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.playNow({sjson}, {gen})"
+                        ));
+                        is_playing.set(true);
+                        state.show_toast(format!("Источник сохранён: {badge}"), false);
+                        if { *state.auto_cache_audio.read() } && badge != "Офлайн" {
+                            let lim = { *state.audio_cache_limit_mb.read() };
+                            audio_source::spawn_background_cache(
+                                track.id.clone(),
+                                sourced.stream_url.clone(),
+                                lim,
+                            );
+                        }
+                    }
+                    state.preload_upcoming_track();
+                }
+                Err(e) => {
+                    state.show_toast(format!("Не удалось загрузить версию: {e}"), true);
+                }
+            }
+        });
+        resolve_slot.set(task);
+    }
+
+    pub fn clear_current_source_override(&self) {
+        let cur_tr_opt = { self.current_track.read().clone() };
+        let Some(track) = cur_tr_opt else {
+            return;
+        };
+        let _ = audio_source::clear_track_override(&track.id);
+        self.refresh_cached_ids();
+        let mut modal = self.show_source_modal;
+        modal.set(false);
+        let cur_idx_opt = { *self.current_idx.read() };
+        if let Some(idx) = cur_idx_opt {
+            self.play_from_queue(idx);
+        }
+        self.show_toast("Привязка источника сброшена на Авто", false);
+    }
+
+    /// Фича 6: Офлайн-кэш и скачивание треков/плейлистов в 1 клик
+    pub fn refresh_cached_ids(&self) {
+        let mut sig = self.cached_track_ids;
+        sig.set(audio_source::list_cached_track_ids());
+    }
+
+    pub fn is_track_cached(&self, track_id: &str) -> bool {
+        self.cached_track_ids.read().contains(track_id)
+    }
+
+    pub fn is_track_downloading(&self, track_id: &str) -> bool {
+        self.downloading_track_ids.read().contains(track_id)
+    }
+
+    pub fn download_track(&self, track: Track) {
+        if self.is_track_cached(&track.id) || self.is_track_downloading(&track.id) {
+            return;
+        }
+        let mut dl_sig = self.downloading_track_ids;
+        let limit_mb = *self.audio_cache_limit_mb.read();
+        let state = *self;
+        let mut set = dl_sig.read().clone();
+        set.insert(track.id.clone());
+        dl_sig.set(set);
+
+        spawn_forever(async move {
+            let res = audio_source::download_track_to_cache(
+                &track.id,
+                &track.artist,
+                &track.title,
+                track.duration_ms,
+                limit_mb,
+            )
+            .await;
+            let mut set = dl_sig.read().clone();
+            set.remove(&track.id);
+            dl_sig.set(set);
+            state.refresh_cached_ids();
+            match res {
+                Ok(_) => state.show_toast(format!("Сохранено офлайн: {}", track.title), false),
+                Err(e) => state.show_toast(format!("Ошибка скачивания: {e}"), true),
+            }
+        });
+    }
+
+    pub fn download_tracks_batch(&self, tracks: Vec<Track>) {
+        let uncached: Vec<Track> = tracks
+            .into_iter()
+            .filter(|t| !t.id.is_empty() && !self.is_track_cached(&t.id))
+            .collect();
+        if uncached.is_empty() {
+            self.show_toast("Все треки уже сохранены офлайн", false);
+            return;
+        }
+        let total = uncached.len();
+        let limit_mb = *self.audio_cache_limit_mb.read();
+        let mut dl_sig = self.downloading_track_ids;
+        let state = *self;
+        self.show_toast(format!("Скачивание {total} треков в офлайн-кэш..."), false);
+
+        spawn_forever(async move {
+            let mut ok_count = 0usize;
+            for tr in uncached {
+                let mut set = dl_sig.read().clone();
+                set.insert(tr.id.clone());
+                dl_sig.set(set);
+
+                if audio_source::download_track_to_cache(
+                    &tr.id,
+                    &tr.artist,
+                    &tr.title,
+                    tr.duration_ms,
+                    limit_mb,
+                )
+                .await
+                .is_ok()
+                {
+                    ok_count += 1;
+                }
+
+                let mut set = dl_sig.read().clone();
+                set.remove(&tr.id);
+                dl_sig.set(set);
+                state.refresh_cached_ids();
+            }
+            state.show_toast(
+                format!("Офлайн-загрузка завершена: {ok_count} / {total}"),
+                false,
+            );
+        });
+    }
+
+    pub fn set_audio_cache_limit_mb(&self, limit_mb: u64) {
+        let mut sig = self.audio_cache_limit_mb;
+        let clamped = limit_mb.clamp(128, 32768);
+        sig.set(clamped);
+        self.persist_config();
+        audio_source::enforce_cache_lru(clamped);
+        self.refresh_cached_ids();
+    }
+
+    pub fn set_auto_cache_audio(&self, enabled: bool) {
+        let mut sig = self.auto_cache_audio;
+        sig.set(enabled);
+        self.persist_config();
+    }
+
+    pub fn clear_audio_cache(&self) {
+        match audio_source::clear_audio_cache() {
+            Ok(_) => {
+                self.refresh_cached_ids();
+                self.show_toast("Аудиокэш очищен", false);
+            }
+            Err(e) => self.show_toast(format!("Ошибка очистки кэша: {e}"), true),
+        }
     }
 
     pub fn remove_from_queue(&self, idx: usize) {
         let mut q_sig = self.queue;
         let mut cur_sig = self.current_idx;
-        let mut q = q_sig.read().clone();
+        let mut q = { q_sig.read().clone() };
         if idx >= q.len() {
             return;
         }
         q.remove(idx);
-        let cur_opt = *cur_sig.read();
+        let cur_opt = { *cur_sig.read() };
         if let Some(cur) = cur_opt {
             if idx < cur {
                 cur_sig.set(Some(cur.saturating_sub(1)));
             }
         }
         q_sig.set(q);
+        self.preload_upcoming_track();
     }
 
     pub fn push_recent(&self, item: RecentItem) {
@@ -387,7 +1749,437 @@ impl AppState {
         sig.set(list);
     }
 
+    /// Полный сброс UI-состояния в памяти при смене платформы или выходе из аккаунта:
+    /// останавливает звук и обе деки, отменяет фоновые задачи, очищает медиатеку, очередь, поиск и экраны.
+    pub fn reset_provider_state(&self) {
+        self.cancel_playback_tasks();
+        Self::cancel_task_slot(self.sync_task);
+
+        let mut provider_gen = self.provider_gen;
+        let mut play_gen = self.play_gen;
+        let mut artist_gen = self.artist_gen;
+        let mut album_gen = self.album_gen;
+        let mut toast_gen = self.toast_gen;
+        let next_pgen = { provider_gen.read().wrapping_add(1) };
+        let next_play = { play_gen.read().wrapping_add(1) };
+        let next_art = { artist_gen.read().wrapping_add(1) };
+        let next_alb = { album_gen.read().wrapping_add(1) };
+        let next_toast = { toast_gen.read().wrapping_add(1) };
+        provider_gen.set(next_pgen);
+        play_gen.set(next_play);
+        artist_gen.set(next_art);
+        album_gen.set(next_alb);
+        toast_gen.set(next_toast);
+
+        // Останавливаем воспроизведение и полностью сбрасываем обе деки JS + Discord RPC / SMTC
+        let _ = document::eval("window.__spDeck?.stopAndReset()");
+        discord_rpc::clear();
+        media_controls::set_stopped();
+
+        let mut token = self.token;
+        let mut user_name = self.user_name;
+        let mut is_playing = self.is_playing;
+        let mut current_track = self.current_track;
+        let mut current_idx = self.current_idx;
+        let mut shuffle_enabled = self.shuffle_enabled;
+        let mut original_queue = self.original_queue;
+        let mut queue = self.queue;
+        let mut queue_title = self.queue_title;
+        let mut queue_subtitle = self.queue_subtitle;
+        let mut queue_description = self.queue_description;
+        let mut queue_cover = self.queue_cover;
+        let mut queue_is_liked = self.queue_is_liked;
+        let mut active_playlist_id = self.active_playlist_id;
+        let mut playlist_filter = self.playlist_filter;
+
+        let mut made_for_you = self.made_for_you;
+        let mut new_releases = self.new_releases;
+        let mut liked_cache = self.liked_cache;
+        let mut liked_ids = self.liked_ids;
+        let mut playlists = self.playlists;
+        let mut saved_albums = self.saved_albums;
+        let mut recent_tracks = self.recent_tracks;
+        let mut recent_items = self.recent_items;
+
+        let mut search_query = self.search_query;
+        let mut search_loading = self.search_loading;
+        let mut search_tracks = self.search_tracks;
+        let mut search_catalog = self.search_catalog;
+        let mut search_unreleased = self.search_unreleased;
+        let mut search_unreleased_loading = self.search_unreleased_loading;
+
+        let mut artist_state = self.artist_state;
+        let mut last_artist_req = self.last_artist_req;
+        let mut artist_unreleased = self.artist_unreleased;
+        let mut artist_unreleased_for = self.artist_unreleased_for;
+        let mut followed_artists = self.followed_artists;
+        let mut current_artist_summary = self.current_artist_summary;
+
+        let mut album_state = self.album_state;
+        let mut last_album_req = self.last_album_req;
+
+        let mut current_audio_source = self.current_audio_source;
+        let mut current_audio_badge = self.current_audio_badge;
+        let mut next_preloaded_badge = self.next_preloaded_badge;
+        let mut current_matched_id = self.current_matched_id;
+        let mut current_lyrics = self.current_lyrics;
+        let mut lyrics_loading = self.lyrics_loading;
+        let mut translated_lyrics = self.translated_lyrics;
+        let mut show_translated_lyrics = self.show_translated_lyrics;
+        let mut translation_loading = self.translation_loading;
+        let mut current_clip = self.current_clip;
+        let mut clip_loading = self.clip_loading;
+        let mut lyrics_fullscreen = self.lyrics_fullscreen;
+
+        let mut nav_history = self.nav_history;
+        let mut nav_pos = self.nav_pos;
+        let mut show_profile_menu = self.show_profile_menu;
+        let mut show_search_dropdown = self.show_search_dropdown;
+        let mut show_mobile_now_playing = self.show_mobile_now_playing;
+        let mut context_menu = self.context_menu;
+        let mut status = self.status;
+        let mut is_err = self.is_err;
+
+        token.set(None);
+        user_name.set(None);
+        is_playing.set(false);
+        current_track.set(None);
+        current_idx.set(None);
+        shuffle_enabled.set(false);
+        original_queue.set(Vec::new());
+        queue.set(Vec::new());
+        queue_title.set("Моя волна".into());
+        queue_subtitle.set("ПЛЕЙЛИСТ".into());
+        queue_description.set(String::new());
+        queue_cover.set(String::new());
+        queue_is_liked.set(false);
+        active_playlist_id.set(String::new());
+        playlist_filter.set(String::new());
+
+        made_for_you.set(Vec::new());
+        new_releases.set(Vec::new());
+        liked_cache.set(Vec::new());
+        liked_ids.set(HashSet::new());
+        playlists.set(Vec::new());
+        saved_albums.set(Vec::new());
+        recent_tracks.set(Vec::new());
+        recent_items.set(Vec::new());
+
+        search_query.set(String::new());
+        search_loading.set(false);
+        search_tracks.set(Vec::new());
+        search_catalog.set(PublicSearchCatalog::default());
+        search_unreleased.set(Vec::new());
+        search_unreleased_loading.set(false);
+
+        artist_state.set(LoadState::Idle);
+        last_artist_req.set((String::new(), None));
+        artist_unreleased.set(LoadState::Idle);
+        artist_unreleased_for.set(String::new());
+        followed_artists.set(HashSet::new());
+        current_artist_summary.set(None);
+
+        album_state.set(LoadState::Idle);
+        last_album_req.set(None);
+
+        current_audio_source.set(String::new());
+        current_audio_badge.set(String::new());
+        next_preloaded_badge.set(String::new());
+        current_matched_id.set(String::new());
+        current_lyrics.set(None);
+        lyrics_loading.set(false);
+        translated_lyrics.set(None);
+        show_translated_lyrics.set(false);
+        translation_loading.set(false);
+        current_clip.set(None);
+        clip_loading.set(false);
+        lyrics_fullscreen.set(false);
+
+        nav_history.set(vec![Page::Home]);
+        nav_pos.set(0);
+        show_profile_menu.set(false);
+        show_search_dropdown.set(false);
+        show_mobile_now_playing.set(false);
+        context_menu.set(None);
+        status.set(String::new());
+        is_err.set(false);
+    }
+
+    /// Выход строго из текущего провайдера с полным сбросом UI-состояния.
+    pub fn logout_active_provider(&self) {
+        let prov = *self.active_provider.read();
+        match prov {
+            ActiveProvider::Spotify => {
+                auth::clear_session();
+                webapi::clear_web_session();
+                auth::clear_provider_library_cache(ActiveProvider::Spotify);
+            }
+            ActiveProvider::Yandex => {
+                yandex::clear_session();
+                auth::clear_provider_library_cache(ActiveProvider::Yandex);
+            }
+        }
+        self.reset_provider_state();
+        let mut modal = self.show_login_modal;
+        modal.set(true);
+    }
+
+    /// Чистое переключение платформы (Spotify ↔ Яндекс Музыка):
+    /// полностью очищает состояние старого провайдера и загружает данные строго из нового.
+    pub fn switch_provider(&self, target: ActiveProvider) {
+        self.reset_provider_state();
+        let mut ap = self.active_provider;
+        ap.set(target);
+        self.persist_config();
+        self.restore_provider_session(target, true);
+    }
+
+    /// Переключение вкладки платформы прямо внутри окна входа (с полным сбросом старого состояния).
+    pub fn select_provider_in_modal(&self, target: ActiveProvider) {
+        if *self.active_provider.read() == target {
+            return;
+        }
+        self.reset_provider_state();
+        let mut ap = self.active_provider;
+        ap.set(target);
+        self.persist_config();
+        let mut modal = self.show_login_modal;
+        modal.set(true);
+    }
+
+    /// Восстанавливает сессию и локальный кэш медиатеки СТРОГО для выбранного провайдера.
+    pub fn restore_provider_session(&self, target: ActiveProvider, open_login_if_missing: bool) {
+        let mut token = self.token;
+        let mut status = self.status;
+        let mut is_err = self.is_err;
+        let mut user_name = self.user_name;
+        let mut show_login_boot = self.show_login_modal;
+        let mut playlists = self.playlists;
+        let mut liked_cache = self.liked_cache;
+        let mut liked_ids = self.liked_ids;
+        let mut made_for_you = self.made_for_you;
+        let mut new_releases = self.new_releases;
+        let mut saved_albums = self.saved_albums;
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
+        let state = *self;
+
+        spawn_forever(async move {
+            match target {
+                ActiveProvider::Spotify => {
+                    if let Some(saved_web) = webapi::load_saved_web_session() {
+                        status.set("Восстанавливаю сессию Spotify...".into());
+                        match webapi::profile_name(&saved_web).await {
+                            Some(name) => {
+                                if *provider_gen.read() != pgen {
+                                    return;
+                                }
+                                if let Some(cached) =
+                                    auth::load_provider_library_cache(ActiveProvider::Spotify)
+                                {
+                                    playlists.set(cached.playlists);
+                                    made_for_you.set(cached.made_for_you);
+                                    saved_albums.set(cached.new_releases.clone());
+                                    new_releases.set(cached.new_releases);
+                                    let ids: HashSet<String> =
+                                        cached.liked_tracks.iter().map(|t| t.id.clone()).collect();
+                                    liked_ids.set(ids);
+                                    liked_cache.set(cached.liked_tracks);
+                                }
+                                let sess = library::Session::Web(saved_web);
+                                user_name.set(Some(name));
+                                token.set(Some(sess.clone()));
+                                show_login_boot.set(false);
+                                state.sync_all(sess);
+                                return;
+                            }
+                            None => {
+                                webapi::clear_web_session();
+                            }
+                        }
+                    }
+                    if let Some(saved) = auth::load_saved_session() {
+                        status.set("Восстанавливаю сессию Spotify...".into());
+                        match auth::ensure_valid_session(saved).await {
+                            Ok(valid) => {
+                                if *provider_gen.read() != pgen {
+                                    return;
+                                }
+                                if let Some(cached) =
+                                    auth::load_provider_library_cache(ActiveProvider::Spotify)
+                                {
+                                    playlists.set(cached.playlists);
+                                    made_for_you.set(cached.made_for_you);
+                                    saved_albums.set(cached.new_releases.clone());
+                                    new_releases.set(cached.new_releases);
+                                    let ids: HashSet<String> =
+                                        cached.liked_tracks.iter().map(|t| t.id.clone()).collect();
+                                    liked_ids.set(ids);
+                                    liked_cache.set(cached.liked_tracks);
+                                }
+                                let sess = library::Session::OAuth(valid);
+                                token.set(Some(sess.clone()));
+                                show_login_boot.set(false);
+                                state.sync_all(sess);
+                                return;
+                            }
+                            Err(e) => {
+                                if *provider_gen.read() != pgen {
+                                    return;
+                                }
+                                is_err.set(true);
+                                status.set(e);
+                            }
+                        }
+                    }
+                }
+                ActiveProvider::Yandex => {
+                    if let Some(saved_ym) = yandex::load_saved_session() {
+                        status.set("Восстанавливаю сессию Яндекс Музыки...".into());
+                        match yandex::verify_token(&saved_ym.access_token).await {
+                            Ok(valid) => {
+                                if *provider_gen.read() != pgen {
+                                    return;
+                                }
+                                yandex::save_session(&valid);
+                                if let Some(cached) =
+                                    auth::load_provider_library_cache(ActiveProvider::Yandex)
+                                {
+                                    playlists.set(cached.playlists);
+                                    made_for_you.set(cached.made_for_you);
+                                    saved_albums.set(cached.new_releases.clone());
+                                    new_releases.set(cached.new_releases);
+                                    let ids: HashSet<String> =
+                                        cached.liked_tracks.iter().map(|t| t.id.clone()).collect();
+                                    liked_ids.set(ids);
+                                    liked_cache.set(cached.liked_tracks);
+                                }
+                                user_name.set(Some(valid.display_name.clone()));
+                                let sess = library::Session::Yandex(valid);
+                                token.set(Some(sess.clone()));
+                                show_login_boot.set(false);
+                                state.sync_all(sess);
+                                return;
+                            }
+                            Err(_) => {
+                                yandex::clear_session();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if *provider_gen.read() != pgen {
+                return;
+            }
+            if open_login_if_missing {
+                status.set(String::new());
+                is_err.set(false);
+                show_login_boot.set(true);
+            }
+        });
+    }
+
+    /// Одноразовый РУЧНОЙ перенос треков из кэша/аккаунта Яндекс Музыки в локальный список Spotify.
+    /// Никогда не вызывается автоматически — только по явному нажатию кнопки в Настройках.
+    pub fn manual_transfer_yandex_to_spotify(&self) {
+        if *self.active_provider.read() != ActiveProvider::Spotify {
+            self.show_toast("Переключись на Spotify, чтобы перенести треки из Яндекс Музыки.", true);
+            return;
+        }
+        let Some(tok) = self.token.read().clone() else {
+            self.show_toast("Сначала войди в аккаунт Spotify.", true);
+            return;
+        };
+        if tok.provider() != ActiveProvider::Spotify {
+            return;
+        }
+
+        let mut liked_cache = self.liked_cache;
+        let mut liked_ids = self.liked_ids;
+        let mut status = self.status;
+        let mut is_err = self.is_err;
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
+        let state = *self;
+
+        is_err.set(false);
+        status.set("Читаю сохранённые треки Яндекс Музыки для одноразового переноса...".into());
+        spawn_forever(async move {
+            let mut ym_tracks = auth::load_provider_library_cache(ActiveProvider::Yandex)
+                .map(|c| c.liked_tracks)
+                .unwrap_or_default();
+            if ym_tracks.is_empty() {
+                if let Some(ys) = yandex::load_saved_session() {
+                    if let Ok(live) = yandex::get_all_liked_tracks(&ys, |_, _| {}).await {
+                        ym_tracks = live;
+                    }
+                }
+            }
+            if ym_tracks.is_empty() {
+                state.show_toast(
+                    "Не найдено треков Яндекс Музыки (сначала войди в Яндекс Музыку хотя бы один раз).",
+                    true,
+                );
+                return;
+            }
+
+            let existing_ids = { liked_ids.read().clone() };
+            let mut transferred: Vec<Track> = Vec::new();
+            let total = ym_tracks.len().min(60);
+            for (i, yt) in ym_tracks.into_iter().take(total).enumerate() {
+                if *provider_gen.read() != pgen {
+                    return;
+                }
+                status.set(format!("Перенос в Spotify: {}/{} ({})...", i + 1, total, yt.title));
+                let q = format!("{} {}", yt.artist, yt.title);
+                if let Ok(sr) = library::search_all(&q, &tok).await {
+                    if let Some(best) = sr.tracks.into_iter().next() {
+                        if !existing_ids.contains(&best.id)
+                            && !transferred.iter().any(|x| x.id == best.id)
+                        {
+                            transferred.push(best);
+                        }
+                    }
+                }
+            }
+
+            if *provider_gen.read() != pgen {
+                return;
+            }
+            if transferred.is_empty() {
+                state.show_toast("Новых треков для переноса не нашлось.", false);
+                return;
+            }
+
+            let count = transferred.len();
+            let mut local = auth::load_provider_local_likes(ActiveProvider::Spotify);
+            let mut ids = { liked_ids.read().clone() };
+            let mut list = { liked_cache.read().clone() };
+            for tr in transferred.into_iter().rev() {
+                if ids.insert(tr.id.clone()) {
+                    list.insert(0, tr.clone());
+                    local.retain(|x| x.id != tr.id);
+                    local.insert(0, tr);
+                }
+            }
+            auth::save_provider_local_likes(ActiveProvider::Spotify, &local);
+            liked_ids.set(ids);
+            liked_cache.set(list);
+            state.show_toast(
+                format!("Перенесено {count} треков из Яндекс Музыки в Spotify!"),
+                false,
+            );
+        });
+    }
+
     pub fn sync_all(&self, tok: library::Session) {
+        let prov = tok.provider();
+        if *self.active_provider.read() != prov {
+            return;
+        }
+        Self::cancel_task_slot(self.sync_task);
+
         let mut is_err = self.is_err;
         let mut status = self.status;
         let mut user_name = self.user_name;
@@ -397,40 +2189,101 @@ impl AppState {
         let mut made_for_you = self.made_for_you;
         let mut liked_cache = self.liked_cache;
         let mut liked_ids = self.liked_ids;
-        spawn_forever(async move {
+        let mut sync_slot = self.sync_task;
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
+        let prov_label = prov.display_name();
+
+        let task = spawn_forever(async move {
             is_err.set(false);
-            status.set("Синхронизирую медиатеку Spotify...".into());
-            user_name.set(library::get_profile_name(&tok).await);
-
-            if let Ok(pls) = library::get_all_user_playlists(&tok).await {
-                playlists.set(pls);
+            status.set(format!("Синхронизирую медиатеку {prov_label}..."));
+            if let Some(name) = library::get_profile_name(&tok).await {
+                if *provider_gen.read() != pgen {
+                    return;
+                }
+                user_name.set(Some(name));
             }
-            if let Ok(rel) = library::get_new_releases(&tok).await {
-                saved_albums.set(rel.clone());
-                new_releases.set(rel);
-            }
-            let mixes = library::get_made_for_you_mixes(&tok).await;
-            made_for_you.set(mixes);
 
+            let loaded_pls = match library::get_all_user_playlists(&tok).await {
+                Ok(pls) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
+                    playlists.set(pls.clone());
+                    pls
+                }
+                Err(_) => Vec::new(),
+            };
+            let loaded_rel = match library::get_new_releases(&tok).await {
+                Ok(rel) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
+                    saved_albums.set(rel.clone());
+                    new_releases.set(rel.clone());
+                    rel
+                }
+                Err(_) => Vec::new(),
+            };
+            let loaded_mixes = library::get_made_for_you_mixes(&tok).await;
+            if *provider_gen.read() != pgen {
+                return;
+            }
+            made_for_you.set(loaded_mixes.clone());
+
+            let liked_label = if prov == ActiveProvider::Yandex {
+                "Мне нравится"
+            } else {
+                "Любимых треков"
+            };
             match library::get_all_liked_tracks(&tok, |loaded, total| {
-                status.set(format!("Синхронизация «Любимых треков»: {loaded} / {total}..."));
+                if *provider_gen.read() == pgen {
+                    status.set(format!("Синхронизация «{liked_label}»: {loaded} / {total}..."));
+                }
             })
             .await
             {
-                Ok(all_liked) => {
-                    let ids: HashSet<String> = all_liked.iter().map(|t| t.id.clone()).collect();
+                Ok(mut all_liked) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
+                    // Подмешиваем ТОЛЬКО локальные лайки того же самого провайдера (из его подпапки!)
+                    let mut ids: HashSet<String> = all_liked.iter().map(|t| t.id.clone()).collect();
+                    let local_likes = auth::load_provider_local_likes(prov);
+                    for lt in local_likes.into_iter().rev() {
+                        let belongs_to_prov = match prov {
+                            ActiveProvider::Yandex => yandex::is_ym_id(&lt.id),
+                            ActiveProvider::Spotify => !yandex::is_ym_id(&lt.id),
+                        };
+                        if belongs_to_prov && ids.insert(lt.id.clone()) {
+                            all_liked.insert(0, lt);
+                        }
+                    }
+
+                    auth::save_provider_library_cache(
+                        prov,
+                        &auth::CachedProviderLibrary {
+                            playlists: loaded_pls,
+                            liked_tracks: all_liked.clone(),
+                            made_for_you: loaded_mixes,
+                            new_releases: loaded_rel,
+                        },
+                    );
                     liked_ids.set(ids);
                     liked_cache.set(all_liked);
                     is_err.set(false);
-                    // Убираем зелёную плашку статуса, когда всё уже загружено
                     status.set(String::new());
                 }
                 Err(e) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
                     is_err.set(true);
                     status.set(format!("Ошибка загрузки треков: {e}"));
                 }
             }
         });
+        sync_slot.set(task);
     }
 
     pub fn play_from_queue(&self, idx: usize) {
@@ -439,7 +2292,16 @@ impl AppState {
         let mut current_artist_summary = self.current_artist_summary;
         let mut current_lyrics = self.current_lyrics;
         let mut lyrics_loading = self.lyrics_loading;
+        let mut translated_lyrics = self.translated_lyrics;
+        let mut show_translated_lyrics = self.show_translated_lyrics;
+        let mut translation_loading = self.translation_loading;
         let mut current_audio_source = self.current_audio_source;
+        let mut current_audio_badge = self.current_audio_badge;
+        let mut next_preloaded_badge = self.next_preloaded_badge;
+        let mut audio_retry_count = self.audio_retry_count;
+        let mut audio_failed_providers = self.audio_failed_providers;
+        let mut audio_failed_ids = self.audio_failed_ids;
+        let mut current_matched_id = self.current_matched_id;
         let mut current_clip = self.current_clip;
         let mut clip_loading = self.clip_loading;
         let mut recent_tracks = self.recent_tracks;
@@ -447,130 +2309,318 @@ impl AppState {
         let mut is_playing = self.is_playing;
         let mut is_err = self.is_err;
         let mut status = self.status;
+        let mut resolve_slot = self.resolve_task;
+        let mut metadata_slot = self.metadata_task;
         let queue_sig = self.queue;
         let liked_sig = self.liked_cache;
         let state = *self;
 
-        let list = queue_sig.read().clone();
-        let Some(track) = list.get(idx).cloned() else {
+        // Читаем трек по безопасной ссылке .get(idx) и сразу освобождаем guard
+        let track_opt = { queue_sig.read().get(idx).cloned() };
+        let Some(track) = track_opt else {
             return;
         };
 
-        let gen = play_gen.read().wrapping_add(1);
+        // Мгновенно отменяем предыдущие фоновые задачи (резолв, preloadNext, метаданные)
+        self.cancel_playback_tasks();
+
+        let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
-        // Немедленно отменяем устаревший preloadNext и очищаем вторую деку до начала резолва
+        self.clear_loop_ab();
         let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+
+        // Мгновенно обновляем UI до начала debounce и сетевого поиска
         current_idx.set(Some(idx));
         current_track.set(Some(track.clone()));
         current_lyrics.set(None);
         lyrics_loading.set(true);
+        translated_lyrics.set(None);
+        show_translated_lyrics.set(false);
+        translation_loading.set(false);
         current_clip.set(None);
         clip_loading.set(false);
         current_audio_source.set(String::new());
+        current_audio_badge.set(String::new());
+        next_preloaded_badge.set(String::new());
+        audio_retry_count.set(0);
+        audio_failed_providers.set(Vec::new());
+        audio_failed_ids.set(Vec::new());
+        current_matched_id.set(String::new());
         is_err.set(false);
-        status.set(format!("Загружаю: {} — {}...", track.artist, track.title));
+        status.set(String::new());
 
-        if self.current_page() == Page::Lyrics
-            && (*self.lyrics_tab.read() == 1 || *self.clip_mode_bg.read())
+        let dyn_on = { *self.dynamic_theme_enabled.read() };
+        self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
+        self.sync_external_presence(0.0);
+
+        let bg_clip_ui_on = { *self.bg_clip_ui_enabled.read() };
+        if bg_clip_ui_on
+            || (self.current_page() == Page::Lyrics
+                && ({ *self.lyrics_tab.read() } == 1 || { *self.clip_mode_bg.read() }))
         {
             state.load_current_clip();
         }
 
-        // Добавляем в «Недавно прослушанные» и «Недавние»
-        let mut rec = recent_tracks.read().clone();
+        let mut rec = { recent_tracks.read().clone() };
         rec.retain(|t| t.id != track.id);
         rec.insert(0, track.clone());
         rec.truncate(20);
         recent_tracks.set(rec);
         self.push_recent(RecentItem::Track(track.clone()));
 
-        // Карточка «Об исполнителе» с реальными слушателями Spotify
         let artist_for_card = track.artist.clone();
         let artist_id_for_card = if artist_api::is_valid_spotify_id(&track.artist_id) {
             Some(track.artist_id.clone())
         } else {
-            build_artist_id_map(&liked_sig.read(), &queue_sig.read())
+            let liked_snap = { liked_sig.read().clone() };
+            let q_snap = { queue_sig.read().clone() };
+            build_artist_id_map(&liked_snap, &q_snap)
                 .get(&artist_api::primary_artist_name(&track.artist).to_lowercase())
                 .cloned()
         };
-        spawn_forever(async move {
-            let summary =
-                artist_api::fetch_artist_summary(&artist_for_card, artist_id_for_card.as_deref())
-                    .await;
-            if *play_gen.read() == gen {
-                current_artist_summary.set(summary);
-            }
-        });
 
-        // Синхронизированный текст песни
+        // Отменяемая задача метаданных (текст + инфо об исполнителе) с debounce 170 мс
+        let lyr_tid = track.id.clone();
         let lyr_art = track.artist.clone();
         let lyr_title = track.title.clone();
         let lyr_dur = track.duration_ms / 1000;
-        spawn_forever(async move {
-            let lyr = lyrics_api::fetch_lyrics(&lyr_art, &lyr_title, lyr_dur).await;
-            if *play_gen.read() == gen {
+        let meta_task = spawn_forever(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+            if { *play_gen.read() } != gen {
+                return;
+            }
+            let (summary, lyr) = tokio::join!(
+                artist_api::fetch_artist_summary(&artist_for_card, artist_id_for_card.as_deref()),
+                lyrics_api::fetch_lyrics_for_track(&lyr_tid, &lyr_art, &lyr_title, lyr_dur),
+            );
+            if { *play_gen.read() } == gen {
+                current_artist_summary.set(summary);
                 current_lyrics.set(lyr);
                 lyrics_loading.set(false);
             }
         });
+        metadata_slot.set(meta_task);
 
-        // Резолв трека (параллельная гонка JioSaavn + YouTube VISIONOS InnerTube, цель < 1–1.5с)
+        // Отменяемый резолв аудио с debounce 170 мс + авто-предзагрузка queue[idx + 1]
         let track_dur_ms = track.duration_ms;
         let track_id_for_src = track.id.clone();
-        spawn_forever(async move {
+        let track_artist_src = track.artist.clone();
+        let track_title_src = track.title.clone();
+        let res_task = spawn_forever(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+            if { *play_gen.read() } != gen {
+                return;
+            }
             match audio_source::resolve_audio_url(
                 &track_id_for_src,
-                &track.artist,
-                &track.title,
+                &track_artist_src,
+                &track_title_src,
                 track_dur_ms,
             )
             .await
             {
                 Ok(sourced) => {
-                    if *play_gen.read() != gen {
+                    if { *play_gen.read() } != gen {
                         return;
                     }
                     if let Ok(sourced_json) = serde_json::to_string(&sourced) {
+                        let badge =
+                            audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                        current_audio_badge.set(badge.to_string());
                         current_audio_source.set(format!("{} • Direct", sourced.provider));
+                        current_matched_id.set(sourced.matched_id.clone());
                         let _ = document::eval(&format!(
                             "window.__spDeck?.playNow({sourced_json}, {gen})"
                         ));
                         is_playing.set(true);
-                        status.set(String::new());
+                        state.sync_external_presence(0.0);
+
+                        let auto_cache = { *state.auto_cache_audio.read() };
+                        if auto_cache && badge != "Офлайн" {
+                            let limit_mb = { *state.audio_cache_limit_mb.read() };
+                            let tid_bg = track_id_for_src.clone();
+                            let url_bg = sourced.stream_url.clone();
+                            audio_source::spawn_background_cache(tid_bg, url_bg, limit_mb);
+                            let st_ref = state;
+                            spawn_forever(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                st_ref.refresh_cached_ids();
+                            });
+                        }
                     }
 
-                    let next_list = queue_sig.read().clone();
-                    if let Some(next_tr) = next_list.get(idx + 1).cloned() {
-                        spawn_forever(async move {
-                            if let Ok(next_sourced) = audio_source::resolve_audio_url(
-                                &next_tr.id,
-                                &next_tr.artist,
-                                &next_tr.title,
-                                next_tr.duration_ms,
-                            )
-                            .await
-                            {
-                                if *play_gen.read() != gen {
-                                    return;
-                                }
-                                if let Ok(njson) = serde_json::to_string(&next_sourced) {
-                                    let _ = document::eval(&format!(
-                                        "window.__spDeck?.preloadNext({njson}, {gen})"
-                                    ));
-                                }
-                            }
-                        });
-                    }
+                    // Сразу после старта текущего трека предзагружаем следующий трек в фоне
+                    state.preload_upcoming_track();
                 }
                 Err(e) => {
-                    if *play_gen.read() != gen {
+                    if { *play_gen.read() } != gen {
                         return;
                     }
                     is_playing.set(false);
-                    is_err.set(true);
-                    status.set(e);
+                    state.show_toast(e, true);
                 }
             }
+        });
+        resolve_slot.set(res_task);
+    }
+
+    /// Автоматический ретрай и переключение источника при ошибке HTML5 код 2 (network) или 4 (unsupported):
+    /// до 3 тихих попыток с инвалидацией кэша и обходом `JioSaavn -> YouTube InnerTube -> SoundCloud -> yt-dlp`.
+    /// Красная ошибка показывается только если ВСЕ источники реально не смогли отдать поток.
+    pub fn handle_audio_playback_error(&self, err_code: u32, req_id: u64, resume_sec: f64) {
+        let cur_gen = { *self.play_gen.read() };
+        if req_id != 0 && req_id != cur_gen {
+            return;
+        }
+        let track_opt = { self.current_track.read().clone() };
+        let Some(track) = track_opt else {
+            return;
+        };
+
+        let mut retry_sig = self.audio_retry_count;
+        let mut failed_provs_sig = self.audio_failed_providers;
+        let mut failed_ids_sig = self.audio_failed_ids;
+        let mut current_audio_badge = self.current_audio_badge;
+        let mut current_audio_source = self.current_audio_source;
+        let mut current_matched_id = self.current_matched_id;
+        let mut is_playing = self.is_playing;
+        let mut resolve_slot = self.resolve_task;
+        let play_gen = self.play_gen;
+        let state = *self;
+
+        let attempt = { *retry_sig.read() };
+        let prev_src = { current_audio_source.read().clone() };
+        let prev_prov = prev_src
+            .split('•')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let prev_id = { current_matched_id.read().clone() };
+
+        let mut f_provs = { failed_provs_sig.read().clone() };
+        let mut f_ids = { failed_ids_sig.read().clone() };
+        if !prev_id.is_empty() && !f_ids.contains(&prev_id) {
+            f_ids.push(prev_id);
+        }
+        // После первой неудачной попытки на том же провайдере исключаем его целиком, чтобы пойти дальше по цепочке
+        if !prev_prov.is_empty() && !f_provs.iter().any(|p| p.eq_ignore_ascii_case(&prev_prov)) {
+            f_provs.push(prev_prov);
+        }
+        failed_provs_sig.set(f_provs.clone());
+        failed_ids_sig.set(f_ids.clone());
+
+        if attempt >= 3 {
+            is_playing.set(false);
+            state.sync_external_presence(0.0);
+            state.show_toast(
+                format!(
+                    "Не удалось воспроизвести «{}» (HTML5 код {err_code}): все источники недоступны.",
+                    track.title
+                ),
+                true,
+            );
+            return;
+        }
+
+        retry_sig.set(attempt + 1);
+        Self::cancel_task_slot(resolve_slot);
+        eprintln!(
+            "[AUDIO][auto-retry] attempt={}/3 err_code={err_code} track=\"{} - {}\" resume={resume_sec:.1}s",
+            attempt + 1,
+            track.artist,
+            track.title
+        );
+
+        let tid = track.id.clone();
+        let tart = track.artist.clone();
+        let ttitle = track.title.clone();
+        let tdur = track.duration_ms;
+
+        let task = spawn_forever(async move {
+            match audio_source::resolve_audio_url_retry(
+                &tid,
+                &tart,
+                &ttitle,
+                tdur,
+                &f_provs,
+                &f_ids,
+            )
+            .await
+            {
+                Ok(sourced) => {
+                    if { *play_gen.read() } != cur_gen {
+                        return;
+                    }
+                    if let Ok(sourced_json) = serde_json::to_string(&sourced) {
+                        let badge =
+                            audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                        current_audio_badge.set(badge.to_string());
+                        current_audio_source.set(format!("{} • Direct", sourced.provider));
+                        current_matched_id.set(sourced.matched_id.clone());
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1})"
+                        ));
+                        is_playing.set(true);
+                        state.sync_external_presence(resume_sec);
+                    }
+                    state.preload_upcoming_track();
+                }
+                Err(e) => {
+                    if { *play_gen.read() } != cur_gen {
+                        return;
+                    }
+                    is_playing.set(false);
+                    state.sync_external_presence(0.0);
+                    state.show_toast(e, true);
+                }
+            }
+        });
+        resolve_slot.set(task);
+    }
+
+    /// Ленивая загрузка чистых анрелизов исполнителя (SoundCloud + YouTube) только при клике на вкладку «Анрелизы»
+    pub fn load_artist_unreleased(
+        &self,
+        artist_id: Option<String>,
+        artist_name: String,
+        official_titles: Vec<String>,
+        album_refs: Vec<(String, String, String)>,
+    ) {
+        let clean = artist_name.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let already_for = { self.artist_unreleased_for.read().clone() };
+        let is_loaded_or_loading = {
+            !matches!(*self.artist_unreleased.read(), LoadState::Idle | LoadState::Error(_))
+        };
+        if already_for.eq_ignore_ascii_case(&clean) && is_loaded_or_loading {
+            return;
+        }
+
+        let mut unrel_sig = self.artist_unreleased;
+        let mut unrel_for_sig = self.artist_unreleased_for;
+        let artist_gen_sig = self.artist_gen;
+        let gen = { *artist_gen_sig.read() };
+        let tok_opt = { self.token.read().clone() };
+
+        unrel_for_sig.set(clean.clone());
+        unrel_sig.set(LoadState::Loading);
+
+        spawn_forever(async move {
+            let tracks = crate::soundcloud::search_artist_unreleased_filtered(
+                artist_id.as_deref(),
+                &clean,
+                &official_titles,
+                &album_refs,
+                tok_opt.as_ref(),
+            )
+            .await;
+            if { *artist_gen_sig.read() } != gen {
+                return;
+            }
+            unrel_sig.set(LoadState::Ready(tracks));
         });
     }
 
@@ -593,7 +2643,11 @@ impl AppState {
         let mut queue_is_liked = self.queue_is_liked;
         let mut active_playlist_id = self.active_playlist_id;
         let mut playlist_filter = self.playlist_filter;
+        let mut shuf_sig = self.shuffle_enabled;
+        let mut orig_sig = self.original_queue;
 
+        shuf_sig.set(false);
+        orig_sig.set(Vec::new());
         queue.set(tracks);
         queue_title.set(title);
         queue_subtitle.set(subtitle);
@@ -610,6 +2664,7 @@ impl AppState {
 
     pub fn open_liked(&self, autoplay: bool) {
         let mut show_login_modal = self.show_login_modal;
+        let prov = *self.active_provider.read();
         let cached = self.liked_cache.read().clone();
         if !cached.is_empty() {
             let owner = self
@@ -617,10 +2672,20 @@ impl AppState {
                 .read()
                 .clone()
                 .unwrap_or_else(|| "Моя медиатека".into());
+            let (title, desc) = match prov {
+                ActiveProvider::Spotify => (
+                    "Любимые треки".to_string(),
+                    "Твои сохранённые треки из Spotify".to_string(),
+                ),
+                ActiveProvider::Yandex => (
+                    "Мне нравится".to_string(),
+                    "Твои сохранённые треки из Яндекс Музыки".to_string(),
+                ),
+            };
             self.open_playlist_view(
-                "Любимые треки".into(),
+                title,
                 format!("Плейлист • {owner}"),
-                "Твои сохранённые треки из Spotify".into(),
+                desc,
                 String::new(),
                 true,
                 "liked".into(),
@@ -637,7 +2702,8 @@ impl AppState {
         let mut is_err = self.is_err;
         let state = *self;
         self.push_recent(RecentItem::Playlist(pl.clone()));
-        if let Some(t) = self.token.read().clone() {
+        let tok_opt = { self.token.read().clone() };
+        if let Some(t) = tok_opt {
             let pid = pl.id.clone();
             let pname = pl.name.clone();
             let powner = pl.owner.clone();
@@ -709,9 +2775,6 @@ impl AppState {
         let mut album_state = self.album_state;
         let mut album_gen = self.album_gen;
         let mut last_album_req = self.last_album_req;
-        let mut queue = self.queue;
-        let mut queue_title = self.queue_title;
-        let mut queue_cover = self.queue_cover;
         let state = *self;
 
         let alb = req.album.clone();
@@ -742,12 +2805,56 @@ impl AppState {
 
         album_state.set(LoadState::Loading);
         let tok_opt = self.token.read().clone();
+        let active_prov = *self.active_provider.read();
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
 
         // ВАЖНО: spawn_forever привязан к корневому ScopeId::APP, поэтому размонтирование PlaylistView/SearchView
         // при navigate(Page::Album) НИКОГДА не отменяет загрузку альбома!
         spawn_forever(async move {
             let t0 = std::time::Instant::now();
             let fut = async {
+                // 0. В режиме Яндекс Музыки — строго API Яндекс Музыки (никаких запросов к Spotify!)
+                if active_prov == ActiveProvider::Yandex {
+                    if let Some(library::Session::Yandex(ref ys)) = tok_opt {
+                        if yandex::is_ym_id(&alb.id) {
+                            let (ym_alb, yr, rt, tracks) = yandex::get_album_tracks(
+                                &alb.id,
+                                &alb.name,
+                                &alb.cover_url,
+                                ys,
+                            )
+                            .await?;
+                            return Ok(AlbumViewData {
+                                album: ym_alb,
+                                release_year: if !yr.is_empty() { yr } else { req.release_year.clone() },
+                                record_type: if !rt.is_empty() { rt } else { req.record_type.clone() },
+                                tracks,
+                            });
+                        }
+                        // Если ID пустой — ищем альбом строго в Яндекс Музыке
+                        let q = format!("{} {}", alb.artist, alb.name);
+                        if let Ok(sr) = yandex::search_all(&q, ys).await {
+                            if let Some((found_al, yr, rt)) = sr.albums.into_iter().next() {
+                                let (ym_alb, yr2, rt2, tracks) = yandex::get_album_tracks(
+                                    &found_al.id,
+                                    &found_al.name,
+                                    &found_al.cover_url,
+                                    ys,
+                                )
+                                .await?;
+                                return Ok(AlbumViewData {
+                                    album: ym_alb,
+                                    release_year: if !yr2.is_empty() { yr2 } else { yr },
+                                    record_type: if !rt2.is_empty() { rt2 } else { rt },
+                                    tracks,
+                                });
+                            }
+                        }
+                    }
+                    return Err(format!("Альбом «{}» не найден в Яндекс Музыке.", alb.name));
+                }
+
                 // 1. Прямой Deezer ID (`dz:...`)
                 if alb.id.starts_with("dz:") {
                     let tracks = artist_api::fetch_deezer_album_tracks(
@@ -815,7 +2922,7 @@ impl AppState {
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(6), fut).await;
             let elapsed_ms = t0.elapsed().as_millis();
 
-            if *album_gen.read() != gen {
+            if *album_gen.read() != gen || *provider_gen.read() != pgen {
                 return;
             }
 
@@ -828,13 +2935,18 @@ impl AppState {
                     );
                     let tracks_for_play = data.tracks.clone();
                     let name_for_play = data.album.name.clone();
+                    let rt_for_play = data.record_type.clone();
                     let cov_for_play = data.album.cover_url.clone();
                     album_state.set(LoadState::Ready(data));
                     if req.autoplay && !tracks_for_play.is_empty() {
-                        queue.set(tracks_for_play);
-                        queue_title.set(name_for_play);
-                        queue_cover.set(cov_for_play);
-                        state.play_from_queue(0);
+                        state.play_list_at(
+                            tracks_for_play,
+                            0,
+                            name_for_play,
+                            rt_for_play,
+                            cov_for_play,
+                            false,
+                        );
                     }
                 }
                 Ok(Err(e)) => {
@@ -865,22 +2977,59 @@ impl AppState {
         let state = *self;
 
         let clean = artist_api::primary_artist_name(&artist_name);
-        let mut resolved_sp_id = sp_id_hint.filter(|id| artist_api::is_valid_spotify_id(id));
-        if resolved_sp_id.is_none() && !clean.is_empty() {
+        let active_prov = *self.active_provider.read();
+        let mut resolved_sp_id = match active_prov {
+            ActiveProvider::Spotify => {
+                sp_id_hint.filter(|id| artist_api::is_valid_spotify_id(id))
+            }
+            ActiveProvider::Yandex => {
+                sp_id_hint.filter(|id| yandex::is_ym_id(id))
+            }
+        };
+        if resolved_sp_id.is_none() && !clean.is_empty() && active_prov == ActiveProvider::Spotify {
             let map = build_artist_id_map(&self.liked_cache.read(), &self.queue.read());
             resolved_sp_id = map.get(&clean.to_lowercase()).cloned();
         }
         if resolved_sp_id.is_none() && !clean.is_empty() {
-            let clean_lc = clean.to_lowercase();
             resolved_sp_id = self
                 .search_tracks
                 .read()
                 .iter()
                 .find(|t| {
-                    artist_api::is_valid_spotify_id(&t.artist_id)
-                        && artist_api::primary_artist_name(&t.artist).to_lowercase() == clean_lc
+                    let id_ok = match active_prov {
+                        ActiveProvider::Spotify => artist_api::is_valid_spotify_id(&t.artist_id),
+                        ActiveProvider::Yandex => yandex::is_ym_id(&t.artist_id),
+                    };
+                    id_ok
+                        && artist_api::artist_names_match(
+                            &artist_api::primary_artist_name(&t.artist),
+                            &clean,
+                        )
                 })
                 .map(|t| t.artist_id.clone());
+        }
+        if resolved_sp_id.is_none() && !clean.is_empty() {
+            resolved_sp_id = self
+                .search_catalog
+                .read()
+                .artists
+                .iter()
+                .find(|a| {
+                    let id_ok = match active_prov {
+                        ActiveProvider::Spotify => a
+                            .spotify_id
+                            .as_deref()
+                            .map(artist_api::is_valid_spotify_id)
+                            .unwrap_or(false),
+                        ActiveProvider::Yandex => a
+                            .spotify_id
+                            .as_deref()
+                            .map(yandex::is_ym_id)
+                            .unwrap_or(false),
+                    };
+                    artist_api::artist_names_match(&a.name, &clean) && id_ok
+                })
+                .and_then(|a| a.spotify_id.clone());
         }
 
         eprintln!(
@@ -892,6 +3041,10 @@ impl AppState {
         let gen = artist_gen.read().wrapping_add(1);
         artist_gen.set(gen);
         last_artist_req.set((clean.clone(), resolved_sp_id.clone()));
+        let mut unrel_sig = self.artist_unreleased;
+        let mut unrel_for_sig = self.artist_unreleased_for;
+        unrel_sig.set(LoadState::Idle);
+        unrel_for_sig.set(String::new());
 
         let tok_opt = self.token.read().clone();
         // Закрываем меню/выпадашку поиска и явно переключаем экран на Artist
@@ -910,13 +3063,55 @@ impl AppState {
         }
 
         artist_state.set(LoadState::Loading);
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
 
         // ВАЖНО: spawn_forever живёт в корневом ScopeId::APP — размонтирование SearchView/PlaylistView
         // или закрытие выпадашки верхнего поиска НИКОГДА не обрывает загрузку профиля артиста!
         spawn_forever(async move {
             let t0 = std::time::Instant::now();
 
-            // 1. Мгновенная проверка кэша (0 мс)
+            // В режиме Яндекс Музыки — строго API Яндекс Музыки (без запросов к Spotify/Deezer!)
+            if active_prov == ActiveProvider::Yandex {
+                let res = match tok_opt {
+                    Some(library::Session::Yandex(ref ys)) => {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(7),
+                            yandex::fetch_artist_profile(&clean, resolved_sp_id.as_deref(), ys),
+                        )
+                        .await
+                    }
+                    _ => {
+                        if *artist_gen.read() == gen && *provider_gen.read() == pgen {
+                            artist_state.set(LoadState::Error(
+                                "Войди в Яндекс Музыку для просмотра карточек артистов.".into(),
+                            ));
+                        }
+                        return;
+                    }
+                };
+                if *artist_gen.read() != gen || *provider_gen.read() != pgen {
+                    return;
+                }
+                match res {
+                    Ok(Ok(prof)) => {
+                        state.push_recent(RecentItem::Artist {
+                            name: prof.name.clone(),
+                            sp_id: resolved_sp_id.clone(),
+                            image_url: prof.image_url.clone(),
+                        });
+                        artist_state.set(LoadState::Ready(prof));
+                        status.set(String::new());
+                    }
+                    Ok(Err(e)) => artist_state.set(LoadState::Error(e)),
+                    Err(_) => artist_state.set(LoadState::Error(format!(
+                        "Превышено время ожидания загрузки профиля «{clean}» из Яндекс Музыки."
+                    ))),
+                }
+                return;
+            }
+
+            // 1. Мгновенная проверка кэша Spotify (0 мс)
             if let Some(cached) =
                 artist_api::get_cached_artist_profile(&clean, resolved_sp_id.as_deref()).await
             {
@@ -961,13 +3156,29 @@ impl AppState {
                     oauth_sess,
                 )
                 .await?;
-                Ok::<(ArtistProfile, Option<String>), String>((prof, sp_id))
+                let verified_sp_id = prof
+                    .top_tracks
+                    .iter()
+                    .find_map(|t| {
+                        artist_api::is_valid_spotify_id(&t.track.artist_id)
+                            .then(|| t.track.artist_id.clone())
+                    })
+                    .or_else(|| {
+                        if prof.listeners_label == "слушателей в месяц"
+                            || prof.listeners_label.contains("Spotify")
+                        {
+                            sp_id.clone()
+                        } else {
+                            None
+                        }
+                    });
+                Ok::<(ArtistProfile, Option<String>), String>((prof, verified_sp_id))
             };
 
             let fetch_res = tokio::time::timeout(std::time::Duration::from_secs(6), load_fut).await;
             let elapsed_ms = t0.elapsed().as_millis();
 
-            if *artist_gen.read() != gen {
+            if *artist_gen.read() != gen || *provider_gen.read() != pgen {
                 return;
             }
 
@@ -1023,6 +3234,8 @@ impl AppState {
         let mut search_loading = self.search_loading;
         let mut search_tracks = self.search_tracks;
         let mut search_catalog = self.search_catalog;
+        let mut search_unreleased = self.search_unreleased;
+        let mut search_unreleased_loading = self.search_unreleased_loading;
         let mut status = self.status;
         let mut is_err = self.is_err;
 
@@ -1033,28 +3246,111 @@ impl AppState {
         if q.is_empty() {
             search_tracks.set(Vec::new());
             search_catalog.set(PublicSearchCatalog::default());
+            search_unreleased.set(Vec::new());
+            search_unreleased_loading.set(false);
             search_loading.set(false);
             return;
         }
 
+        // Независимый фоновый поиск анрелизов на SoundCloud / YouTube (не тормозит основную выдачу!)
+        if show_status {
+            search_unreleased.set(Vec::new());
+            search_unreleased_loading.set(true);
+            let q_sc = q.clone();
+            let sq_check = search_query;
+            spawn_forever(async move {
+                let unrel = crate::soundcloud::search_global_unreleased(&q_sc).await;
+                if sq_check.read().trim() == q_sc {
+                    search_unreleased.set(unrel);
+                    search_unreleased_loading.set(false);
+                }
+            });
+        }
+
         let tok_opt = self.token.read().clone();
+        let active_prov = *self.active_provider.read();
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
         search_loading.set(true);
         if show_status {
             is_err.set(false);
             status.set(format!("Ищу «{q}»..."));
         }
         spawn_forever(async move {
+            // СТРОГАЯ ИЗОЛЯЦИЯ: если выбран Yandex — ищем ТОЛЬКО в Яндекс Музыке (ноль запросов к Spotify!)
+            if active_prov == ActiveProvider::Yandex {
+                let ym_res = match tok_opt {
+                    Some(library::Session::Yandex(ref ys)) => yandex::search_all(&q, ys).await.ok(),
+                    _ => None,
+                };
+                if *provider_gen.read() != pgen || search_query.read().trim() != q {
+                    return;
+                }
+                let (tracks, mut catalog) = if let Some(res) = ym_res {
+                    let artists = res
+                        .artists
+                        .into_iter()
+                        .map(|a| artist_api::RelatedArtist {
+                            name: a.name,
+                            spotify_id: Some(a.id),
+                            image_url: a.image_url,
+                            fans_count: a.followers,
+                        })
+                        .collect();
+                    let albums = res
+                        .albums
+                        .into_iter()
+                        .map(|(album, release_year, record_type)| ArtistAlbum {
+                            album,
+                            release_year,
+                            record_type,
+                        })
+                        .collect();
+                    (
+                        res.tracks.clone(),
+                        PublicSearchCatalog {
+                            tracks: res.tracks,
+                            artists,
+                            albums,
+                            playlists: res.playlists,
+                        },
+                    )
+                } else {
+                    (Vec::new(), PublicSearchCatalog::default())
+                };
+                let q_trim = q.trim();
+                let q_trim_lc = q_trim.to_lowercase();
+                catalog.artists.sort_by_key(|a| {
+                    if artist_api::artist_names_match(&a.name, q_trim) {
+                        0u8
+                    } else if a.name.to_lowercase().starts_with(&q_trim_lc) {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                });
+                search_tracks.set(tracks);
+                search_catalog.set(catalog);
+                search_loading.set(false);
+                if show_status {
+                    status.set(String::new());
+                }
+                return;
+            }
+
             let sp_fut = async {
                 match tok_opt {
-                    Some(t) => library::search_all(&q, &t).await.ok(),
-                    None => None,
+                    Some(t) if t.provider() == ActiveProvider::Spotify => {
+                        library::search_all(&q, &t).await.ok()
+                    }
+                    _ => None,
                 }
             };
             let (sp_res_opt, mut pub_cat) =
                 tokio::join!(sp_fut, artist_api::search_public_catalog(&q));
 
-            // Если пользователь уже ввёл другой запрос — не перезаписываем более свежие результаты
-            if search_query.read().trim() != q {
+            // Если пользователь уже ввёл другой запрос или сменил платформу — не перезаписываем
+            if *provider_gen.read() != pgen || search_query.read().trim() != q {
                 return;
             }
 
@@ -1147,6 +3443,19 @@ impl AppState {
                 }
             }
 
+            // Точные совпадения по имени артиста всегда поднимаем наверх (чтобы YASMI был выше Yasmine)
+            let q_trim = q.trim();
+            let q_trim_lc = q_trim.to_lowercase();
+            pub_cat.artists.sort_by_key(|a| {
+                if artist_api::artist_names_match(&a.name, q_trim) {
+                    0u8
+                } else if a.name.to_lowercase().starts_with(&q_trim_lc) {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
+
             search_tracks.set(merged_tracks);
             search_catalog.set(pub_cat);
             search_loading.set(false);
@@ -1160,6 +3469,9 @@ impl AppState {
         let mut show_login_modal = self.show_login_modal;
         let mut is_err = self.is_err;
         let mut status = self.status;
+        let provider_gen = self.provider_gen;
+        let pgen = *provider_gen.read();
+        let active_prov = *self.active_provider.read();
         let state = *self;
         let Some(tok) = self.token.read().clone() else {
             show_login_modal.set(true);
@@ -1167,15 +3479,23 @@ impl AppState {
         };
         let pool = self.liked_cache.read().clone();
         is_err.set(false);
-        status.set("Настраиваю «Мою волну» из Spotify...".into());
+        let prov_name = active_prov.display_name();
+        status.set(format!("Настраиваю «Мою волну» из {prov_name}..."));
         spawn_forever(async move {
             match library::generate_my_wave(&pool, &tok).await {
                 Ok(wave) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
                     let cov = wave.first().map(|t| t.cover_url.clone()).unwrap_or_default();
                     status.set(String::new());
+                    let sub = match active_prov {
+                        ActiveProvider::Spotify => "ПЕРСОНАЛЬНЫЙ МИКС • SPOTIFY".to_string(),
+                        ActiveProvider::Yandex => "ПЕРСОНАЛЬНЫЙ МИКС • ЯНДЕКС МУЗЫКА".to_string(),
+                    };
                     state.open_playlist_view(
                         "Моя волна".into(),
-                        "ПЕРСОНАЛЬНЫЙ МИКС • SPOTIFY".into(),
+                        sub,
                         "Бесконечный поток треков, подобранный по твоему вкусу".into(),
                         cov,
                         false,
@@ -1185,6 +3505,9 @@ impl AppState {
                     );
                 }
                 Err(e) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
                     is_err.set(true);
                     status.set(e);
                 }
@@ -1231,29 +3554,79 @@ impl AppState {
     }
 
     pub fn on_track_ended(&self) {
+        // Таймер сна «В конце трека»
+        if { *self.sleep_timer.read() } == SleepTimerMode::EndOfTrack {
+            let mut st = self.sleep_timer;
+            let mut rem = self.sleep_remaining_secs;
+            let mut playing = self.is_playing;
+            st.set(SleepTimerMode::Off);
+            rem.set(0);
+            playing.set(false);
+            self.sync_auto_advance_guard();
+            let _ = document::eval("window.__spDeck?.pause()");
+            self.sync_external_presence(0.0);
+            self.show_toast("Таймер сна: воспроизведение остановлено", false);
+            return;
+        }
+
         let mut queue = self.queue;
         let state = *self;
-        let cur = *self.current_idx.read();
-        let len = queue.read().len();
+        let cur = { *self.current_idx.read() };
+        let len = { queue.read().len() };
+        let rep = { *self.repeat_mode.read() };
+
         if let Some(idx) = cur {
+            if rep == RepeatMode::One && idx < len {
+                self.play_from_queue(idx);
+                return;
+            }
             if idx + 1 < len {
                 self.play_from_queue(idx + 1);
+            } else if rep == RepeatMode::All && len > 0 {
+                if { *self.shuffle_enabled.read() } && len > 1 {
+                    let last_id = { queue.read().get(idx).map(|t| t.id.clone()) };
+                    let mut list = { queue.read().clone() };
+                    list.shuffle(&mut rand::thread_rng());
+                    if last_id.as_deref() == list.first().map(|t| t.id.as_str()) && list.len() > 1 {
+                        list.swap(0, 1);
+                    }
+                    queue.set(list);
+                }
+                self.play_from_queue(0);
             } else if *self.autoplay_wave.read() {
-                if let (Some(last), Some(tok)) =
-                    (self.current_track.read().clone(), self.token.read().clone())
-                {
+                let last_opt = { self.current_track.read().clone() };
+                let tok_opt = { self.token.read().clone() };
+                let is_wave_pl = { self.active_playlist_id.read().as_str() == "wave" };
+                let provider_gen = self.provider_gen;
+                let pgen = { *provider_gen.read() };
+                let existing_snap = { queue.read().clone() };
+                if let (Some(last), Some(tok)) = (last_opt, tok_opt) {
                     spawn_forever(async move {
-                        if let Ok(more) = library::get_radio_for_track(&last, &tok).await {
-                            if !more.is_empty() {
-                                let next_start = queue.read().len();
-                                let mut q = queue.read().clone();
-                                q.extend(more);
+                        let fetched = match &tok {
+                            library::Session::Yandex(ys) if is_wave_pl => {
+                                yandex::generate_my_wave_next(ys, &existing_snap).await
+                            }
+                            _ => library::get_radio_for_track(&last, &tok).await,
+                        };
+                        if let Ok(more) = fetched {
+                            if { *provider_gen.read() } != pgen || more.is_empty() {
+                                return;
+                            }
+                            let mut q = { queue.read().clone() };
+                            let unique_more = yandex::dedup_tracks_against(more, &q);
+                            if !unique_more.is_empty() {
+                                let next_start = q.len();
+                                q.extend(unique_more);
                                 queue.set(q);
                                 state.play_from_queue(next_start);
                             }
                         }
                     });
                 }
+            } else {
+                let mut playing = self.is_playing;
+                playing.set(false);
+                self.sync_external_presence(0.0);
             }
         }
     }
@@ -1318,6 +3691,7 @@ impl AppState {
         let clamped = sec.min(12);
         cf.set(clamped);
         let _ = document::eval(&format!("window.__spDeck?.setCrossfade({clamped})"));
+        self.persist_config();
     }
 
     pub fn set_gapless(&self, enabled: bool) {
@@ -1325,6 +3699,7 @@ impl AppState {
         gl.set(enabled);
         let js_val = if enabled { "true" } else { "false" };
         let _ = document::eval(&format!("window.__spDeck?.setGapless({js_val})"));
+        self.persist_config();
     }
 
     pub fn set_volume(&self, pct: u32) {
@@ -1334,6 +3709,7 @@ impl AppState {
         v_sig.set(clamped);
         m_sig.set(clamped == 0);
         let _ = document::eval(&format!("window.__spDeck?.setVolume({clamped})"));
+        self.persist_config();
     }
 
     pub fn toggle_mute(&self) {

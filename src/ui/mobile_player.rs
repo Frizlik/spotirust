@@ -1,12 +1,23 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, extract_library_artists, AppState, Page};
+use crate::ui::{accent_color_for, extract_library_artists, AppState, Page, RepeatMode};
 use dioxus::prelude::*;
-use rand::seq::SliceRandom;
 
 /// Экран «Моя медиатека» для мобильной версии (< 900px)
 #[component]
 pub fn MobileLibraryView() -> Element {
     let state = use_context::<AppState>();
+    let cur_prov = *state.active_provider.read();
+    let other_prov = cur_prov.other();
+    let liked_title = if cur_prov == crate::auth::ActiveProvider::Yandex {
+        "Мне нравится"
+    } else {
+        "Любимые треки"
+    };
+    let prov_label = if cur_prov == crate::auth::ActiveProvider::Yandex {
+        "Яндекс"
+    } else {
+        "Spotify"
+    };
     let liked_count = state.liked_cache.read().len();
     let playlists = state.playlists.read().clone();
     let artists = extract_library_artists(&state.liked_cache.read(), &state.queue.read());
@@ -14,20 +25,39 @@ pub fn MobileLibraryView() -> Element {
     rsx! {
         div { class: "center-scroll",
             div { class: "center-pad", style: "padding-top:16px;",
-                div { style: "display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;",
+                div { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;",
                     div { class: "section-title", "Моя медиатека" }
-                    button {
-                        class: "icon-btn",
-                        title: "Настройки",
-                        onclick: move |_| state.navigate(Page::Settings),
-                        SettingsIcon { size: 20 }
+                    div { style: "display:flex;align-items:center;gap:6px;",
+                        button {
+                            class: "pill",
+                            style: if cur_prov == crate::auth::ActiveProvider::Yandex {
+                                "padding:5px 10px;font-size:11px;font-weight:800;background:rgba(255,204,0,0.2);color:#FFCC00;"
+                            } else {
+                                "padding:5px 10px;font-size:11px;font-weight:800;background:rgba(29,185,84,0.2);color:#1DB954;"
+                            },
+                            title: "Сменить платформу (Spotify ↔ Яндекс)",
+                            onclick: move |_| state.switch_provider(other_prov),
+                            "{prov_label}"
+                        }
+                        button {
+                            class: "icon-btn",
+                            title: "Статистика",
+                            onclick: move |_| state.navigate(Page::Stats),
+                            StatsChartIcon { size: 20 }
+                        }
+                        button {
+                            class: "icon-btn",
+                            title: "Настройки",
+                            onclick: move |_| state.navigate(Page::Settings),
+                            SettingsIcon { size: 20 }
+                        }
                     }
                 }
 
                 div { class: "row", onclick: move |_| state.open_liked(false),
                     div { class: "liked-box", WhiteHeartIcon { size: 19 } }
                     div { class: "meta",
-                        div { class: "title", "Любимые треки" }
+                        div { class: "title", "{liked_title}" }
                         div { class: "sub",
                             PinIcon { size: 11 }
                             span { "Плейлист • {liked_count} треков" }
@@ -95,6 +125,11 @@ pub fn MobileChrome() -> Element {
     let cur_page = state.current_page();
     let cur_track = state.current_track.read().clone();
     let is_playing = *state.is_playing.read();
+    let shuffle_on = *state.shuffle_enabled.read();
+    let repeat_mode = *state.repeat_mode.read();
+    let repeat_on = repeat_mode != RepeatMode::Off;
+    let wave_on = *autoplay_wave.read();
+    let source_badge = state.current_audio_badge.read().clone();
     let np_open = *show_np.read();
 
     rsx! {
@@ -248,27 +283,15 @@ pub fn MobileChrome() -> Element {
 
                             div { class: "mob-np-controls",
                                 button {
-                                    class: "ctrl-btn",
-                                    onclick: move |_| {
-                                        let mut q_sig = state.queue;
-                                        let mut list = q_sig.read().clone();
-                                        if list.len() > 1 {
-                                            let mut rng = rand::thread_rng();
-                                            list.shuffle(&mut rng);
-                                            q_sig.set(list);
-                                            state.play_from_queue(0);
-                                        }
-                                    },
+                                    class: if shuffle_on { "ctrl-btn on" } else { "ctrl-btn" },
+                                    title: if shuffle_on { "Перемешивание включено" } else { "Перемешать очередь" },
+                                    onclick: move |_| state.toggle_shuffle(),
                                     ShuffleIcon { size: 22 }
                                 }
                                 button {
                                     class: "ctrl-btn",
                                     style: "color:#fff;",
-                                    onclick: move |_| {
-                                        if let Some(idx) = *state.current_idx.read() {
-                                            if idx > 0 { state.play_from_queue(idx - 1); }
-                                        }
-                                    },
+                                    onclick: move |_| state.play_prev_track(),
                                     PrevIcon { size: 28 }
                                 }
                                 button {
@@ -283,24 +306,50 @@ pub fn MobileChrome() -> Element {
                                 button {
                                     class: "ctrl-btn",
                                     style: "color:#fff;",
-                                    onclick: move |_| {
-                                        if let Some(idx) = *state.current_idx.read() {
-                                            if idx + 1 < state.queue.read().len() {
-                                                state.play_from_queue(idx + 1);
-                                            } else {
-                                                state.on_track_ended();
-                                            }
-                                        }
-                                    },
+                                    onclick: move |_| state.play_next_track(),
                                     NextIcon { size: 28 }
                                 }
                                 button {
-                                    class: if *autoplay_wave.read() { "ctrl-btn on" } else { "ctrl-btn" },
+                                    class: if repeat_on { "ctrl-btn on" } else { "ctrl-btn" },
+                                    title: match repeat_mode {
+                                        RepeatMode::Off => "Повтор выключен",
+                                        RepeatMode::All => "Повтор очереди",
+                                        RepeatMode::One => "Повтор одного трека",
+                                    },
+                                    onclick: move |_| state.cycle_repeat_mode(),
+                                    if repeat_mode == RepeatMode::One {
+                                        RepeatOneIcon { size: 22 }
+                                    } else {
+                                        RepeatIcon { size: 22 }
+                                    }
+                                }
+                            }
+
+                            // Удобные доп. действия для Android 16 (Волна + Источник)
+                            div { style: "display:flex;align-items:center;justify-content:center;gap:10px;max-width:360px;width:100%;margin:-4px auto 0;flex-wrap:wrap;",
+                                button {
+                                    class: if wave_on { "action-pill-btn on" } else { "action-pill-btn" },
+                                    style: "min-height:36px;",
                                     onclick: move |_| {
                                         let cur = *autoplay_wave.read();
                                         autoplay_wave.set(!cur);
+                                        state.persist_config();
                                     },
-                                    WaveIcon { size: 22 }
+                                    WaveIcon { size: 15 }
+                                    span { "Моя волна" }
+                                }
+                                button {
+                                    class: "action-pill-btn",
+                                    style: "min-height:36px;",
+                                    onclick: move |_| state.open_source_picker(),
+                                    SourceSwitchIcon { size: 15 }
+                                    span {
+                                        if !source_badge.is_empty() {
+                                            "{source_badge}"
+                                        } else {
+                                            "Источник"
+                                        }
+                                    }
                                 }
                             }
 

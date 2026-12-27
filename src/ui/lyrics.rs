@@ -1,25 +1,33 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, AppState, Page};
+use crate::ui::{accent_color_for, AppState, Page, RepeatMode};
 use dioxus::prelude::*;
-use rand::seq::SliceRandom;
 
 #[component]
 pub fn LyricsView() -> Element {
     let state = use_context::<AppState>();
     let mut lyrics_tab = state.lyrics_tab;
     let mut clip_mode_bg = state.clip_mode_bg;
-    let mut autoplay_wave = state.autoplay_wave;
+    let mut lyrics_fs = state.lyrics_fullscreen;
 
     let cur_opt = state.current_track.read().clone();
     let lyr_opt = state.current_lyrics.read().clone();
     let is_loading = *state.lyrics_loading.read();
     let is_playing = *state.is_playing.read();
+    let is_fs = *lyrics_fs.read();
+    let shuffle_on = *state.shuffle_enabled.read();
+    let repeat_mode = *state.repeat_mode.read();
+    let repeat_on = repeat_mode != RepeatMode::Off;
     let clip_opt = state.current_clip.read().clone();
     let clip_loading = *state.clip_loading.read();
     let cur_tab = *lyrics_tab.read();
     let bg_clip_on = *clip_mode_bg.read();
     let viz_pct = *state.viz_intensity.read();
     let source_label = state.current_audio_source.read().clone();
+    let display_source = if !source_label.is_empty() {
+        source_label
+    } else {
+        state.current_audio_badge.read().clone()
+    };
 
     let accent = cur_opt
         .as_ref()
@@ -65,15 +73,31 @@ pub fn LyricsView() -> Element {
 
     rsx! {
         div {
-            class: "imm-stage",
+            class: if is_fs { "imm-stage fullscreen" } else { "imm-stage" },
+            tabindex: "0",
             style: "background: radial-gradient(circle at 65% 48%, {accent}55 0%, #121013 62%, #0a090b 100%);",
+            onkeydown: move |e| {
+                if e.key() == Key::Escape && { *lyrics_fs.read() } {
+                    lyrics_fs.set(false);
+                }
+            },
+
+            // Размытый фон из обложки текущего трека
+            if let Some(ref tr_bg) = cur_opt {
+                if !tr_bg.cover_url.is_empty() {
+                    div {
+                        class: "imm-bg-cover",
+                        style: "background-image: url('{tr_bg.cover_url}');",
+                    }
+                }
+            }
 
             // Фоновый клип (при включённом тумблере «Клип на фоне» на вкладке «Плеер и текст»)
             if cur_tab == 0 && bg_clip_on {
                 if let Some(ref bg_url) = active_clip_url {
                     video {
                         id: "sp-clip-video",
-                        class: "imm-bg-video",
+                        class: "imm-bg-video sp-sync-clip-video",
                         src: "{bg_url}",
                         autoplay: true,
                         muted: true,
@@ -96,7 +120,9 @@ pub fn LyricsView() -> Element {
                     button {
                         class: "imm-pill-btn",
                         onclick: move |_| {
-                            if state.can_go_back() {
+                            if *lyrics_fs.read() {
+                                lyrics_fs.set(false);
+                            } else if state.can_go_back() {
                                 state.go_back();
                             } else {
                                 state.navigate(Page::Home);
@@ -105,8 +131,14 @@ pub fn LyricsView() -> Element {
                         ChevronLeft { size: 15 }
                         span { "Свернуть" }
                     }
-                    if !source_label.is_empty() {
-                        span { class: "imm-source-tag", "{source_label}" }
+                    if !display_source.is_empty() {
+                        button {
+                            class: "imm-source-tag",
+                            style: "border:none;cursor:pointer;",
+                            title: "Сменить источник аудио (JioSaavn / YouTube / Офлайн)",
+                            onclick: move |_| state.open_source_picker(),
+                            "{display_source}"
+                        }
                     }
                 }
 
@@ -168,9 +200,38 @@ pub fn LyricsView() -> Element {
                         {
                             let liked = state.is_liked(&tr_btn.id);
                             let tr_like = tr_btn.clone();
+                            let tr_share = tr_btn.clone();
                             let art_go = tr_btn.artist.clone();
                             let art_go_id = Some(tr_btn.artist_id.clone());
+                            let show_tr = *state.show_translated_lyrics.read();
+                            let tr_loading = *state.translation_loading.read();
+                            let has_lyr = lyr_opt.is_some();
                             rsx! {
+                                if has_lyr {
+                                    button {
+                                        class: if show_tr { "imm-pill-btn strong" } else { "imm-pill-btn" },
+                                        style: if show_tr { "border-color:var(--accent);color:var(--bright-accent);" } else { "" },
+                                        disabled: tr_loading,
+                                        title: "Перевести текст песни на русский (LRCLIB / Genius)",
+                                        onclick: move |_| state.toggle_translate_lyrics(),
+                                        TranslateIcon { size: 14 }
+                                        span {
+                                            if tr_loading {
+                                                "Перевожу..."
+                                            } else if show_tr {
+                                                "Скрыть RU"
+                                            } else {
+                                                "Перевести (RU)"
+                                            }
+                                        }
+                                    }
+                                }
+                                button {
+                                    class: "imm-icon-btn",
+                                    title: "Скопировать PNG-карточку трека в буфер обмена",
+                                    onclick: move |_| state.copy_share_card(tr_share.clone(), None),
+                                    ShareCardIcon { size: 15 }
+                                }
                                 button {
                                     class: if liked { "imm-icon-btn on" } else { "imm-icon-btn" },
                                     title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
@@ -179,10 +240,26 @@ pub fn LyricsView() -> Element {
                                 }
                                 button {
                                     class: "imm-pill-btn",
-                                    onclick: move |_| state.open_artist(art_go.clone(), art_go_id.clone()),
+                                    onclick: move |_| {
+                                        lyrics_fs.set(false);
+                                        state.open_artist(art_go.clone(), art_go_id.clone());
+                                    },
                                     "К артисту"
                                 }
                             }
+                        }
+                    }
+                    button {
+                        class: if is_fs { "imm-icon-btn on" } else { "imm-icon-btn" },
+                        title: if is_fs { "Свернуть из полноэкранного режима (Esc)" } else { "Во весь экран" },
+                        onclick: move |_| {
+                            let cur = { *lyrics_fs.read() };
+                            lyrics_fs.set(!cur);
+                        },
+                        if is_fs {
+                            ExitFullscreenIcon { size: 15 }
+                        } else {
+                            FullscreenIcon { size: 15 }
                         }
                     }
                 }
@@ -201,10 +278,6 @@ pub fn LyricsView() -> Element {
                                         div { class: "imm-cover-wrap",
                                             if !tr.cover_url.is_empty() {
                                                 img { class: "imm-cover", src: "{tr.cover_url}" }
-                                            }
-                                            div { class: "imm-live-badge",
-                                                span { class: if is_playing { "imm-live-dot playing" } else { "imm-live-dot" } }
-                                                span { if is_playing { "Сейчас играет" } else { "На паузе" } }
                                             }
                                         }
                                         div { class: "imm-card-meta",
@@ -226,28 +299,24 @@ pub fn LyricsView() -> Element {
                                         }
                                         div { class: "imm-card-toggles",
                                             button {
-                                                class: "imm-mini-btn",
-                                                title: "Перемешать очередь",
-                                                onclick: move |_| {
-                                                    let mut q_sig = state.queue;
-                                                    let mut list = q_sig.read().clone();
-                                                    if list.len() > 1 {
-                                                        let mut rng = rand::thread_rng();
-                                                        list.shuffle(&mut rng);
-                                                        q_sig.set(list);
-                                                        state.play_from_queue(0);
-                                                    }
-                                                },
+                                                class: if shuffle_on { "imm-mini-btn on" } else { "imm-mini-btn" },
+                                                title: if shuffle_on { "Перемешивание включено" } else { "Перемешать очередь" },
+                                                onclick: move |_| state.toggle_shuffle(),
                                                 ShuffleIcon { size: 15 }
                                             }
                                             button {
-                                                class: if *autoplay_wave.read() { "imm-mini-btn on" } else { "imm-mini-btn" },
-                                                title: "Бесконечная волна / повтор",
-                                                onclick: move |_| {
-                                                    let cur = *autoplay_wave.read();
-                                                    autoplay_wave.set(!cur);
+                                                class: if repeat_on { "imm-mini-btn on" } else { "imm-mini-btn" },
+                                                title: match repeat_mode {
+                                                    RepeatMode::Off => "Повтор выключен",
+                                                    RepeatMode::All => "Повтор очереди",
+                                                    RepeatMode::One => "Повтор одного трека",
                                                 },
-                                                RepeatIcon { size: 15 }
+                                                onclick: move |_| state.cycle_repeat_mode(),
+                                                if repeat_mode == RepeatMode::One {
+                                                    RepeatOneIcon { size: 15 }
+                                                } else {
+                                                    RepeatIcon { size: 15 }
+                                                }
                                             }
                                         }
                                     }
@@ -278,13 +347,7 @@ pub fn LyricsView() -> Element {
                                         button {
                                             class: "ctrl-btn",
                                             title: "Предыдущий трек",
-                                            onclick: move |_| {
-                                                if let Some(idx) = *state.current_idx.read() {
-                                                    if idx > 0 {
-                                                        state.play_from_queue(idx - 1);
-                                                    }
-                                                }
-                                            },
+                                            onclick: move |_| state.play_prev_track(),
                                             PrevIcon { size: 22 }
                                         }
                                         button {
@@ -300,48 +363,106 @@ pub fn LyricsView() -> Element {
                                         button {
                                             class: "ctrl-btn",
                                             title: "Следующий трек",
-                                            onclick: move |_| {
-                                                if let Some(idx) = *state.current_idx.read() {
-                                                    if idx + 1 < state.queue.read().len() {
-                                                        state.play_from_queue(idx + 1);
-                                                    } else {
-                                                        state.on_track_ended();
-                                                    }
-                                                }
-                                            },
+                                            onclick: move |_| state.play_next_track(),
                                             NextIcon { size: 22 }
                                         }
                                     }
                                 }
                             }
 
-                            // ПРАВАЯ КОЛОНКА: синхронизированный текст (караоке)
+                            // ПРАВАЯ КОЛОНКА: синхронизированный текст (караоке) + перевод RU
                             div { class: "imm-lyrics-col",
-                                if is_loading {
-                                    div { class: "imm-empty-note", "Загружаю текст песни..." }
-                                } else if let Some(lyr) = lyr_opt {
-                                    if lyr.instrumental {
-                                        div { class: "imm-empty-note", "Это инструментальный трек без вокала." }
-                                    } else if !lyr.synced.is_empty() {
-                                        div { class: "imm-lyrics-list",
-                                            for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
-                                                div {
-                                                    key: "lyr-{idx_l}",
-                                                    class: "lyric-line imm-lyric-line",
-                                                    "data-ts": "{ts:.2}",
-                                                    onclick: move |_| {
-                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
-                                                    },
-                                                    "{text}"
+                                {
+                                    let show_tr = *state.show_translated_lyrics.read();
+                                    let tr_lines = if show_tr {
+                                        state.translated_lyrics.read().clone()
+                                    } else {
+                                        None
+                                    };
+                                    rsx! {
+                                        if is_loading {
+                                            div { class: "imm-empty-note", "Загружаю текст песни..." }
+                                        } else if let Some(lyr) = lyr_opt {
+                                            if lyr.instrumental {
+                                                div { class: "imm-empty-note", "Это инструментальный трек без вокала." }
+                                            } else if !lyr.synced.is_empty() {
+                                                div { class: "imm-lyrics-list",
+                                                    for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
+                                                        {
+                                                            let ru_line = tr_lines
+                                                                .as_ref()
+                                                                .and_then(|v| v.get(idx_l))
+                                                                .cloned()
+                                                                .unwrap_or_default();
+                                                            let show_sub = !ru_line.trim().is_empty()
+                                                                && !ru_line.trim().eq_ignore_ascii_case(text.trim());
+                                                            rsx! {
+                                                                div {
+                                                                    key: "lyr-{idx_l}",
+                                                                    class: "lyric-line imm-lyric-line",
+                                                                    "data-ts": "{ts:.2}",
+                                                                    onclick: move |_| {
+                                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
+                                                                    },
+                                                                    "{text}"
+                                                                    if show_sub {
+                                                                        span { class: "imm-lyric-tr", "{ru_line}" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                {
+                                                    let is_genius = lyr.source.eq_ignore_ascii_case("Genius");
+                                                    let src_label = if lyr.source.is_empty() {
+                                                        "Текст".to_string()
+                                                    } else {
+                                                        lyr.source.clone()
+                                                    };
+                                                    let plain_lines: Vec<String> = lyr.plain.lines().map(ToString::to_string).collect();
+                                                    rsx! {
+                                                        div { style: "display:flex;flex-direction:column;gap:14px;",
+                                                            span {
+                                                                class: if is_genius { "lyrics-source-badge genius" } else { "lyrics-source-badge" },
+                                                                title: "Источник текста: {src_label}",
+                                                                "{src_label}"
+                                                            }
+                                                            if let Some(ref tr_vec) = tr_lines {
+                                                                div { style: "display:flex;flex-direction:column;gap:10px;max-width:760px;",
+                                                                    for (li, line) in plain_lines.into_iter().enumerate() {
+                                                                        {
+                                                                            let ru = tr_vec.get(li).cloned().unwrap_or_default();
+                                                                            let has_ru = !ru.trim().is_empty()
+                                                                                && !ru.trim().eq_ignore_ascii_case(line.trim());
+                                                                            rsx! {
+                                                                                div { key: "pl-tr-{li}", class: "lyric-plain-row",
+                                                                                    if line.trim().is_empty() {
+                                                                                        div { style: "height:10px;" }
+                                                                                    } else {
+                                                                                        div { class: "lyric-plain", style: "line-height:1.4;", "{line}" }
+                                                                                        if has_ru {
+                                                                                            div { class: "lyric-plain-tr", "{ru}" }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                div { class: "lyric-plain", "{lyr.plain}" }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
+                                        } else {
+                                            div { class: "imm-empty-note",
+                                                "Текст для этого трека пока не найден в базах LRCLIB и Genius."
+                                            }
                                         }
-                                    } else {
-                                        div { class: "lyric-plain", "{lyr.plain}" }
-                                    }
-                                } else {
-                                    div { class: "imm-empty-note",
-                                        "Текст для этого трека пока не найден в базе LRCLIB."
                                     }
                                 }
                             }
@@ -360,7 +481,7 @@ pub fn LyricsView() -> Element {
                                     div { class: "imm-clip-box",
                                         video {
                                             id: "sp-clip-video",
-                                            class: "imm-clip-video",
+                                            class: "imm-clip-video sp-sync-clip-video",
                                             src: "{vid_url}",
                                             poster: "{clip.thumbnail_url}",
                                             autoplay: true,

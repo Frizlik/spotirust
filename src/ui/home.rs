@@ -14,7 +14,15 @@ enum HomeFilter {
 pub fn HomeView() -> Element {
     let state = use_context::<AppState>();
     let mut filter = use_signal(|| HomeFilter::All);
-    let cur_filter = *filter.read();
+    let music_only = *state.music_only_mode.read();
+    let raw_filter = *filter.read();
+    let cur_filter = if music_only
+        && matches!(raw_filter, HomeFilter::Podcasts | HomeFilter::Audiobooks)
+    {
+        HomeFilter::All
+    } else {
+        raw_filter
+    };
 
     let display_name = state
         .user_name
@@ -50,15 +58,17 @@ pub fn HomeView() -> Element {
                         onclick: move |_| filter.set(HomeFilter::Music),
                         "Музыка"
                     }
-                    button {
-                        class: if cur_filter == HomeFilter::Podcasts { "pill active" } else { "pill" },
-                        onclick: move |_| filter.set(HomeFilter::Podcasts),
-                        "Подкасты"
-                    }
-                    button {
-                        class: if cur_filter == HomeFilter::Audiobooks { "pill active" } else { "pill" },
-                        onclick: move |_| filter.set(HomeFilter::Audiobooks),
-                        "Аудиокниги"
+                    if !music_only {
+                        button {
+                            class: if cur_filter == HomeFilter::Podcasts { "pill active" } else { "pill" },
+                            onclick: move |_| filter.set(HomeFilter::Podcasts),
+                            "Подкасты"
+                        }
+                        button {
+                            class: if cur_filter == HomeFilter::Audiobooks { "pill active" } else { "pill" },
+                            onclick: move |_| filter.set(HomeFilter::Audiobooks),
+                            "Аудиокниги"
+                        }
                     }
                 }
 
@@ -72,7 +82,12 @@ pub fn HomeView() -> Element {
                                 WaveIcon { size: 24 }
                             }
                             div { class: "quick-tile-name", "Моя волна" }
-                            div { class: "quick-play",
+                            div {
+                                class: "quick-play",
+                                onclick: move |ev| {
+                                    ev.stop_propagation();
+                                    state.start_my_wave();
+                                },
                                 PlayIcon { size: 17, color: "#000000" }
                             }
                         }
@@ -83,7 +98,13 @@ pub fn HomeView() -> Element {
                             div { class: "quick-tile-box quick-tile-liked",
                                 WhiteHeartIcon { size: 22 }
                             }
-                            div { class: "quick-tile-name", "Любимые треки" }
+                            div { class: "quick-tile-name",
+                                if *state.active_provider.read() == crate::auth::ActiveProvider::Yandex {
+                                    "Мне нравится"
+                                } else {
+                                    "Любимые треки"
+                                }
+                            }
                             div {
                                 class: "quick-play",
                                 onclick: move |ev| {
@@ -165,7 +186,14 @@ pub fn HomeView() -> Element {
                                     style: "width:148px;height:148px;border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,0.5);",
                                     WaveIcon { size: 52 }
                                 }
-                                div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }
+                                div {
+                                    class: "card-play",
+                                    onclick: move |ev| {
+                                        ev.stop_propagation();
+                                        state.start_my_wave();
+                                    },
+                                    PlayIcon { size: 20, color: "#000000" }
+                                }
                             }
                             div { class: "card-name", "Моя волна" }
                             div { class: "card-sub", "Бесконечный поток по твоим любимым трекам" }
@@ -300,6 +328,8 @@ pub fn HomeView() -> Element {
                                     RecentItem::Artist { name, sp_id, image_url } => {
                                         let a_click = name.clone();
                                         let id_click = sp_id.clone();
+                                        let a_play = name.clone();
+                                        let id_play = sp_id.clone();
                                         let initial = name.chars().next().unwrap_or('A');
                                         rsx! {
                                             div {
@@ -315,7 +345,14 @@ pub fn HomeView() -> Element {
                                                             "{initial}"
                                                         }
                                                     }
-                                                    div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }
+                                                    div {
+                                                        class: "card-play",
+                                                        onclick: move |ev| {
+                                                            ev.stop_propagation();
+                                                            state.open_artist(a_play.clone(), id_play.clone());
+                                                        },
+                                                        PlayIcon { size: 20, color: "#000000" }
+                                                    }
                                                 }
                                                 div { class: "card-name", "{name}" }
                                                 div { class: "card-sub", "Исполнитель" }
@@ -347,21 +384,59 @@ pub fn HomeView() -> Element {
                                         }
                                     }
                                     RecentItem::Track(tr) => {
+                                        let tr_open = tr.clone();
                                         let tr_play = tr.clone();
+                                        let tr_ctx = tr.clone();
                                         rsx! {
                                             div {
                                                 key: "rec-tr-{tr.id}-{idx_r}",
                                                 class: "card",
                                                 onclick: move |_| {
-                                                    let mut q = state.queue;
-                                                    let mut qt = state.queue_title;
-                                                    q.set(vec![tr_play.clone()]);
-                                                    qt.set("Недавние".into());
-                                                    state.play_from_queue(0);
+                                                    let mut tracks = { state.recent_tracks.read().clone() };
+                                                    let idx = if let Some(pos) = tracks.iter().position(|t| t.id == tr_open.id) {
+                                                        pos
+                                                    } else {
+                                                        tracks.insert(0, tr_open.clone());
+                                                        0
+                                                    };
+                                                    state.play_list_at(
+                                                        tracks,
+                                                        idx,
+                                                        "Недавние".into(),
+                                                        "НЕДАВНИЕ".into(),
+                                                        tr_open.cover_url.clone(),
+                                                        false,
+                                                    );
+                                                },
+                                                oncontextmenu: move |ev| {
+                                                    ev.prevent_default();
+                                                    let coords = ev.client_coordinates();
+                                                    state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                                 },
                                                 div { class: "card-img-wrap",
                                                     img { src: "{tr.cover_url}" }
-                                                    div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }
+                                                    div {
+                                                        class: "card-play",
+                                                        onclick: move |ev| {
+                                                            ev.stop_propagation();
+                                                            let mut tracks = { state.recent_tracks.read().clone() };
+                                                            let idx = if let Some(pos) = tracks.iter().position(|t| t.id == tr_play.id) {
+                                                                pos
+                                                            } else {
+                                                                tracks.insert(0, tr_play.clone());
+                                                                0
+                                                            };
+                                                            state.play_list_at(
+                                                                tracks,
+                                                                idx,
+                                                                "Недавние".into(),
+                                                                "НЕДАВНИЕ".into(),
+                                                                tr_play.cover_url.clone(),
+                                                                false,
+                                                            );
+                                                        },
+                                                        PlayIcon { size: 20, color: "#000000" }
+                                                    }
                                                 }
                                                 div { class: "card-name", "{tr.title}" }
                                                 div { class: "card-sub", "{tr.artist}" }
@@ -388,6 +463,8 @@ pub fn HomeView() -> Element {
                                 {
                                     let a_click = aname.clone();
                                     let id_click = sp_id.clone();
+                                    let a_play = aname.clone();
+                                    let id_play = sp_id.clone();
                                     let initial = aname.chars().next().unwrap_or('A');
                                     rsx! {
                                         div {
@@ -403,7 +480,12 @@ pub fn HomeView() -> Element {
                                                         "{initial}"
                                                     }
                                                 }
-                                                div { class: "card-play",
+                                                div {
+                                                    class: "card-play",
+                                                    onclick: move |ev| {
+                                                        ev.stop_propagation();
+                                                        state.open_artist(a_play.clone(), id_play.clone());
+                                                    },
                                                     PlayIcon { size: 20, color: "#000000" }
                                                 }
                                             }

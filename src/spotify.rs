@@ -16,7 +16,7 @@ fn spotify_client() -> &'static reqwest::Client {
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub id: String,
     pub title: String,
@@ -37,7 +37,7 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
@@ -46,7 +46,7 @@ pub struct Playlist {
     pub tracks_total: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Album {
     pub id: String,
     pub name: String,
@@ -316,21 +316,43 @@ pub async fn search_all(query: &str, sess: &SpotifySession) -> Result<SpotifySea
     })
 }
 
-/// Поиск Spotify artist_id по имени: `/v1/search?q={name}&type=artist&limit=1` (таймаут 6с)
+/// Поиск Spotify artist_id по имени: `/v1/search?q={name}&type=artist&limit=10` (таймаут 6с)
+/// Выбирает только точное совпадение имени (с максимумом подписчиков), чтобы «YASMI» не подменялся на «Yasmine».
 pub async fn search_artist_id(name: &str, sess: &SpotifySession) -> Option<String> {
     let client = spotify_client();
     let url = format!(
-        "https://api.spotify.com/v1/search?q={}&type=artist&limit=1",
+        "https://api.spotify.com/v1/search?q={}&type=artist&limit=10",
         urlencoding::encode(name)
     );
     let res = tokio::time::timeout(Duration::from_secs(6), get_json_with_retry(client, &url, sess)).await;
     match res {
         Ok(Ok(json)) => {
-            let id = json["artists"]["items"][0]["id"]
-                .as_str()
+            let items = json["artists"]["items"].as_array();
+            let id = items
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter(|a| {
+                            a["name"]
+                                .as_str()
+                                .map(|an| crate::artist::artist_names_match(an, name))
+                                .unwrap_or(false)
+                        })
+                        .max_by_key(|a| a["followers"]["total"].as_u64().unwrap_or(0))
+                        .or_else(|| {
+                            arr.iter()
+                                .filter(|a| {
+                                    a["name"]
+                                        .as_str()
+                                        .map(|an| crate::artist::artist_names_match_profile(an, name))
+                                        .unwrap_or(false)
+                                })
+                                .max_by_key(|a| a["followers"]["total"].as_u64().unwrap_or(0))
+                        })
+                })
+                .and_then(|a| a["id"].as_str())
                 .map(ToString::to_string);
             eprintln!(
-                "[SpotiRust][Artist] /v1/search?type=artist&limit=1 name=\"{name}\" -> id={:?}",
+                "[SpotiRust][Artist] /v1/search?type=artist&limit=10 name=\"{name}\" -> id={:?}",
                 id
             );
             id
@@ -693,6 +715,63 @@ pub async fn get_artist_bundle(
     let tracks = t_res.ok().and_then(|r| r.ok()).unwrap_or_default();
     let albums = a_res.ok().and_then(|r| r.ok()).unwrap_or_default();
     (details, tracks, albums)
+}
+
+/// Быстрый сбор официальных треков артиста через `/v1/search?q=artist:"{artist_name}"&type=track&limit=50`.
+pub async fn search_artist_official_tracks(artist_name: &str, sess: &SpotifySession) -> Vec<Track> {
+    let clean = artist_name.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let client = spotify_client();
+    let q = format!("artist:\"{clean}\"");
+    let url = format!(
+        "https://api.spotify.com/v1/search?q={}&type=track&limit=50",
+        urlencoding::encode(&q)
+    );
+    let Ok(Ok(json)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        get_json_with_retry(client, &url, sess),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    json["tracks"]["items"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_track).collect())
+        .unwrap_or_default()
+}
+
+/// Точная проверка наличия официального релиза в Spotify: `track:"{clean_title}" artist:"{artist_name}"`.
+pub async fn search_exact_track_release(
+    artist_name: &str,
+    clean_title: &str,
+    sess: &SpotifySession,
+) -> Vec<Track> {
+    let a = artist_name.trim();
+    let t = clean_title.trim();
+    if a.is_empty() || t.is_empty() {
+        return Vec::new();
+    }
+    let client = spotify_client();
+    let q = format!("track:\"{t}\" artist:\"{a}\"");
+    let url = format!(
+        "https://api.spotify.com/v1/search?q={}&type=track&limit=5",
+        urlencoding::encode(&q)
+    );
+    let Ok(Ok(json)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        get_json_with_retry(client, &url, sess),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    json["tracks"]["items"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(parse_track).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

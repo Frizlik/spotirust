@@ -1,10 +1,21 @@
-use crate::auth::WEB_UA;
-use std::collections::HashMap;
-use std::sync::OnceLock;
-use std::time::Duration;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-#[derive(Clone, Debug, PartialEq)]
+const USER_AGENT: &str = concat!("SpotiRust/", env!("CARGO_PKG_VERSION"));
+const MAX_DISK_CACHE_ENTRIES: usize = 600;
+const MAX_MEM_CACHE_ENTRIES: usize = 1000;
+const MAX_TRANSLATION_CACHE_ENTRIES: usize = 300;
+const MISS_CACHE_TTL: Duration = Duration::from_secs(600);
+const TRANSLATE_URL_PREFIX: &str =
+    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=";
+const MAX_TRANSLATE_URL_LEN: usize = 1400;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LyricsData {
     /// Синхронизированные строки: (время в секундах, текст строки)
     pub synced: Vec<(f64, String)>,
@@ -14,11 +25,23 @@ pub struct LyricsData {
     pub source: String,
 }
 
+#[derive(Clone)]
+enum MemCacheEntry {
+    Hit(LyricsData),
+    Miss(Instant),
+}
+
+enum QueryOutcome {
+    Found(LyricsData),
+    NotFound,
+    TransientError,
+}
+
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent(format!("SpotiRust/1.13 ({WEB_UA})"))
+            .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(10))
             .build()
@@ -26,9 +49,148 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-fn lyrics_cache() -> &'static RwLock<HashMap<String, Option<LyricsData>>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Option<LyricsData>>>> = OnceLock::new();
+fn genius_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(crate::auth::WEB_UA)
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn lyrics_cache() -> &'static RwLock<HashMap<String, MemCacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, MemCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn disk_cache_path() -> PathBuf {
+    crate::auth::app_data_dir()
+        .join("cache")
+        .join("lyrics_cache.json")
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, bytes)?;
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if std::fs::write(path, bytes).is_ok() {
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(rename_err)
+            }
+        }
+    }
+}
+
+struct DiskLyricsCache {
+    entries: HashMap<String, LyricsData>,
+    order: VecDeque<String>,
+}
+
+impl DiskLyricsCache {
+    fn load() -> Self {
+        let path = disk_cache_path();
+        let mut entries: HashMap<String, LyricsData> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        let mut order: VecDeque<String> = entries.keys().cloned().collect();
+        while entries.len() > MAX_DISK_CACHE_ENTRIES {
+            if let Some(oldest) = order.pop_front() {
+                entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
+        Self { entries, order }
+    }
+
+    fn get(&mut self, key: &str) -> Option<LyricsData> {
+        let found = self.entries.get(key).cloned();
+        if found.is_some() {
+            self.touch_order(key);
+        }
+        found
+    }
+
+    fn insert_and_persist(&mut self, key: String, data: LyricsData) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_DISK_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else if let Some(any_key) = self.entries.keys().next().cloned() {
+                    self.entries.remove(&any_key);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        } else {
+            self.touch_order(&key);
+        }
+        self.entries.insert(key, data);
+
+        if let Ok(bytes) = serde_json::to_vec(&self.entries) {
+            let _ = write_atomic(&disk_cache_path(), &bytes);
+        }
+    }
+
+    fn touch_order(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+    }
+}
+
+fn disk_cache() -> &'static Mutex<DiskLyricsCache> {
+    static DISK_CACHE: OnceLock<Mutex<DiskLyricsCache>> = OnceLock::new();
+    DISK_CACHE.get_or_init(|| Mutex::new(DiskLyricsCache::load()))
+}
+
+fn disk_cache_get(key: &str) -> Option<LyricsData> {
+    let mut guard = match disk_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.get(key)
+}
+
+fn disk_cache_put(key: String, data: LyricsData) {
+    let mut guard = match disk_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert_and_persist(key, data);
+}
+
+async fn insert_mem_cache(key: String, entry: MemCacheEntry) {
+    let mut cache = lyrics_cache().write().await;
+    if cache.len() >= MAX_MEM_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, v| !matches!(v, MemCacheEntry::Miss(ts) if ts.elapsed() >= MISS_CACHE_TTL));
+        if cache.len() >= MAX_MEM_CACHE_ENTRIES {
+            let victim = cache
+                .iter()
+                .find_map(|(k, v)| matches!(v, MemCacheEntry::Miss(_)).then(|| k.clone()))
+                .or_else(|| cache.keys().next().cloned());
+            if let Some(k) = victim {
+                cache.remove(&k);
+            }
+        }
+    }
+    cache.insert(key, entry);
 }
 
 /// Убирает из названия трека суффиксы вроде (feat. ...), [Remastered], - Radio Edit
@@ -66,10 +228,13 @@ pub fn clean_track_title(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Парсит LRC-формат (`[01:23.45]Текст` или `[00:10.00][01:10.00]Припев`) в отсортированный список строк
+/// Парсит LRC-формат (`[01:23.45]Текст` или `[00:10.00][01:10.00]Припев`) в отсортированный список строк.
+/// Поддерживает тег смещения `[offset:±ms]` и очищает встроенные пословные таймкоды `<mm:ss.xx>` / `<mm:ss.xxx>`.
 pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
     let mut lines: Vec<(f64, String)> = Vec::new();
-    for raw_line in raw.lines() {
+    let mut offset_ms: f64 = 0.0;
+
+    for raw_line in raw.trim_start_matches('\u{feff}').lines() {
         let mut rest = raw_line.trim();
         let mut timestamps: Vec<f64> = Vec::new();
 
@@ -82,8 +247,19 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
                 timestamps.push(ts);
                 rest = rest[close + 1..].trim_start();
             } else {
-                // Метаданные вида [ar:...], [ti:...] — пропускаем всю строку
-                timestamps.clear();
+                if timestamps.is_empty() {
+                    if let Some((key, val)) = tag.split_once(':') {
+                        if key.trim().eq_ignore_ascii_case("offset") {
+                            if let Ok(ms) = val.trim().parse::<f64>() {
+                                if ms.is_finite() {
+                                    offset_ms = ms;
+                                }
+                            }
+                        }
+                    }
+                    // Метаданные вида [ar:...], [ti:...], [offset:...] — пропускаем всю строку
+                    timestamps.clear();
+                }
                 break;
             }
         }
@@ -91,7 +267,7 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
         if timestamps.is_empty() {
             continue;
         }
-        let text = rest.trim().to_string();
+        let text = strip_inline_timestamps(rest);
         if text.is_empty() {
             continue;
         }
@@ -99,18 +275,78 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
             lines.push((ts, text.clone()));
         }
     }
+
+    if offset_ms != 0.0 {
+        let offset_sec = offset_ms / 1000.0;
+        for (ts, _) in &mut lines {
+            *ts = (*ts - offset_sec).max(0.0);
+        }
+    }
+
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
     lines
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     let (m_str, s_str) = tag.split_once(':')?;
-    let mins: f64 = m_str.trim().parse().ok()?;
-    let secs: f64 = s_str.trim().parse().ok()?;
-    if mins < 0.0 || secs < 0.0 || secs >= 60.0 {
+    let m_trim = m_str.trim();
+    let s_trim = s_str.trim();
+    if m_trim.is_empty() || !m_trim.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s_trim.is_empty() || !s_trim.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let mins: f64 = m_trim.parse().ok()?;
+    let secs: f64 = s_trim.parse().ok()?;
+    if !mins.is_finite() || !secs.is_finite() || mins < 0.0 || secs < 0.0 || secs >= 60.0 {
         return None;
     }
     Some(mins * 60.0 + secs)
+}
+
+fn is_inline_lrc_timestamp(tag: &str) -> bool {
+    let Some((m_str, s_str)) = tag.split_once(':') else {
+        return false;
+    };
+    if m_str.is_empty() || m_str.len() > 3 || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((sec_int, sec_frac)) = s_str.split_once('.') else {
+        return false;
+    };
+    if sec_int.len() != 2
+        || !sec_int.bytes().all(|b| b.is_ascii_digit())
+        || sec_frac.is_empty()
+        || sec_frac.len() > 3
+        || !sec_frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    sec_int.parse::<u64>().map(|s| s < 60).unwrap_or(false)
+}
+
+fn strip_inline_timestamps(input: &str) -> String {
+    if !input.contains('<') {
+        return input.trim().to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let inner = &after_open[..close];
+            if is_inline_lrc_timestamp(inner) {
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn extract_lyrics_from_item(item: &serde_json::Value) -> Option<LyricsData> {
@@ -157,31 +393,77 @@ fn extract_lyrics_from_item(item: &serde_json::Value) -> Option<LyricsData> {
     })
 }
 
-async fn query_lrclib_get(artist: &str, title: &str) -> Option<LyricsData> {
-    let url = format!(
-        "https://lrclib.net/api/get?artist_name={}&track_name={}",
-        urlencoding::encode(artist),
-        urlencoding::encode(title),
-    );
-    let resp = http_client().get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+async fn query_lrclib_get_url(url: &str) -> QueryOutcome {
+    let resp = match http_client().get(url).send().await {
+        Ok(r) => r,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+    let status = resp.status();
+    if status.is_success() {
+        let json: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return QueryOutcome::TransientError,
+        };
+        match extract_lyrics_from_item(&json) {
+            Some(data) => QueryOutcome::Found(data),
+            None => QueryOutcome::NotFound,
+        }
+    } else if status == StatusCode::NOT_FOUND
+        || (status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS)
+    {
+        QueryOutcome::NotFound
+    } else {
+        QueryOutcome::TransientError
     }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    extract_lyrics_from_item(&json)
 }
 
-async fn query_lrclib_search(query: &str, expected_duration_sec: u64) -> Option<LyricsData> {
+async fn query_lrclib_get(artist: &str, title: &str, duration_sec: u64) -> QueryOutcome {
+    let artist_enc = urlencoding::encode(artist);
+    let title_enc = urlencoding::encode(title);
+
+    if duration_sec > 0 {
+        let url_with_duration = format!(
+            "https://lrclib.net/api/get?artist_name={artist_enc}&track_name={title_enc}&duration={duration_sec}"
+        );
+        match query_lrclib_get_url(&url_with_duration).await {
+            QueryOutcome::Found(data) => return QueryOutcome::Found(data),
+            QueryOutcome::NotFound => {}
+            QueryOutcome::TransientError => return QueryOutcome::TransientError,
+        }
+    }
+
+    let url = format!(
+        "https://lrclib.net/api/get?artist_name={artist_enc}&track_name={title_enc}"
+    );
+    query_lrclib_get_url(&url).await
+}
+
+async fn query_lrclib_search(query: &str, expected_duration_sec: u64) -> QueryOutcome {
     let url = format!(
         "https://lrclib.net/api/search?q={}",
         urlencoding::encode(query)
     );
-    let resp = http_client().get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let resp = match http_client().get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        return if status == StatusCode::NOT_FOUND
+            || (status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS)
+        {
+            QueryOutcome::NotFound
+        } else {
+            QueryOutcome::TransientError
+        };
     }
-    let arr = resp.json::<serde_json::Value>().await.ok()?;
-    let items = arr.as_array()?;
+    let arr = match resp.json::<serde_json::Value>().await {
+        Ok(v) => v,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+    let Some(items) = arr.as_array() else {
+        return QueryOutcome::NotFound;
+    };
 
     let mut best: Option<(i32, LyricsData)> = None;
     for item in items.iter().take(12) {
@@ -208,56 +490,721 @@ async fn query_lrclib_search(query: &str, expected_duration_sec: u64) -> Option<
             best = Some((score, data));
         }
     }
-    best.map(|(_, d)| d)
+    match best {
+        Some((_, d)) => QueryOutcome::Found(d),
+        None => QueryOutcome::NotFound,
+    }
 }
 
-/// Загружает синхронизированный (LRC) или обычный текст песни из публичного API LRCLIB.
-pub async fn fetch_lyrics(artist: &str, title: &str, duration_sec: u64) -> Option<LyricsData> {
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            if semi <= 12 {
+                let entity = &after[..semi];
+                let decoded = match entity {
+                    "amp" => Some("&".to_string()),
+                    "lt" => Some("<".to_string()),
+                    "gt" => Some(">".to_string()),
+                    "quot" => Some("\"".to_string()),
+                    "apos" => Some("'".to_string()),
+                    "nbsp" => Some(" ".to_string()),
+                    "mdash" => Some("—".to_string()),
+                    "ndash" => Some("–".to_string()),
+                    "hellip" => Some("…".to_string()),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                    }
+                    _ if entity.starts_with('#') => entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string()),
+                    _ => None,
+                };
+                if let Some(val) = decoded {
+                    out.push_str(&val);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Извлекает текст песни из HTML-страницы Genius по всем блокам `data-lyrics-container="true"`.
+/// Аккуратно отслеживает вложенные `<div>`, пропускает служебные блоки `data-exclude-from-selection="true"`,
+/// заменяет `<br>` на перенос строки, очищает теги и декодирует HTML-сущности.
+pub fn parse_genius_lyrics_html(html: &str) -> Option<String> {
+    let mut containers: Vec<String> = Vec::new();
+    let needle = "data-lyrics-container=\"true\"";
+    let mut scan_pos = 0usize;
+
+    while let Some(rel) = html[scan_pos..].find(needle) {
+        let attr_idx = scan_pos + rel;
+        let Some(tag_start) = html[..attr_idx].rfind('<') else {
+            scan_pos = attr_idx + needle.len();
+            continue;
+        };
+        let Some(rel_gt) = html[attr_idx..].find('>') else {
+            break;
+        };
+        let content_start = attr_idx + rel_gt + 1;
+
+        // Ищем парный закрывающий </div> с учётом вложенности
+        let mut depth: i32 = 1;
+        let mut cursor = content_start;
+        let bytes = html.as_bytes();
+        let mut content_end = html.len();
+        let mut skip_depth: i32 = 0;
+        let mut cleaned_fragment = String::new();
+
+        while cursor < bytes.len() && depth > 0 {
+            if let Some(rel_lt) = html[cursor..].find('<') {
+                let text_end = cursor + rel_lt;
+                if skip_depth == 0 {
+                    cleaned_fragment.push_str(&html[cursor..text_end]);
+                }
+                let Some(rel_close) = html[text_end..].find('>') else {
+                    break;
+                };
+                let tag_end = text_end + rel_close + 1;
+                let tag_raw = &html[text_end..tag_end];
+                let tag_lc = tag_raw.to_ascii_lowercase();
+
+                if tag_lc.starts_with("<div") && !tag_lc.ends_with("/>") {
+                    depth += 1;
+                    if skip_depth > 0 {
+                        skip_depth += 1;
+                    } else if tag_lc.contains("data-exclude-from-selection=\"true\"") {
+                        skip_depth = 1;
+                    }
+                } else if tag_lc.starts_with("</div") {
+                    depth -= 1;
+                    if depth == 0 {
+                        content_end = text_end;
+                        break;
+                    }
+                    if skip_depth > 0 {
+                        skip_depth -= 1;
+                    } else {
+                        cleaned_fragment.push('\n');
+                    }
+                } else if skip_depth == 0 {
+                    if tag_lc.starts_with("<br")
+                        || tag_lc.starts_with("</p")
+                        || tag_lc.starts_with("</li")
+                    {
+                        cleaned_fragment.push('\n');
+                    }
+                }
+                cursor = tag_end;
+            } else {
+                if skip_depth == 0 {
+                    cleaned_fragment.push_str(&html[cursor..]);
+                }
+                break;
+            }
+        }
+
+        let _ = tag_start;
+        let decoded = decode_html_entities(&cleaned_fragment);
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() {
+            containers.push(trimmed.to_string());
+        }
+        scan_pos = content_end.max(content_start);
+    }
+
+    if containers.is_empty() {
+        return None;
+    }
+
+    let joined = containers.join("\n");
+    let mut normalized_lines: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for line in joined.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !prev_blank && !normalized_lines.is_empty() {
+                normalized_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            normalized_lines.push(t.to_string());
+            prev_blank = false;
+        }
+    }
+    while normalized_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        normalized_lines.pop();
+    }
+
+    let result = normalized_lines.join("\n");
+    if result.len() < 12 {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+fn score_genius_hit(hit: &serde_json::Value, artist: &str, title: &str) -> i32 {
+    let res = &hit["result"];
+    let url = res["url"].as_str().unwrap_or_default();
+    if !url.starts_with("https://genius.com/") {
+        return -1000;
+    }
+    let hit_title = clean_track_title(res["title"].as_str().unwrap_or_default()).to_lowercase();
+    let hit_artist = res["primary_artist"]["name"]
+        .as_str()
+        .or_else(|| res["artist_names"].as_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let full_title = res["full_title"].as_str().unwrap_or_default().to_lowercase();
+
+    let want_title = clean_track_title(title).to_lowercase();
+    let want_artist = crate::artist::primary_artist_name(artist).to_lowercase();
+
+    let want_title_lat = crate::audio_source::translit_ru_to_lat_pub(&want_title);
+    let want_artist_lat = crate::audio_source::translit_ru_to_lat_pub(&want_artist);
+    let hit_title_lat = crate::audio_source::translit_ru_to_lat_pub(&hit_title);
+    let hit_artist_lat = crate::audio_source::translit_ru_to_lat_pub(&hit_artist);
+
+    let mut score = 0i32;
+    if hit_title == want_title || (!want_title_lat.is_empty() && hit_title_lat == want_title_lat) {
+        score += 120;
+    } else if hit_title.contains(&want_title)
+        || want_title.contains(&hit_title)
+        || (!want_title_lat.is_empty() && hit_title_lat.contains(&want_title_lat))
+    {
+        score += 75;
+    } else {
+        score -= 80;
+    }
+
+    if !want_artist.is_empty() {
+        if hit_artist == want_artist
+            || (!want_artist_lat.is_empty() && hit_artist_lat == want_artist_lat)
+        {
+            score += 100;
+        } else if hit_artist.contains(&want_artist)
+            || want_artist.contains(&hit_artist)
+            || full_title.contains(&want_artist)
+            || (!want_artist_lat.is_empty() && hit_artist_lat.contains(&want_artist_lat))
+        {
+            score += 60;
+        } else {
+            score -= 60;
+        }
+    }
+
+    // Понижаем переводы и ремиксы, если их не было в исходном названии
+    let is_translation = hit_title.contains("translation")
+        || hit_title.contains("перевод")
+        || url.contains("-translation-");
+    if is_translation && !want_title.contains("translation") && !want_title.contains("перевод") {
+        score -= 110;
+    }
+    score
+}
+
+async fn query_genius(artist: &str, title: &str) -> QueryOutcome {
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = clean_track_title(title);
+    let query = format!("{primary_artist} {clean_title}");
+    let search_url = format!(
+        "https://genius.com/api/search/multi?q={}",
+        urlencoding::encode(&query)
+    );
+
+    let resp = match genius_http_client()
+        .get(&search_url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+
+    let status = resp.status();
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return QueryOutcome::TransientError;
+    }
+    if !status.is_success() {
+        return QueryOutcome::NotFound;
+    }
+
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+    if !body.trim_start().starts_with('{') {
+        // HTML-страница / anti-bot challenge — не кэшируем как постоянный промах
+        return QueryOutcome::TransientError;
+    }
+    let json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+
+    let Some(sections) = json["response"]["sections"].as_array() else {
+        return QueryOutcome::NotFound;
+    };
+
+    let mut candidates: Vec<(i32, String)> = Vec::new();
+    for sec in sections {
+        let sec_type = sec["type"].as_str().unwrap_or_default();
+        if sec_type != "song" && sec_type != "top_hit" {
+            continue;
+        }
+        if let Some(hits) = sec["hits"].as_array() {
+            for hit in hits.iter().take(6) {
+                if sec_type == "top_hit" && hit["type"].as_str() != Some("song") {
+                    continue;
+                }
+                let sc = score_genius_hit(hit, artist, title);
+                if sc >= 30 {
+                    if let Some(u) = hit["result"]["url"].as_str() {
+                        if !candidates.iter().any(|(_, existing)| existing == u) {
+                            candidates.push((sc, u.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let Some((_, song_url)) = candidates.into_iter().next() else {
+        return QueryOutcome::NotFound;
+    };
+
+    let page_resp = match genius_http_client()
+        .get(&song_url)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+    let pstatus = page_resp.status();
+    if pstatus == StatusCode::FORBIDDEN || pstatus == StatusCode::TOO_MANY_REQUESTS || pstatus.is_server_error() {
+        return QueryOutcome::TransientError;
+    }
+    if !pstatus.is_success() {
+        return QueryOutcome::NotFound;
+    }
+    let html = match page_resp.text().await {
+        Ok(h) => h,
+        Err(_) => return QueryOutcome::TransientError,
+    };
+
+    if let Some(plain) = parse_genius_lyrics_html(&html) {
+        QueryOutcome::Found(LyricsData {
+            synced: Vec::new(),
+            plain,
+            instrumental: false,
+            source: "Genius".into(),
+        })
+    } else if html.contains("cf_chl_opt") || html.contains("cloudflare") {
+        QueryOutcome::TransientError
+    } else {
+        QueryOutcome::NotFound
+    }
+}
+
+/// Загружает текст песни: сначала LRCLIB (синхронные караоке-тайминги), затем фолбэк на Genius.
+/// Кэширует результат по `track_id` (если задан) и по паре `artist|title` в памяти и на диске.
+pub async fn fetch_lyrics_for_track(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_sec: u64,
+) -> Option<LyricsData> {
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = clean_track_title(title);
     if primary_artist.is_empty() || clean_title.is_empty() {
         return None;
     }
 
-    let cache_key = format!(
+    let clean_tid = track_id.trim();
+    let id_key = (!clean_tid.is_empty()).then(|| format!("id:{clean_tid}"));
+    let text_key = format!(
         "{}|{}",
         primary_artist.to_lowercase(),
         clean_title.to_lowercase()
     );
-    if let Some(cached) = lyrics_cache().read().await.get(&cache_key).cloned() {
-        return cached;
-    }
 
-    // 1. Точный запрос с полным именем артиста/трека или очищенным названием
-    let mut found = query_lrclib_get(&primary_artist, &clean_title).await;
-
-    // 2. Поиск по полному запросу (находит совпадения даже при кириллице/транслите)
-    if found.is_none() || found.as_ref().map(|l| l.synced.is_empty()).unwrap_or(true) {
-        let q = format!("{primary_artist} {clean_title}");
-        if let Some(searched) = query_lrclib_search(&q, duration_sec).await {
-            let searched_is_better = found.is_none() || !searched.synced.is_empty();
-            if searched_is_better {
-                found = Some(searched);
+    // 1. Проверяем кэш в памяти (сначала по track_id, затем по artist|title)
+    {
+        let cache = lyrics_cache().read().await;
+        for key in id_key.iter().chain(std::iter::once(&text_key)) {
+            if let Some(entry) = cache.get(key) {
+                match entry {
+                    MemCacheEntry::Hit(data) => return Some(data.clone()),
+                    MemCacheEntry::Miss(recorded_at) if recorded_at.elapsed() < MISS_CACHE_TTL => {
+                        return None;
+                    }
+                    MemCacheEntry::Miss(_) => {}
+                }
             }
         }
     }
 
-    // 3. Последняя попытка с исходной строкой artist (например "MiyaGi & Эндшпиль")
-    if found.is_none() && artist.trim() != primary_artist {
-        let q = format!("{} {clean_title}", artist.trim());
-        found = query_lrclib_search(&q, duration_sec).await;
+    // 2. Проверяем дисковый кэш (сначала по track_id, затем по artist|title)
+    let id_key_disk = id_key.clone();
+    let text_key_disk = text_key.clone();
+    if let Ok(Some(disk_data)) = tokio::task::spawn_blocking(move || {
+        if let Some(ref ik) = id_key_disk {
+            if let Some(hit) = disk_cache_get(ik) {
+                return Some(hit);
+            }
+        }
+        disk_cache_get(&text_key_disk)
+    })
+    .await
+    {
+        if let Some(ref ik) = id_key {
+            insert_mem_cache(ik.clone(), MemCacheEntry::Hit(disk_data.clone())).await;
+        }
+        insert_mem_cache(text_key, MemCacheEntry::Hit(disk_data.clone())).await;
+        return Some(disk_data);
     }
 
-    lyrics_cache()
-        .write()
+    let mut had_transient_error = false;
+
+    // 3. Точный запрос к LRCLIB /api/get (с duration, при 404/пустом ответе — без duration)
+    let mut found = match query_lrclib_get(&primary_artist, &clean_title, duration_sec).await {
+        QueryOutcome::Found(data) => Some(data),
+        QueryOutcome::NotFound => None,
+        QueryOutcome::TransientError => {
+            had_transient_error = true;
+            None
+        }
+    };
+
+    // 4. Поиск по полному запросу в LRCLIB (находит совпадения даже при кириллице/транслите)
+    if found.is_none() || found.as_ref().map(|l| l.synced.is_empty()).unwrap_or(true) {
+        let q = format!("{primary_artist} {clean_title}");
+        match query_lrclib_search(&q, duration_sec).await {
+            QueryOutcome::Found(searched) => {
+                let searched_is_better = found.is_none() || !searched.synced.is_empty();
+                if searched_is_better {
+                    found = Some(searched);
+                }
+            }
+            QueryOutcome::NotFound => {}
+            QueryOutcome::TransientError => {
+                had_transient_error = true;
+            }
+        }
+    }
+
+    // 5. Попытка в LRCLIB с исходной строкой artist (например "MiyaGi & Эндшпиль")
+    if found.is_none() && artist.trim() != primary_artist {
+        let q = format!("{} {clean_title}", artist.trim());
+        match query_lrclib_search(&q, duration_sec).await {
+            QueryOutcome::Found(searched) => {
+                found = Some(searched);
+            }
+            QueryOutcome::NotFound => {}
+            QueryOutcome::TransientError => {
+                had_transient_error = true;
+            }
+        }
+    }
+
+    // 6. Фолбэк на публичный веб-API Genius (для свежих и русскоязычных релизов, которых нет в LRCLIB)
+    if found.is_none() {
+        match query_genius(artist, title).await {
+            QueryOutcome::Found(genius_data) => {
+                found = Some(genius_data);
+            }
+            QueryOutcome::NotFound => {}
+            QueryOutcome::TransientError => {
+                had_transient_error = true;
+            }
+        }
+    }
+
+    if let Some(data) = found {
+        if let Some(ref ik) = id_key {
+            insert_mem_cache(ik.clone(), MemCacheEntry::Hit(data.clone())).await;
+        }
+        insert_mem_cache(text_key.clone(), MemCacheEntry::Hit(data.clone())).await;
+        let data_for_disk = data.clone();
+        let id_key_save = id_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(ik) = id_key_save {
+                disk_cache_put(ik, data_for_disk.clone());
+            }
+            disk_cache_put(text_key, data_for_disk);
+        })
+        .await;
+        Some(data)
+    } else {
+        if !had_transient_error {
+            if let Some(ik) = id_key {
+                insert_mem_cache(ik, MemCacheEntry::Miss(Instant::now())).await;
+            }
+            insert_mem_cache(text_key, MemCacheEntry::Miss(Instant::now())).await;
+        }
+        None
+    }
+}
+
+/// Обратная совместимость: загрузка текста по `(artist, title, duration_sec)`.
+#[allow(dead_code)]
+pub async fn fetch_lyrics(artist: &str, title: &str, duration_sec: u64) -> Option<LyricsData> {
+    fetch_lyrics_for_track("", artist, title, duration_sec).await
+}
+
+fn translation_cache() -> &'static RwLock<HashMap<String, Vec<String>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn translation_cache_key(track_id: &str, source_lines: &[String]) -> String {
+    let tid = track_id.trim();
+    if !tid.is_empty() {
+        format!("id:{tid}|n:{}", source_lines.len())
+    } else {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for line in source_lines {
+            for b in line.trim().to_lowercase().as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("hash:{h:016x}|n:{}", source_lines.len())
+    }
+}
+
+fn extract_source_lines(lyrics: &LyricsData) -> Vec<String> {
+    if !lyrics.synced.is_empty() {
+        lyrics.synced.iter().map(|(_, s)| s.clone()).collect()
+    } else {
+        lyrics.plain.lines().map(ToString::to_string).collect()
+    }
+}
+
+fn build_translation_batches(
+    indexed_lines: &[(usize, String)],
+    max_url_len: usize,
+) -> Vec<Vec<(usize, String)>> {
+    let max_encoded_q = max_url_len
+        .saturating_sub(TRANSLATE_URL_PREFIX.len())
+        .max(64);
+    let mut batches: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut current: Vec<(usize, String)> = Vec::new();
+    let mut current_encoded_len: usize = 0;
+
+    for (idx, line) in indexed_lines {
+        let encoded_len = urlencoding::encode(line).len();
+        let sep_len = if current.is_empty() { 0 } else { 3 }; // "%0A"
+        if !current.is_empty() && current_encoded_len + sep_len + encoded_len > max_encoded_q {
+            batches.push(std::mem::take(&mut current));
+            current_encoded_len = 0;
+        }
+        if !current.is_empty() {
+            current_encoded_len += 3;
+        }
+        current_encoded_len += encoded_len;
+        current.push((*idx, line.clone()));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn parse_google_translate_json(json: &serde_json::Value) -> Result<Vec<String>, String> {
+    let segments = json
+        .get(0)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Неожиданный формат ответа Google Translate".to_string())?;
+
+    let mut combined = String::new();
+    for seg in segments {
+        if let Some(piece) = seg.get(0).and_then(|v| v.as_str()) {
+            combined.push_str(piece);
+        }
+    }
+
+    let normalized = combined.replace("\r\n", "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(trimmed
+        .split('\n')
+        .map(|line| line.trim().to_string())
+        .collect())
+}
+
+async fn request_google_translate_lines(lines: &[&str]) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let joined = lines.join("\n");
+    let encoded = urlencoding::encode(&joined);
+    let url = format!("{TRANSLATE_URL_PREFIX}{encoded}");
+
+    let resp = http_client()
+        .get(&url)
+        .send()
         .await
-        .insert(cache_key, found.clone());
-    found
+        .map_err(|e| format!("Ошибка сети при переводе: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Сервис перевода вернул HTTP {status}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка чтения ответа перевода: {e}"))?;
+
+    parse_google_translate_json(&json)
+}
+
+async fn translate_single_line(line: &str) -> Result<String, String> {
+    let translated = request_google_translate_lines(&[line]).await?;
+    let joined = translated
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        Ok(line.to_string())
+    } else {
+        Ok(joined)
+    }
+}
+
+async fn translate_batch_aligned(lines: &[&str]) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lines.len() == 1 {
+        return Ok(vec![translate_single_line(lines[0]).await?]);
+    }
+
+    let translated = request_google_translate_lines(lines).await?;
+    if translated.len() == lines.len() {
+        return Ok(translated);
+    }
+
+    // Если Google Translate склеил или разбил строки, откатываемся на мини-батчи по 3
+    // и при повторном несовпадении — на построчный перевод, чтобы индексы всегда совпадали 1-к-1.
+    let mut out = Vec::with_capacity(lines.len());
+    if lines.len() > 3 {
+        for chunk in lines.chunks(3) {
+            if chunk.len() == 1 {
+                out.push(translate_single_line(chunk[0]).await?);
+            } else {
+                let chunk_tr = request_google_translate_lines(chunk).await?;
+                if chunk_tr.len() == chunk.len() {
+                    out.extend(chunk_tr);
+                } else {
+                    for &single in chunk {
+                        out.push(translate_single_line(single).await?);
+                    }
+                }
+            }
+        }
+    } else {
+        for &single in lines {
+            out.push(translate_single_line(single).await?);
+        }
+    }
+    Ok(out)
+}
+
+/// Переводит текст песни на русский язык (1-click перевод) с кэшированием в памяти.
+/// Индексы возвращаемого `Vec<String>` строго 1-к-1 соответствуют `lyrics.synced`
+/// (если не пуст) либо `lyrics.plain.lines()`. Пустые/пробельные строки сохраняются как `""`.
+#[allow(dead_code)]
+pub async fn translate_lyrics_to_ru(
+    track_id: &str,
+    lyrics: &LyricsData,
+) -> Result<Vec<String>, String> {
+    let source_lines = extract_source_lines(lyrics);
+    if source_lines.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let cache_key = translation_cache_key(track_id, &source_lines);
+    if let Some(cached) = translation_cache().read().await.get(&cache_key).cloned() {
+        if cached.len() == source_lines.len() {
+            return Ok(cached);
+        }
+    }
+
+    let mut result = vec![String::new(); source_lines.len()];
+    let indexed_non_empty: Vec<(usize, String)> = source_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((i, trimmed.to_string()))
+            }
+        })
+        .collect();
+
+    if indexed_non_empty.is_empty() {
+        return Ok(result);
+    }
+
+    let batches = build_translation_batches(&indexed_non_empty, MAX_TRANSLATE_URL_LEN);
+    for batch in batches {
+        let refs: Vec<&str> = batch.iter().map(|(_, s)| s.as_str()).collect();
+        let translated = translate_batch_aligned(&refs).await?;
+        for ((orig_idx, _), tr_line) in batch.into_iter().zip(translated.into_iter()) {
+            result[orig_idx] = tr_line;
+        }
+    }
+
+    {
+        let mut cache = translation_cache().write().await;
+        if cache.len() >= MAX_TRANSLATION_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
+            if let Some(victim) = cache.keys().next().cloned() {
+                cache.remove(&victim);
+            }
+        }
+        cache.insert(cache_key, result.clone());
+    }
+
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_track_title, parse_lrc};
+    use super::{
+        build_translation_batches, clean_track_title, extract_source_lines,
+        parse_google_translate_json, parse_lrc, LyricsData, MAX_TRANSLATE_URL_LEN,
+        TRANSLATE_URL_PREFIX,
+    };
 
     #[test]
     fn parses_lrc_timestamps_and_multi_tags() {
@@ -278,6 +1225,54 @@ mod tests {
     }
 
     #[test]
+    fn applies_lrc_offset_and_clamps_to_zero() {
+        let sample_pos = "\
+[offset:+500]
+[00:00.20]Start
+[00:10.00]Middle
+";
+        let lines = parse_lrc(sample_pos);
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].0 - 0.0).abs() < 0.001);
+        assert!((lines[1].0 - 9.5).abs() < 0.001);
+
+        let sample_neg = "\
+[OFFSET:-250]
+[00:10.00]Delayed
+";
+        let lines_neg = parse_lrc(sample_neg);
+        assert_eq!(lines_neg.len(), 1);
+        assert!((lines_neg[0].0 - 10.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn strips_inline_word_level_timestamps() {
+        let sample = "\
+[00:12.00] <00:12.04> When <00:12.16> the <00:12.825> truth <00:13.20> is found
+[00:15.00]Hel<00:15.20>lo <00:15.50>world
+[00:18.00]I <3 you <00:18.450> always
+";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].1, "When the truth is found");
+        assert_eq!(lines[1].1, "Hello world");
+        assert_eq!(lines[2].1, "I <3 you always");
+    }
+
+    #[test]
+    fn serializes_and_deserializes_lyrics_data() {
+        let data = LyricsData {
+            synced: vec![(1.5, "Line one".into()), (4.25, "Line two".into())],
+            plain: "Line one\nLine two".into(),
+            instrumental: false,
+            source: "LRCLIB".into(),
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        let decoded: LyricsData = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
     fn cleans_feat_and_remastered_suffixes() {
         assert_eq!(
             clean_track_title("Untouchable (feat. Rem Digga)"),
@@ -291,5 +1286,150 @@ mod tests {
             clean_track_title("Глаза твои карие (Acoustic)"),
             "Глаза твои карие (Acoustic)"
         );
+    }
+
+    #[test]
+    fn parses_genius_lyrics_containers_and_strips_excluded_headers() {
+        let html = r#"
+        <html><body>
+        <div data-lyrics-container="true" class="Lyrics__Container">
+            <div data-exclude-from-selection="true"><div>5 Contributors</div><div>Translations</div></div>
+            [Интро]<br/>Let it show, <i>baby</i><br>Питер на связи &amp; 52&#x27;s
+        </div>
+        <div data-lyrics-container="true">
+            <a href="/123"><span>[Припев]</span></a><br/>
+            <span>Сквозь туман &mdash; мы идём вперёд</span>
+        </div>
+        </body></html>
+        "#;
+        let parsed = super::parse_genius_lyrics_html(html).expect("should parse Genius lyrics");
+        assert!(parsed.contains("[Интро]"));
+        assert!(parsed.contains("Let it show, baby"));
+        assert!(parsed.contains("Питер на связи & 52's"));
+        assert!(parsed.contains("[Припев]"));
+        assert!(parsed.contains("Сквозь туман — мы идём вперёд"));
+        assert!(!parsed.contains("Contributors"));
+        assert!(!parsed.contains("Translations"));
+    }
+
+    #[test]
+    fn parses_google_translate_json_segments_into_lines() {
+        let json: serde_json::Value = serde_json::json!([
+            [
+                ["Привет, мир\n", "Hello, world\n", null, null, 10],
+                ["Как твои дела?\n", "How are you?\n", null, null, 10],
+                ["Всё отлично", "All good", null, null, 10]
+            ],
+            null,
+            "en"
+        ]);
+        let lines = parse_google_translate_json(&json).expect("valid translate JSON");
+        assert_eq!(lines, vec!["Привет, мир", "Как твои дела?", "Всё отлично"]);
+
+        // Хвостовой перевод строки и CRLF нормализуются без лишнего пустого элемента
+        let trailing_nl: serde_json::Value = serde_json::json!([
+            [
+                ["Строка 1\r\n", "Line 1\n"],
+                ["Строка 2\n", "Line 2\n"]
+            ]
+        ]);
+        assert_eq!(
+            parse_google_translate_json(&trailing_nl).unwrap(),
+            vec!["Строка 1", "Строка 2"]
+        );
+
+        // Невалидная структура возвращает ошибку
+        let bad_json = serde_json::json!({"error": "bad"});
+        assert!(parse_google_translate_json(&bad_json).is_err());
+    }
+
+    #[test]
+    fn chunks_translation_batches_under_url_limit() {
+        // Генерируем много строк с пробелами и не-ASCII символами (расширяются при percent-encoding)
+        let lines: Vec<(usize, String)> = (0..40)
+            .map(|i| {
+                (
+                    i * 2,
+                    format!("Line #{i}: Never gonna give you up, jamais t'abandonner!"),
+                )
+            })
+            .collect();
+
+        let batches = build_translation_batches(&lines, MAX_TRANSLATE_URL_LEN);
+        assert!(batches.len() > 1, "expected multiple batches");
+
+        let mut total = 0usize;
+        for batch in &batches {
+            assert!(!batch.is_empty());
+            let joined = batch
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let full_url = format!("{TRANSLATE_URL_PREFIX}{}", urlencoding::encode(&joined));
+            assert!(
+                full_url.len() <= MAX_TRANSLATE_URL_LEN,
+                "batch URL too long: {} > {}",
+                full_url.len(),
+                MAX_TRANSLATE_URL_LEN
+            );
+            total += batch.len();
+        }
+        assert_eq!(total, lines.len());
+
+        // Слишком длинная одиночная строка не теряется и попадает в отдельный батч
+        let huge = vec![
+            (0, "short".to_string()),
+            (1, "x".repeat(2000)),
+            (2, "tail".to_string()),
+        ];
+        let huge_batches = build_translation_batches(&huge, MAX_TRANSLATE_URL_LEN);
+        assert_eq!(huge_batches.len(), 3);
+        assert_eq!(huge_batches[1][0].0, 1);
+    }
+
+    #[test]
+    fn extracts_source_lines_preferring_synced_over_plain() {
+        let synced_lyrics = LyricsData {
+            synced: vec![(1.0, "One".into()), (2.0, "".into()), (3.0, "Three".into())],
+            plain: "Fallback plain".into(),
+            instrumental: false,
+            source: "LRCLIB".into(),
+        };
+        assert_eq!(
+            extract_source_lines(&synced_lyrics),
+            vec!["One", "", "Three"]
+        );
+
+        let plain_lyrics = LyricsData {
+            synced: Vec::new(),
+            plain: "First line\n\nThird line".into(),
+            instrumental: false,
+            source: "Genius".into(),
+        };
+        assert_eq!(
+            extract_source_lines(&plain_lyrics),
+            vec!["First line", "", "Third line"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_fetch_lyrics_alblak_52_let_it_show() {
+        let res = super::fetch_lyrics_for_track("live_test_alblak", "ALBLAK 52", "Let It Show", 145).await;
+        match res {
+            Some(d) => {
+                println!(
+                    "LIVE LYRICS OK: source={} synced_lines={} plain_len={}\nPREVIEW:\n{}",
+                    d.source,
+                    d.synced.len(),
+                    d.plain.len(),
+                    d.plain.lines().take(6).collect::<Vec<_>>().join("\n")
+                );
+            }
+            None => {
+                println!("LIVE LYRICS: not found or challenged by Genius Cloudflare from this IP");
+            }
+        }
     }
 }

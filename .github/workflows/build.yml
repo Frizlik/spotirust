@@ -1,4 +1,4 @@
-name: Build & Release SpotiRust (Windows NSIS + Android 16 ARM64)
+name: Build & Release SpotiRust (Windows + Android 16 + iOS)
 
 on:
   workflow_dispatch:
@@ -22,7 +22,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-binstall
       - run: cargo binstall dioxus-cli@0.6.3 --no-confirm
-      - run: dx bundle --platform desktop --release --package-types nsis
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=/build -C target-feature=+crt-static"
+          dx bundle --platform desktop --release --package-types nsis
       - shell: pwsh
         run: |
           $exe = Get-ChildItem -Path target/dx/spotirust -Recurse -Filter *-setup.exe | Where-Object { $_.FullName -match "nsis" } | Select-Object -First 1
@@ -46,19 +50,33 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
-      - run: |
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          NDK="$ANDROID_HOME/ndk/27.2.12479018"
-          echo "ANDROID_NDK_HOME=$NDK" >> $GITHUB_ENV
-          echo "NDK_HOME=$NDK" >> $GITHUB_ENV
-          echo "CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> $GITHUB_ENV
-          echo "AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> $GITHUB_ENV
+      - name: Configure Android SDK & NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-extract
+            mv /tmp/cmdline-tools-extract/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK="$SDK_ROOT/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: taiki-e/install-action@cargo-binstall
-      - run: cargo binstall dioxus-cli@0.6.3 --no-confirm
+      - run: cargo binstall dioxus-cli@0.6.3 --no-confirm || cargo install dioxus-cli --version 0.6.3 --locked
       - run: dx build --platform android --arch arm64 --release --features mobile --no-default-features
       - name: Patch Android project with PlaybackService
         run: |
@@ -131,10 +149,56 @@ jobs:
           name: Spotify-Android16-APK
           path: dist/Spotify-Android16-Signed.apk
 
+  build-ios:
+    name: iOS ARM64 (.ipa)
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: taiki-e/install-action@cargo-binstall
+      - run: cargo binstall dioxus-cli@0.6.3 --no-confirm || cargo install dioxus-cli --version 0.6.3 --locked
+      - name: Build iOS ARM64 app bundle
+        run: |
+          set -euo pipefail
+          if ! dx build --platform ios --device true --arch arm64 --release --features mobile --no-default-features; then
+            echo "dx build failed, falling back to cargo build for aarch64-apple-ios"
+          fi
+          APP_DIR=$(find target/dx/spotirust -maxdepth 5 -type d -name "*.app" 2>/dev/null | head -n 1 || true)
+          if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
+            echo "No .app bundle found under target/dx/spotirust — constructing SpotiRust.app via cargo build"
+            cargo build --target aarch64-apple-ios --release --no-default-features --features mobile
+            APP_DIR="target/dx/spotirust/release/ios/SpotiRust.app"
+            mkdir -p "$APP_DIR"
+            cp target/aarch64-apple-ios/release/spotirust "$APP_DIR/spotirust"
+            chmod +x "$APP_DIR/spotirust"
+            if [ -d assets ]; then
+              mkdir -p "$APP_DIR/assets"
+              cp -R assets/* "$APP_DIR/assets/"
+            fi
+          fi
+          echo "IOS_APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          ls -la "$APP_DIR"
+      - name: Patch Info.plist and package .ipa
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png
+          ls -lh dist/SpotiRust-iOS.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Spotify-iOS-IPA
+          path: dist/SpotiRust-iOS.ipa
+
   publish-release:
     name: Publish GitHub Release (Auto-Update)
-    needs: [build-windows, build-android]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-android.result == 'success')
+    needs: [build-windows, build-android, build-ios]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-android.result == 'success' || needs.build-ios.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -146,6 +210,11 @@ jobs:
         continue-on-error: true
         with:
           name: Spotify-Android16-APK
+          path: release_assets
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: Spotify-iOS-IPA
           path: release_assets
       - uses: softprops/action-gh-release@v2
         with:

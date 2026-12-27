@@ -21,13 +21,14 @@ pub fn RightPanel() -> Element {
     } else {
         "Очередь".to_string()
     };
+
     let queue_snapshot = state.queue.read().clone();
     let cur_idx = state.current_idx.read().unwrap_or(0);
     let upcoming: Vec<(usize, crate::spotify::Track)> = queue_snapshot
         .iter()
         .enumerate()
         .skip(cur_idx.saturating_add(1))
-        .take(20)
+        .take(30)
         .map(|(i, t)| (i, t.clone()))
         .collect();
 
@@ -35,75 +36,122 @@ pub fn RightPanel() -> Element {
         div { class: if is_open { "right-col open" } else { "right-col" },
             div { class: "right-top",
                 div { class: "right-heading", "{heading_text}" }
-                div { style: "display:flex;align-items:center;gap:4px;",
-                    button {
-                        class: "pill",
-                        style: "font-size:11px;padding:4px 10px;",
-                        onclick: move |_| {
-                            let next = if *right_view.read() == RightView::NowPlaying {
-                                RightView::UpNext
-                            } else {
-                                RightView::NowPlaying
-                            };
-                            right_view.set(next);
-                        },
-                        if cur_view == RightView::NowPlaying { "Очередь" } else { "Сейчас играет" }
-                    }
-                    button {
-                        class: "icon-btn",
-                        title: "Закрыть",
-                        onclick: move |_| right_open.set(false),
-                        CloseIcon { size: 16 }
-                    }
+                button {
+                    class: "icon-btn",
+                    title: "Закрыть",
+                    onclick: move |_| right_open.set(false),
+                    CloseIcon { size: 16 }
+                }
+            }
+
+            div { class: "rp-tabs",
+                button {
+                    class: if cur_view == RightView::NowPlaying { "rp-tab active" } else { "rp-tab" },
+                    onclick: move |_| right_view.set(RightView::NowPlaying),
+                    "Сейчас играет"
+                }
+                button {
+                    class: if cur_view == RightView::UpNext { "rp-tab active" } else { "rp-tab" },
+                    onclick: move |_| right_view.set(RightView::UpNext),
+                    "Очередь"
                 }
             }
 
             if cur_view == RightView::UpNext {
-                if let Some(tr) = state.current_track.read().clone() {
-                    div { style: "font-size:12px;font-weight:700;color:#b3b3b3;", "Сейчас играет" }
-                    div { class: "row selected",
-                        img { class: "cover", src: "{tr.cover_url}" }
-                        div { class: "meta",
-                            div { class: "title active", "{tr.title}" }
-                            div { class: "sub", "{tr.artist}" }
+                {
+                    let cur_tr_opt = { state.current_track.read().clone() };
+                    if let Some(tr) = cur_tr_opt {
+                        let tr_ctx = tr.clone();
+                        rsx! {
+                            div { style: "font-size:12px;font-weight:700;color:var(--text-subdued);", "Сейчас играет" }
+                            div {
+                                class: "row selected",
+                                oncontextmenu: move |ev| {
+                                    ev.prevent_default();
+                                    let coords = ev.client_coordinates();
+                                    state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
+                                },
+                                img { class: "cover", src: "{tr.cover_url}" }
+                                div { class: "meta",
+                                    div { class: "title active", "{tr.title}" }
+                                    div { class: "sub", "{tr.artist}" }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+
+                div { class: "rp-queue-actions", style: "margin-top:4px;",
+                    span { style: "font-size:12px;font-weight:700;color:var(--text-subdued);", "Далее в очереди" }
+                    if upcoming.len() > 1 {
+                        button {
+                            class: "rp-shuffle-btn",
+                            title: "Перемешать оставшуюся очередь",
+                            onclick: move |_| state.shuffle_remaining_queue(),
+                            ShuffleIcon { size: 13 }
+                            span { "Перемешать" }
                         }
                     }
                 }
-                div { style: "font-size:12px;font-weight:700;color:#b3b3b3;margin-top:4px;", "Далее в очереди" }
+
                 if upcoming.is_empty() {
-                    div { style: "font-size:13px;color:#888;padding:8px 4px;", "Очередь пуста." }
+                    div { style: "font-size:13px;color:var(--text-muted);padding:8px 4px;", "Очередь пуста." }
                 } else {
                     for (idx_next, tr_next) in upcoming {
-                        div {
-                            key: "rp-up-{tr_next.id}-{idx_next}",
-                            class: "row",
-                            onclick: move |_| state.play_from_queue(idx_next),
-                            img { class: "cover", src: "{tr_next.cover_url}" }
-                            div { class: "meta",
-                                div { class: "title", "{tr_next.title}" }
-                                div { class: "sub", "{tr_next.artist}" }
-                            }
-                            button {
-                                class: "icon-btn",
-                                title: "Удалить из очереди",
-                                onclick: move |ev| {
-                                    ev.stop_propagation();
-                                    state.remove_from_queue(idx_next);
-                                },
-                                CloseIcon { size: 14 }
+                        {
+                            let tr_ctx = tr_next.clone();
+                            rsx! {
+                                div {
+                                    key: "rp-up-{tr_next.id}-{idx_next}",
+                                    class: "row",
+                                    onclick: move |_| state.play_from_queue(idx_next),
+                                    oncontextmenu: move |ev| {
+                                        ev.prevent_default();
+                                        let coords = ev.client_coordinates();
+                                        state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
+                                    },
+                                    img { class: "cover", src: "{tr_next.cover_url}" }
+                                    div { class: "meta",
+                                        div { class: "title", "{tr_next.title}" }
+                                        div { class: "sub", "{tr_next.artist}" }
+                                    }
+                                    button {
+                                        class: "icon-btn",
+                                        title: "Удалить из очереди",
+                                        onclick: move |ev| {
+                                            ev.stop_propagation();
+                                            state.remove_from_queue(idx_next);
+                                        },
+                                        CloseIcon { size: 14 }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             } else {
                 {
-                    if let Some(tr) = state.current_track.read().clone() {
+                    let cur_tr_now = { state.current_track.read().clone() };
+                    let art_sum_now = { state.current_artist_summary.read().clone() };
+                    if let Some(tr) = cur_tr_now {
                         let liked = state.is_liked(&tr.id);
+                        let is_cached = state.is_track_cached(&tr.id);
+                        let is_downloading = state.is_track_downloading(&tr.id);
                         let tr_like = tr.clone();
+                        let tr_dl = tr.clone();
+                        let tr_alb = tr.clone();
                         let art_click = tr.artist.clone();
                         let art_id_click = Some(tr.artist_id.clone());
                         let art_card_click = tr.artist.clone();
                         let art_card_id = Some(tr.artist_id.clone());
+                        let lyr_source = state
+                            .current_lyrics
+                            .read()
+                            .as_ref()
+                            .map(|l| l.source.clone())
+                            .unwrap_or_default();
                         let lyr_preview = state.current_lyrics.read().as_ref().map(|l| {
                             if l.instrumental {
                                 "Инструментальная композиция".to_string()
@@ -118,22 +166,49 @@ pub fn RightPanel() -> Element {
                                 l.plain.lines().take(4).collect::<Vec<_>>().join("\n")
                             }
                         });
+                        let dl_class = if is_cached {
+                            "dl-btn visible cached"
+                        } else if is_downloading {
+                            "dl-btn visible loading"
+                        } else {
+                            "dl-btn visible"
+                        };
+                        let dl_title = if is_cached {
+                            "Сохранено офлайн"
+                        } else if is_downloading {
+                            "Скачивание офлайн..."
+                        } else {
+                            "Скачать трек офлайн"
+                        };
                         rsx! {
                             img { class: "right-cover", src: "{tr.cover_url}" }
                             div { class: "right-track-row",
-                                div { style: "min-width:0;",
-                                    div { class: "right-track-title", "{tr.title}" }
+                                div { style: "min-width:0;flex:1;",
+                                    div {
+                                        class: "right-track-title",
+                                        style: "cursor:pointer;",
+                                        onclick: move |_| state.open_album_for_track(tr_alb.clone()),
+                                        "{tr.title}"
+                                    }
                                     div {
                                         class: "right-track-artist",
                                         onclick: move |_| state.open_artist(art_click.clone(), art_id_click.clone()),
                                         "{tr.artist}"
                                     }
                                 }
-                                button {
-                                    class: if liked { "icon-btn on" } else { "icon-btn" },
-                                    title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
-                                    onclick: move |_| state.toggle_like(tr_like.clone()),
-                                    HeartIcon { size: 20, filled: liked }
+                                div { class: "right-track-actions",
+                                    button {
+                                        class: "{dl_class}",
+                                        title: "{dl_title}",
+                                        onclick: move |_| state.download_track(tr_dl.clone()),
+                                        DownloadCircleIcon { size: 19, downloaded: is_cached }
+                                    }
+                                    button {
+                                        class: if liked { "icon-btn on" } else { "icon-btn" },
+                                        title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
+                                        onclick: move |_| state.toggle_like(tr_like.clone()),
+                                        HeartIcon { size: 20, filled: liked }
+                                    }
                                 }
                             }
 
@@ -149,9 +224,18 @@ pub fn RightPanel() -> Element {
                             div {
                                 class: "lyrics-card-mini",
                                 onclick: move |_| state.navigate(Page::Lyrics),
-                                div { style: "display:flex;justify-content:space-between;align-items:center;",
-                                    span { style: "font-size:13px;font-weight:800;", "Текст" }
-                                    LyricsIcon { size: 15 }
+                                div { style: "display:flex;justify-content:space-between;align-items:center;gap:8px;",
+                                    span { style: "font-size:13px;font-weight:800;", "Предпросмотр текста" }
+                                    div { style: "display:flex;align-items:center;gap:6px;",
+                                        if !lyr_source.is_empty() {
+                                            span {
+                                                class: if lyr_source.eq_ignore_ascii_case("Genius") { "lyrics-source-badge genius" } else { "lyrics-source-badge" },
+                                                style: "font-size:10px;padding:1px 7px;",
+                                                "{lyr_source}"
+                                            }
+                                        }
+                                        LyricsIcon { size: 15 }
+                                    }
                                 }
                                 if *state.lyrics_loading.read() {
                                     div { class: "lyrics-card-mini-text", style: "opacity:0.7;", "Загружаю текст песни..." }
@@ -163,7 +247,7 @@ pub fn RightPanel() -> Element {
                             }
 
                             // Карточка «Об исполнителе»
-                            if let Some(summary) = state.current_artist_summary.read().clone() {
+                            if let Some(summary) = art_sum_now {
                                 div {
                                     class: "about-artist-card",
                                     onclick: move |_| state.open_artist(art_card_click.clone(), art_card_id.clone()),
@@ -180,7 +264,7 @@ pub fn RightPanel() -> Element {
                                         }
                                         if !summary.bio.is_empty() {
                                             div {
-                                                style: "font-size:12px;color:#b3b3b3;line-height:1.42;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;",
+                                                style: "font-size:12px;color:var(--text-subdued);line-height:1.42;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;",
                                                 "{summary.bio}"
                                             }
                                         }
@@ -190,23 +274,33 @@ pub fn RightPanel() -> Element {
 
                             // Карточка «Далее в очереди»
                             if let Some((next_idx, next_tr)) = upcoming.first().cloned() {
-                                div { class: "upnext-card",
-                                    div { class: "upnext-head",
-                                        span { "Далее в очереди" }
-                                        button {
-                                            class: "show-all",
-                                            onclick: move |_| right_view.set(RightView::UpNext),
-                                            "Показать все"
-                                        }
-                                    }
-                                    div {
-                                        class: "row",
-                                        style: "padding:4px 0;",
-                                        onclick: move |_| state.play_from_queue(next_idx),
-                                        img { class: "cover", src: "{next_tr.cover_url}" }
-                                        div { class: "meta",
-                                            div { class: "title", "{next_tr.title}" }
-                                            div { class: "sub", "{next_tr.artist}" }
+                                {
+                                    let next_ctx = next_tr.clone();
+                                    rsx! {
+                                        div { class: "upnext-card",
+                                            div { class: "upnext-head",
+                                                span { "Далее в очереди" }
+                                                button {
+                                                    class: "show-all",
+                                                    onclick: move |_| right_view.set(RightView::UpNext),
+                                                    "Показать все"
+                                                }
+                                            }
+                                            div {
+                                                class: "row",
+                                                style: "padding:4px 0;",
+                                                onclick: move |_| state.play_from_queue(next_idx),
+                                                oncontextmenu: move |ev| {
+                                                    ev.prevent_default();
+                                                    let coords = ev.client_coordinates();
+                                                    state.open_track_menu(next_ctx.clone(), coords.x, coords.y);
+                                                },
+                                                img { class: "cover", src: "{next_tr.cover_url}" }
+                                                div { class: "meta",
+                                                    div { class: "title", "{next_tr.title}" }
+                                                    div { class: "sub", "{next_tr.artist}" }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -214,7 +308,7 @@ pub fn RightPanel() -> Element {
                         }
                     } else {
                         rsx! {
-                            div { style: "color:#a7a7a7;font-size:13px;margin-top:16px;line-height:1.55;",
+                            div { style: "color:var(--text-muted);font-size:13px;margin-top:16px;line-height:1.55;",
                                 "Включи любой трек, открой профиль артиста или запусти «Мою волну»."
                             }
                         }

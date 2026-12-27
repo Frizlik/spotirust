@@ -3,13 +3,13 @@ use crate::spotify::Track;
 use crate::ui::icons::*;
 use crate::ui::{accent_color_for, AppState, LoadState};
 use dioxus::prelude::*;
-use rand::seq::SliceRandom;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DiscoFilter {
     Popular,
     Albums,
     Singles,
+    Unreleased,
 }
 
 #[component]
@@ -24,9 +24,14 @@ pub fn ArtistView() -> Element {
     let cur_id = state.current_track.read().as_ref().map(|t| t.id.clone());
     let cur_title = state.current_track.read().as_ref().map(|t| t.title.clone());
     let is_playing = *state.is_playing.read();
+    let is_shuffle = *state.shuffle_enabled.read();
+    let cached_ids = state.cached_track_ids.read().clone();
+    let downloading_ids = state.downloading_track_ids.read().clone();
     let expand_top = *show_all_top.read();
     let cur_disco = *disco_filter.read();
     let (retry_name, retry_id) = state.last_artist_req.read().clone();
+    let unreleased_state = state.artist_unreleased.read().clone();
+    let unreleased_for = state.artist_unreleased_for.read().clone();
 
     rsx! {
         div {
@@ -70,6 +75,7 @@ pub fn ArtistView() -> Element {
                         let top_play = top_tracks_all.clone();
                         let top_sticky = top_tracks_all.clone();
                         let top_shuf = top_tracks_all.clone();
+                        let top_dl_menu = top_tracks_all.clone();
                         let top_this_is = top_tracks_all.clone();
                         let first_for_radio_menu = top_tracks_all.first().cloned();
                         let first_for_radio_card = top_tracks_all.first().cloned();
@@ -85,6 +91,28 @@ pub fn ArtistView() -> Element {
                         let pname_search = prof.name.clone();
                         let pname_disco_all = prof.name.clone();
                         let pname_radio_fb = prof.name.clone();
+                        let pname_unrel = prof.name.clone();
+                        let pname_unrel_retry = prof.name.clone();
+                        let pname_unrel_q = prof.name.clone();
+                        let pcov_unrel_q = prof.image_url.clone();
+                        let mut official_titles: Vec<String> = prof
+                            .top_tracks
+                            .iter()
+                            .map(|t| t.track.title.clone())
+                            .collect();
+                        let mut album_refs: Vec<(String, String, String)> = Vec::new();
+                        for d in &prof.discography {
+                            official_titles.push(d.album.name.clone());
+                            album_refs.push((
+                                d.album.id.clone(),
+                                d.album.name.clone(),
+                                d.album.cover_url.clone(),
+                            ));
+                        }
+                        let official_titles_retry = official_titles.clone();
+                        let album_refs_retry = album_refs.clone();
+                        let unrel_artist_id = retry_id.clone();
+                        let unrel_artist_id_retry = retry_id.clone();
                         let initial = prof.name.chars().next().unwrap_or('A');
                         let latest_release = prof.discography.first().cloned();
 
@@ -105,6 +133,7 @@ pub fn ArtistView() -> Element {
                                 DiscoFilter::Popular => true,
                                 DiscoFilter::Albums => d.record_type == "Альбом" || d.record_type == "Сборник",
                                 DiscoFilter::Singles => d.record_type == "Сингл" || d.record_type == "EP",
+                                DiscoFilter::Unreleased => false,
                             })
                             .map(|(i, d)| (i, d.clone()))
                             .collect();
@@ -209,23 +238,23 @@ pub fn ArtistView() -> Element {
                                 }
 
                                 button {
-                                    class: "icon-btn",
-                                    title: "Перемешать треки артиста",
+                                    class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
+                                    title: "Перемешать треки артиста (честный Fisher-Yates)",
                                     onclick: move |_| {
-                                        let mut list = top_shuf.clone();
-                                        if !list.is_empty() {
-                                            let mut rng = rand::thread_rng();
-                                            list.shuffle(&mut rng);
-                                            state.open_playlist_view(
-                                                pname_shuf.clone(),
-                                                "МИКС ПО ИСПОЛНИТЕЛЮ".into(),
-                                                String::new(),
-                                                pcov_shuf.clone(),
-                                                false,
-                                                String::new(),
-                                                list,
-                                                true,
-                                            );
+                                        if !top_shuf.is_empty() {
+                                            let mut qt = state.queue_title;
+                                            let mut qs = state.queue_subtitle;
+                                            let mut qd = state.queue_description;
+                                            let mut qc = state.queue_cover;
+                                            let mut ql = state.queue_is_liked;
+                                            let mut pid = state.active_playlist_id;
+                                            qt.set(pname_shuf.clone());
+                                            qs.set("МИКС ПО ИСПОЛНИТЕЛЮ".into());
+                                            qd.set(String::new());
+                                            qc.set(pcov_shuf.clone());
+                                            ql.set(false);
+                                            pid.set(String::new());
+                                            state.shuffle_and_play_list(top_shuf.clone());
                                         }
                                     },
                                     ShuffleIcon { size: 22 }
@@ -246,7 +275,7 @@ pub fn ArtistView() -> Element {
 
                                 button {
                                     class: "icon-btn",
-                                    title: "Еще",
+                                    title: "Ещё",
                                     onclick: move |_| {
                                         let cur = *show_artist_menu.read();
                                         show_artist_menu.set(!cur);
@@ -255,6 +284,10 @@ pub fn ArtistView() -> Element {
                                 }
 
                                 if *show_artist_menu.read() {
+                                    div {
+                                        class: "menu-backdrop",
+                                        onclick: move |_| show_artist_menu.set(false),
+                                    }
                                     div {
                                         class: "profile-menu",
                                         style: "top:68px;left:260px;right:auto;",
@@ -267,6 +300,17 @@ pub fn ArtistView() -> Element {
                                                 },
                                                 span { "Радио исполнителя" }
                                                 RadioIcon { size: 15 }
+                                            }
+                                        }
+                                        if !top_dl_menu.is_empty() {
+                                            button {
+                                                class: "menu-item",
+                                                onclick: move |_| {
+                                                    show_artist_menu.set(false);
+                                                    state.download_tracks_batch(top_dl_menu.clone());
+                                                },
+                                                span { "Скачать популярные" }
+                                                DownloadCircleIcon { size: 15, downloaded: false }
                                             }
                                         }
                                         button {
@@ -293,11 +337,29 @@ pub fn ArtistView() -> Element {
                                     let is_cur = cur_id.as_deref() == Some(item.track.id.as_str())
                                         || cur_title.as_deref() == Some(item.track.title.as_str());
                                     let liked = state.is_liked(&item.track.id);
+                                    let cached = cached_ids.contains(&item.track.id);
+                                    let downloading = downloading_ids.contains(&item.track.id);
+                                    let dl_class = if cached {
+                                        "dl-btn cached"
+                                    } else if downloading {
+                                        "dl-btn loading"
+                                    } else {
+                                        "dl-btn"
+                                    };
+                                    let dl_title = if cached {
+                                        "Сохранено офлайн"
+                                    } else if downloading {
+                                        "Скачивается..."
+                                    } else {
+                                        "Скачать офлайн"
+                                    };
                                     let all_top_row = top_tracks_all.clone();
                                     let pname_row = prof.name.clone();
                                     let pcov_row = prof.image_url.clone();
+                                    let tr_dl = item.track.clone();
                                     let tr_like = item.track.clone();
                                     let tr_menu = item.track.clone();
+                                    let tr_ctx = item.track.clone();
                                     let dur_label = if item.track.duration_ms > 0 {
                                         item.track.duration_str()
                                     } else {
@@ -313,15 +375,19 @@ pub fn ArtistView() -> Element {
                                             key: "art-top-{item.track.id}-{i}",
                                             class: if is_cur { "track-row compact playing" } else { "track-row compact" },
                                             onclick: move |_| {
-                                                let mut q = state.queue;
-                                                let mut qt = state.queue_title;
-                                                let mut qs = state.queue_subtitle;
-                                                let mut qc = state.queue_cover;
-                                                q.set(all_top_row.clone());
-                                                qt.set(pname_row.clone());
-                                                qs.set("ПОПУЛЯРНЫЕ ТРЕКИ".into());
-                                                qc.set(pcov_row.clone());
-                                                state.play_from_queue(i);
+                                                state.play_list_at(
+                                                    all_top_row.clone(),
+                                                    i,
+                                                    pname_row.clone(),
+                                                    "ПОПУЛЯРНЫЕ ТРЕКИ".into(),
+                                                    pcov_row.clone(),
+                                                    false,
+                                                );
+                                            },
+                                            oncontextmenu: move |ev| {
+                                                ev.prevent_default();
+                                                let coords = ev.client_coordinates();
+                                                state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                             },
                                             div { class: "track-num-cell",
                                                 span { class: "row-num-idle",
@@ -344,6 +410,15 @@ pub fn ArtistView() -> Element {
                                             div { class: "track-plays", "{plays_label}" }
                                             div { class: "track-actions-cell",
                                                 button {
+                                                    class: "{dl_class}",
+                                                    title: "{dl_title}",
+                                                    onclick: move |ev| {
+                                                        ev.stop_propagation();
+                                                        state.download_track(tr_dl.clone());
+                                                    },
+                                                    DownloadCircleIcon { size: 15, downloaded: cached }
+                                                }
+                                                button {
                                                     class: if liked { "row-action-btn liked" } else { "row-action-btn" },
                                                     title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
                                                     onclick: move |ev| {
@@ -355,6 +430,7 @@ pub fn ArtistView() -> Element {
                                                 div { class: "dur", "{dur_label}" }
                                                 button {
                                                     class: "row-action-btn",
+                                                    title: "Ещё действия",
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         let coords = ev.client_coordinates();
@@ -375,27 +451,217 @@ pub fn ArtistView() -> Element {
                                             let cur = *show_all_top.read();
                                             show_all_top.set(!cur);
                                         },
-                                        if expand_top { "Свернуть" } else { "Еще" }
+                                        if expand_top { "Свернуть" } else { "Ещё" }
                                     }
                                 }
                             }
 
-                            // БЛОК «МУЗЫКА» (ДИСКОГРАФИЯ) + ФИЛЬТРЫ
-                            if !prof.discography.is_empty() {
-                                div { class: "center-pad",
-                                    div { class: "section-head",
-                                        div { class: "section-title", "Музыка" }
-                                        button {
-                                            class: "show-all",
-                                            onclick: move |_| state.run_search(pname_disco_all.clone()),
-                                            "Показать все"
+                            // БЛОК «МУЗЫКА» (ДИСКОГРАФИЯ + ЛЕНИВАЯ ВКЛАДКА «АНРЕЛИЗЫ»)
+                            div { class: "center-pad",
+                                div { class: "section-head",
+                                    div { class: "section-title", "Музыка" }
+                                    button {
+                                        class: "show-all",
+                                        onclick: move |_| state.run_search(pname_disco_all.clone()),
+                                        "Показать все"
+                                    }
+                                }
+                                div { style: "display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;",
+                                    button {
+                                        class: if cur_disco == DiscoFilter::Popular { "pill active" } else { "pill" },
+                                        onclick: move |_| disco_filter.set(DiscoFilter::Popular),
+                                        "Популярные релизы"
+                                    }
+                                    button {
+                                        class: if cur_disco == DiscoFilter::Albums { "pill active" } else { "pill" },
+                                        onclick: move |_| disco_filter.set(DiscoFilter::Albums),
+                                        "Альбомы"
+                                    }
+                                    button {
+                                        class: if cur_disco == DiscoFilter::Singles { "pill active" } else { "pill" },
+                                        onclick: move |_| disco_filter.set(DiscoFilter::Singles),
+                                        "Синглы и EP"
+                                    }
+                                    button {
+                                        class: if cur_disco == DiscoFilter::Unreleased { "pill active" } else { "pill" },
+                                        onclick: move |_| {
+                                            disco_filter.set(DiscoFilter::Unreleased);
+                                            state.load_artist_unreleased(
+                                                unrel_artist_id.clone(),
+                                                pname_unrel.clone(),
+                                                official_titles.clone(),
+                                                album_refs.clone(),
+                                            );
+                                        },
+                                        "Анрелизы"
+                                    }
+                                }
+
+                                if cur_disco == DiscoFilter::Unreleased {
+                                    {
+                                        let is_for_this = unreleased_for.eq_ignore_ascii_case(&prof.name);
+                                        if !is_for_this || matches!(unreleased_state, LoadState::Idle | LoadState::Loading) {
+                                            rsx! {
+                                                div { style: "padding:18px 4px;color:var(--text-subdued);font-size:14px;",
+                                                    "Ищу анрелизы «{prof.name}» на SoundCloud и YouTube..."
+                                                }
+                                            }
+                                        } else if let LoadState::Ready(unrel_tracks) = unreleased_state {
+                                            if unrel_tracks.is_empty() {
+                                                rsx! {
+                                                    div { style: "padding:16px 4px;color:var(--text-subdued);font-size:13px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;",
+                                                        span { "Анрелиз-треки для «{prof.name}» не найдены." }
+                                                        button {
+                                                            class: "pill",
+                                                            onclick: move |_| {
+                                                                let mut uf = state.artist_unreleased_for;
+                                                                uf.set(String::new());
+                                                                state.load_artist_unreleased(
+                                                                    unrel_artist_id_retry.clone(),
+                                                                    pname_unrel_retry.clone(),
+                                                                    official_titles_retry.clone(),
+                                                                    album_refs_retry.clone(),
+                                                                );
+                                                            },
+                                                            "Обновить"
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                let all_unrel = unrel_tracks.clone();
+                                                rsx! {
+                                                    div { style: "display:flex;flex-direction:column;gap:2px;margin:0 -24px;",
+                                                        for (ui, utr) in unrel_tracks.into_iter().enumerate() {
+                                                            {
+                                                                let is_cur = cur_id.as_deref() == Some(utr.id.as_str());
+                                                                let liked = state.is_liked(&utr.id);
+                                                                let cached = cached_ids.contains(&utr.id);
+                                                                let downloading = downloading_ids.contains(&utr.id);
+                                                                let dl_class = if cached {
+                                                                    "dl-btn cached"
+                                                                } else if downloading {
+                                                                    "dl-btn loading"
+                                                                } else {
+                                                                    "dl-btn"
+                                                                };
+                                                                let dl_title = if cached {
+                                                                    "Сохранено офлайн"
+                                                                } else if downloading {
+                                                                    "Скачивается..."
+                                                                } else {
+                                                                    "Скачать офлайн"
+                                                                };
+                                                                let is_sc = utr.id.starts_with("sc:");
+                                                                let badge_lbl = if is_sc { "SC" } else { "YT" };
+                                                                let badge_cls = if is_sc { "unrel-badge sc" } else { "unrel-badge yt" };
+                                                                let all_u_click = all_unrel.clone();
+                                                                let q_name = format!("{} • Анрелизы", pname_unrel_q);
+                                                                let q_cov = if !utr.cover_url.is_empty() {
+                                                                    utr.cover_url.clone()
+                                                                } else {
+                                                                    pcov_unrel_q.clone()
+                                                                };
+                                                                let tr_dl = utr.clone();
+                                                                let tr_like = utr.clone();
+                                                                let tr_menu = utr.clone();
+                                                                let tr_ctx = utr.clone();
+                                                                let dur_label = if utr.duration_ms > 0 {
+                                                                    utr.duration_str()
+                                                                } else {
+                                                                    "—".to_string()
+                                                                };
+                                                                rsx! {
+                                                                    div {
+                                                                        key: "art-unrel-{utr.id}-{ui}",
+                                                                        class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                                                        onclick: move |_| {
+                                                                            state.play_list_at(
+                                                                                all_u_click.clone(),
+                                                                                ui,
+                                                                                q_name.clone(),
+                                                                                "АНРЕЛИЗЫ • SOUNDCLOUD / YOUTUBE".into(),
+                                                                                q_cov.clone(),
+                                                                                false,
+                                                                            );
+                                                                        },
+                                                                        oncontextmenu: move |ev| {
+                                                                            ev.prevent_default();
+                                                                            let coords = ev.client_coordinates();
+                                                                            state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
+                                                                        },
+                                                                        div { class: "track-num-cell",
+                                                                            span { class: "row-num-idle",
+                                                                                if is_cur { EqualizerIcon { playing: is_playing } } else { "{ui + 1}" }
+                                                                            }
+                                                                            span { class: "row-play-hover", PlayIcon { size: 14, color: "#FFFFFF" } }
+                                                                        }
+                                                                        div { class: "track-main",
+                                                                            if !utr.cover_url.is_empty() {
+                                                                                img { class: "cover", style: "width:40px;height:40px;", src: "{utr.cover_url}" }
+                                                                            } else {
+                                                                                div {
+                                                                                    class: "cover",
+                                                                                    style: "width:40px;height:40px;display:flex;align-items:center;justify-content:center;background:#242424;color:var(--text-subdued);",
+                                                                                    WaveIcon { size: 18 }
+                                                                                }
+                                                                            }
+                                                                            div { class: "meta",
+                                                                                div { class: if is_cur { "title active" } else { "title" }, "{utr.title}" }
+                                                                                div { class: "sub",
+                                                                                    span { class: "{badge_cls}", "{badge_lbl}" }
+                                                                                    span { class: "unrel-badge", "Unreleased" }
+                                                                                    span { "{utr.artist}" }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        div { class: "track-plays", "" }
+                                                                        div { class: "track-actions-cell",
+                                                                            button {
+                                                                                class: "{dl_class}",
+                                                                                title: "{dl_title}",
+                                                                                onclick: move |ev| {
+                                                                                    ev.stop_propagation();
+                                                                                    state.download_track(tr_dl.clone());
+                                                                                },
+                                                                                DownloadCircleIcon { size: 15, downloaded: cached }
+                                                                            }
+                                                                            button {
+                                                                                class: if liked { "row-action-btn liked" } else { "row-action-btn" },
+                                                                                title: if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" },
+                                                                                onclick: move |ev| {
+                                                                                    ev.stop_propagation();
+                                                                                    state.toggle_like(tr_like.clone());
+                                                                                },
+                                                                                HeartIcon { size: 16, filled: liked }
+                                                                            }
+                                                                            div { class: "dur", "{dur_label}" }
+                                                                            button {
+                                                                                class: "row-action-btn",
+                                                                                title: "Ещё действия",
+                                                                                onclick: move |ev| {
+                                                                                    ev.stop_propagation();
+                                                                                    let coords = ev.client_coordinates();
+                                                                                    state.open_track_menu(tr_menu.clone(), coords.x, coords.y);
+                                                                                },
+                                                                                MoreDotsIcon { size: 16 }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {
+                                                div { style: "padding:16px 4px;color:var(--text-subdued);font-size:13px;",
+                                                    "Не удалось загрузить анрелизы."
+                                                }
+                                            }
                                         }
                                     }
-                                    div { style: "display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;",
-                                        button { class: if cur_disco == DiscoFilter::Popular { "pill active" } else { "pill" }, onclick: move |_| disco_filter.set(DiscoFilter::Popular), "Популярные релизы" }
-                                        button { class: if cur_disco == DiscoFilter::Albums { "pill active" } else { "pill" }, onclick: move |_| disco_filter.set(DiscoFilter::Albums), "Альбомы" }
-                                        button { class: if cur_disco == DiscoFilter::Singles { "pill active" } else { "pill" }, onclick: move |_| disco_filter.set(DiscoFilter::Singles), "Синглы и EP" }
-                                    }
+                                } else if !filtered_disco.is_empty() {
                                     div { class: "h-scroll",
                                         for (orig_i, da) in filtered_disco {
                                             {
@@ -430,6 +696,10 @@ pub fn ArtistView() -> Element {
                                                 }
                                             }
                                         }
+                                    }
+                                } else {
+                                    div { style: "padding:12px 4px;color:var(--text-subdued);font-size:13px;",
+                                        "Релизы в этой категории не найдены."
                                     }
                                 }
                             }

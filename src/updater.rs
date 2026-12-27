@@ -98,7 +98,13 @@ fn pick_platform_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
             .iter()
             .find(|a| a.name.to_lowercase().ends_with(".apk"))
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.to_lowercase().ends_with(".ipa"))
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         assets
             .iter()
@@ -180,7 +186,9 @@ pub async fn check_for_updates(repo_raw: &str) -> Result<Option<UpdateInfo>, Str
         None => {
             #[cfg(target_os = "android")]
             let fallback_name = "Spotify-Android16-Signed.apk";
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_os = "ios")]
+            let fallback_name = "SpotiRust-iOS.ipa";
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let fallback_name = "Spotify-PC-Setup.exe";
             (
                 format!(
@@ -201,8 +209,8 @@ pub async fn check_for_updates(repo_raw: &str) -> Result<Option<UpdateInfo>, Str
     }))
 }
 
-/// Скачивает и запускает установщик обновления на Windows (или открывает APK на Android)
-#[cfg(not(target_os = "android"))]
+/// Скачивает и запускает установщик обновления на Windows (или открывает APK/IPA на Android/iOS)
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn download_and_install_update<F>(
     info: &UpdateInfo,
     mut on_progress: F,
@@ -270,7 +278,7 @@ where
     std::process::exit(0);
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub async fn download_and_install_update<F>(
     info: &UpdateInfo,
     _on_progress: F,
@@ -283,7 +291,7 @@ where
     } else {
         &info.html_url
     };
-    webbrowser::open(target).map_err(|e| format!("Не удалось открыть ссылку на APK: {e}"))?;
+    webbrowser::open(target).map_err(|e| format!("Не удалось открыть ссылку на обновление: {e}"))?;
     Ok(())
 }
 

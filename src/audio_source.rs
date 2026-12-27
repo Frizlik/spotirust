@@ -11,12 +11,15 @@ use crate::auth::WEB_UA;
 use regex::Regex;
 use reqwest::header::{CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
@@ -24,6 +27,8 @@ use tokio::task::JoinSet;
 const MEMORY_CACHE_TTL: Duration = Duration::from_secs(2 * 3600);
 const DISK_URL_TTL_SECS: u64 = 90 * 60;
 const DISK_CACHE_SCHEMA_VER: u32 = 3;
+const MIN_CACHED_AUDIO_BYTES: u64 = 16_384;
+const MAX_CACHE_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
 const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 const JIOSAAVN_ENDPOINTS: &[&str] = &[
@@ -46,7 +51,7 @@ const INVIDIOUS_INSTANCES: &[&str] = &[
     "https://yt.chocolatemoo53.com",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioProvider {
     JioSaavn,
     SoundCloud,
@@ -54,6 +59,7 @@ pub enum AudioProvider {
     InnerTube,
     Piped,
     Invidious,
+    Cached,
 }
 
 impl AudioProvider {
@@ -65,6 +71,30 @@ impl AudioProvider {
             AudioProvider::InnerTube => "InnerTube",
             AudioProvider::Piped => "Piped",
             AudioProvider::Invidious => "Invidious",
+            AudioProvider::Cached => "Offline Cache",
+        }
+    }
+
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            AudioProvider::JioSaavn => "JioSaavn",
+            AudioProvider::SoundCloud => "SoundCloud",
+            AudioProvider::Cached => "Офлайн",
+            AudioProvider::YtDlp
+            | AudioProvider::InnerTube
+            | AudioProvider::Piped
+            | AudioProvider::Invidious => "YouTube",
+        }
+    }
+
+    pub fn badge_label_from_str(provider: &str) -> &'static str {
+        match provider.trim() {
+            "JioSaavn" => "JioSaavn",
+            "SoundCloud" => "SoundCloud",
+            "Local File" | "Локально" => "Локально",
+            "Offline Cache" | "Cached" | "Офлайн" => "Офлайн",
+            "yt-dlp" | "InnerTube" | "Piped" | "Invidious" | "YouTube" => "YouTube",
+            _ => "YouTube",
         }
     }
 }
@@ -116,6 +146,11 @@ enum ProxyStreamTarget {
         content_type: String,
         created: Instant,
     },
+    LocalFile {
+        path: PathBuf,
+        content_type: String,
+        created: Instant,
+    },
 }
 
 impl ProxyStreamTarget {
@@ -123,6 +158,7 @@ impl ProxyStreamTarget {
         match self {
             ProxyStreamTarget::Upstream { created, .. } => *created,
             ProxyStreamTarget::Buffered { created, .. } => *created,
+            ProxyStreamTarget::LocalFile { created, .. } => *created,
         }
     }
 }
@@ -166,6 +202,10 @@ fn shared_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+pub(crate) fn shared_http_client() -> &'static reqwest::Client {
+    shared_client()
 }
 
 fn http_client() -> &'static reqwest::Client {
@@ -241,7 +281,7 @@ pub async fn prewarm_audio_engines() {
     let (_, _, _, _) = tokio::join!(
         ensure_proxy_server_port(),
         get_yt_visitor_data(false),
-        get_soundcloud_client_id(),
+        crate::soundcloud::get_client_id(false),
         ensure_ytdlp_ready(),
     );
 }
@@ -347,7 +387,7 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
     Ok(port)
 }
 
-async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
+pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
     let port = ensure_proxy_server_port().await.ok()?;
     let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
     let key = format!("s{id}");
@@ -369,7 +409,7 @@ async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
 }
 
-async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
+pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
     if data.is_empty() {
         return None;
     }
@@ -403,6 +443,139 @@ async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<S
         );
     }
     Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+pub async fn register_file_stream(path: PathBuf, content_type: &str) -> Result<String, String> {
+    let port = ensure_proxy_server_port().await?;
+    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
+    let key = format!("f{id}");
+    {
+        let mut map = proxy_stream_map().write().await;
+        if map.len() > 250 {
+            let cutoff = Duration::from_secs(90 * 60);
+            map.retain(|_, v| v.created().elapsed() < cutoff);
+        }
+        map.insert(
+            key.clone(),
+            ProxyStreamTarget::LocalFile {
+                path,
+                content_type: content_type.to_string(),
+                created: Instant::now(),
+            },
+        );
+    }
+    Ok(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+async fn serve_file_to_socket(
+    mut socket: TcpStream,
+    path: PathBuf,
+    content_type: &str,
+    range_hdr: Option<String>,
+    head_only: bool,
+) {
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let Ok(meta) = file.metadata().await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let total = meta.len();
+    if total == 0 {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+
+    let (status_line, start, end, content_range_hdr) = if let Some(ref rh) = range_hdr {
+        let trimmed = rh.trim();
+        let spec_opt = trimmed
+            .strip_prefix("bytes=")
+            .or_else(|| trimmed.strip_prefix("BYTES="));
+        if let Some(spec) = spec_opt {
+            let first_range = spec.split(',').next().unwrap_or("").trim();
+            if let Some((s_str, e_str)) = first_range.split_once('-') {
+                let s_str = s_str.trim();
+                let e_str = e_str.trim();
+                let parsed = if s_str.is_empty() {
+                    // bytes=-SUFFIX
+                    e_str.parse::<u64>().ok().filter(|&suf| suf > 0).map(|suf| {
+                        let start = total.saturating_sub(suf);
+                        (start, total - 1)
+                    })
+                } else {
+                    s_str.parse::<u64>().ok().and_then(|s| {
+                        if e_str.is_empty() {
+                            Some((s, total - 1))
+                        } else {
+                            e_str.parse::<u64>().ok().map(|e| (s, e.min(total - 1)))
+                        }
+                    })
+                };
+                match parsed {
+                    Some((s, e)) if s < total && s <= e => (
+                        "HTTP/1.1 206 Partial Content",
+                        s,
+                        e,
+                        Some(format!("Content-Range: bytes {s}-{e}/{total}\r\n")),
+                    ),
+                    _ => {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                }
+            } else {
+                ("HTTP/1.1 200 OK", 0, total - 1, None)
+            }
+        } else {
+            ("HTTP/1.1 200 OK", 0, total - 1, None)
+        }
+    } else {
+        ("HTTP/1.1 200 OK", 0, total - 1, None)
+    };
+
+    let len = end - start + 1;
+    let mut header = format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
+    );
+    if let Some(cr) = content_range_hdr {
+        header.push_str(&cr);
+    }
+    header.push_str("Connection: close\r\n\r\n");
+
+    if socket.write_all(header.as_bytes()).await.is_err() || head_only {
+        return;
+    }
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return;
+    }
+
+    let mut buf = vec![0u8; 65536];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..to_read]).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if socket.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 async fn serve_buffered_to_socket(
@@ -548,12 +721,37 @@ async fn handle_proxy_http(mut socket: TcpStream) {
         } => {
             serve_buffered_to_socket(socket, data, &content_type, range_hdr, head_only).await;
         }
+        ProxyStreamTarget::LocalFile {
+            path, content_type, ..
+        } => {
+            serve_file_to_socket(socket, path, &content_type, range_hdr, head_only).await;
+        }
+    }
+}
+
+fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
+    if let Some(ct) = raw {
+        let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base.starts_with("audio/") && !base.contains("mpegurl") {
+            return base;
+        }
+    }
+    let u = url.to_ascii_lowercase();
+    if u.contains(".mp3") || u.contains("mpeg") || u.contains("sndcdn.com") {
+        "audio/mpeg".to_string()
+    } else if u.contains(".webm") || u.contains("mime=audio%2fwebm") {
+        "audio/webm".to_string()
+    } else if u.contains(".ogg") || u.contains(".opus") {
+        "audio/ogg".to_string()
+    } else {
+        "audio/mp4".to_string()
     }
 }
 
 /// Проксирует поток с поддержкой `Range` (перемотка) и CORS.
-/// Для `googlevideo.com`, если открытый запрос без верхней границы (`bytes=0-`) получил 403,
-/// автоматически повторяет с ограниченным чанком `bytes={start}-{start+499999}` (`206 Partial Content`).
+/// Корректно нормализует `Content-Type` (`audio/mp4` / `audio/mpeg`), отдаёт `206 Partial Content` / `200 OK`,
+/// `Accept-Ranges: bytes`, `Content-Length`, `Content-Range`, повторяет транзиентные обрывы 5xx/сети и
+/// автоматически переключается на ограниченный 1 МБ чанк при `403` на открытом `Range`.
 async fn stream_upstream_to_socket(
     mut socket: TcpStream,
     audio_url: &str,
@@ -561,42 +759,84 @@ async fn stream_upstream_to_socket(
     range_hdr: Option<String>,
     head_only: bool,
 ) {
-    let mut req = if head_only {
-        stream_client().head(audio_url).header(USER_AGENT, ua)
-    } else {
-        stream_client().get(audio_url).header(USER_AGENT, ua)
+    let send_once = |range_opt: Option<String>| async move {
+        let mut req = if head_only {
+            stream_client().head(audio_url).header(USER_AGENT, ua)
+        } else {
+            stream_client().get(audio_url).header(USER_AGENT, ua)
+        };
+        if let Some(ref r) = range_opt {
+            req = req.header(RANGE, r);
+        }
+        tokio::time::timeout(Duration::from_secs(12), req.send()).await
     };
-    if let Some(ref r) = range_hdr {
-        req = req.header(RANGE, r);
-    }
 
-    let mut resp = match req.send().await {
-        Ok(r) => r,
-        Err(_) => {
-            let _ = socket
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-            return;
+    let mut resp = match send_once(range_hdr.clone()).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            // Однократный быстрый ретрай при транзиентном обрыве TCP/TLS (например при перемотке)
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            match send_once(range_hdr.clone()).await {
+                Ok(Ok(r2)) => r2,
+                _ => {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+            }
         }
     };
 
-    // Если googlevideo вернул 403 на открытый Range (например `bytes=0-` или без Range) — пробуем ограниченный чанк 500 КБ
-    if resp.status().as_u16() == 403 && !head_only && audio_url.contains("googlevideo.com") {
+    if resp.status().is_server_error() {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(Ok(r2)) = send_once(range_hdr.clone()).await {
+            resp = r2;
+        }
+    }
+
+    // Если CDN (в т.ч. googlevideo) вернул 403 на открытый Range (`bytes=0-` или без Range) —
+    // пробуем ограниченный чанк 1 МБ (`206 Partial Content`), а для начала трека — чистый запрос без Range.
+    if resp.status().as_u16() == 403 && !head_only {
         let start_byte: u64 = range_hdr
             .as_deref()
-            .and_then(|r| r.strip_prefix("bytes="))
+            .and_then(|r| r.trim().strip_prefix("bytes="))
             .and_then(|r| r.split('-').next())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        let bounded = format!("bytes={start_byte}-{}", start_byte + 499_999);
-        if let Ok(r2) = stream_client()
-            .get(audio_url)
-            .header(USER_AGENT, ua)
-            .header(RANGE, &bounded)
-            .send()
-            .await
-        {
-            resp = r2;
+        let bounded = format!("bytes={start_byte}-{}", start_byte + 1_048_575);
+        if let Ok(Ok(r2)) = send_once(Some(bounded)).await {
+            if r2.status().is_success() || r2.status().as_u16() == 206 {
+                resp = r2;
+            } else if start_byte == 0 {
+                if let Ok(Ok(r3)) = send_once(None).await {
+                    resp = r3;
+                }
+            }
+        }
+    }
+
+    // 416 Range Not Satisfiable при перемотке -> корректно отдаём 416 или пробуем без Range если start == 0
+    if resp.status().as_u16() == 416 {
+        let is_zero = range_hdr
+            .as_deref()
+            .map(|r| r.trim().starts_with("bytes=0-"))
+            .unwrap_or(false);
+        if is_zero {
+            if let Ok(Ok(r2)) = send_once(None).await {
+                resp = r2;
+            }
+        } else {
+            let cr = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("bytes */*");
+            let resp_416 = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: {cr}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp_416.as_bytes()).await;
+            return;
         }
     }
 
@@ -613,13 +853,12 @@ async fn stream_upstream_to_socket(
     } else {
         "HTTP/1.1 200 OK"
     };
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("audio/mp4");
+    let content_type = normalize_audio_content_type(
+        resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        audio_url,
+    );
     let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
     );
     if let Some(cl) = resp
         .headers()
@@ -646,10 +885,11 @@ async fn stream_upstream_to_socket(
             break;
         }
     }
+    let _ = socket.flush().await;
 }
 
 /// Быстрая валидация прямой ссылки: `Range: bytes=0-1` (таймаут 2с), отбрасывает 403/404/5xx.
-async fn validate_stream_url(url: &str, ua: &str) -> bool {
+pub(crate) async fn validate_stream_url(url: &str, ua: &str) -> bool {
     let req = stream_client()
         .get(url)
         .header(USER_AGENT, ua)
@@ -740,6 +980,10 @@ fn extract_tokens(s: &str) -> Vec<String> {
         }
     }
     out
+}
+
+pub(crate) fn translit_ru_to_lat_pub(s: &str) -> String {
+    translit_ru_to_lat(s)
 }
 
 fn translit_ru_to_lat(s: &str) -> String {
@@ -1215,170 +1459,6 @@ async fn resolve_from_jiosaavn(
 // ИСТОЧНИК 2: SOUNDCLOUD API (160kbps НЕЗАШИФРОВАННЫЙ AAC fMP4 / PROGRESSIVE)
 // ============================================================================
 
-fn sc_client_id_cache() -> &'static RwLock<Option<(String, Instant)>> {
-    static CACHE: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(None))
-}
-
-async fn get_soundcloud_client_id() -> Option<String> {
-    if let Some((cid, ts)) = sc_client_id_cache().read().await.clone() {
-        if ts.elapsed() < Duration::from_secs(6 * 3600) {
-            return Some(cid);
-        }
-    }
-
-    let html = tokio::time::timeout(
-        Duration::from_secs(4),
-        http_client().get("https://soundcloud.com").send(),
-    )
-    .await
-    .ok()?
-    .ok()?
-    .text()
-    .await
-    .ok()?;
-
-    static RE_JS: OnceLock<Regex> = OnceLock::new();
-    static RE_CID: OnceLock<Regex> = OnceLock::new();
-    let re_js = RE_JS
-        .get_or_init(|| Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[0-9a-zA-Z\-]+\.js"#).unwrap());
-    let re_cid = RE_CID.get_or_init(|| Regex::new(r#"client_id:"([a-zA-Z0-9]{20,40})""#).unwrap());
-
-    let mut urls: Vec<String> = re_js.find_iter(&html).map(|m| m.as_str().to_string()).collect();
-    urls.dedup();
-    // Последние бандлы SoundCloud содержат client_id
-    for js_url in urls.into_iter().rev().take(6) {
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(3), http_client().get(&js_url).send()).await
-        {
-            if let Ok(js) = resp.text().await {
-                if let Some(cap) = re_cid.captures(&js) {
-                    let cid = cap[1].to_string();
-                    *sc_client_id_cache().write().await = Some((cid.clone(), Instant::now()));
-                    eprintln!("[SpotiRust][SoundCloud] extracted client_id={cid}");
-                    return Some(cid);
-                }
-            }
-        }
-    }
-    None
-}
-
-async fn download_soundcloud_hls_fmp4(m3u8_url: &str) -> Option<(Vec<u8>, &'static str)> {
-    let m3u8_bytes = tokio::time::timeout(
-        Duration::from_secs(5),
-        stream_client()
-            .get(m3u8_url)
-            .header(USER_AGENT, WEB_UA)
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()?
-    .bytes()
-    .await
-    .ok()?;
-
-    let txt = String::from_utf8_lossy(&m3u8_bytes);
-    // Отбрасываем DRM / SAMPLE-AES зашифрованные потоки
-    if txt.contains("#EXT-X-KEY") {
-        return None;
-    }
-
-    static RE_MAP: OnceLock<Regex> = OnceLock::new();
-    let re_map = RE_MAP.get_or_init(|| Regex::new(r#"#EXT-X-MAP:URI="([^"]+)""#).unwrap());
-    let init_url = re_map.captures(&txt).map(|c| c[1].to_string());
-    let seg_urls: Vec<String> = txt
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("http"))
-        .map(ToString::to_string)
-        .collect();
-    if seg_urls.is_empty() || seg_urls.len() > 140 {
-        return None;
-    }
-
-    let mut all_urls: Vec<String> = Vec::with_capacity(seg_urls.len() + 1);
-    let content_type = if let Some(iu) = init_url {
-        all_urls.push(iu);
-        "audio/mp4"
-    } else {
-        "audio/mpeg"
-    };
-    all_urls.extend(seg_urls);
-
-    let total_parts = all_urls.len();
-    let mut parts: Vec<Option<Vec<u8>>> = vec![None; total_parts];
-    let mut queue = all_urls.into_iter().enumerate();
-    let mut set = JoinSet::new();
-
-    for _ in 0..10 {
-        if let Some((idx, url)) = queue.next() {
-            set.spawn(async move {
-                let bytes = tokio::time::timeout(
-                    Duration::from_secs(6),
-                    stream_client().get(&url).header(USER_AGENT, WEB_UA).send(),
-                )
-                .await
-                .ok()?
-                .ok()?
-                .error_for_status()
-                .ok()?
-                .bytes()
-                .await
-                .ok()?;
-                Some((idx, bytes.to_vec()))
-            });
-        }
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-    while tokio::time::Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(rem, set.join_next()).await {
-            Ok(Some(Ok(Some((idx, bytes))))) => {
-                parts[idx] = Some(bytes);
-                if let Some((nidx, nurl)) = queue.next() {
-                    set.spawn(async move {
-                        let bytes = tokio::time::timeout(
-                            Duration::from_secs(6),
-                            stream_client().get(&nurl).header(USER_AGENT, WEB_UA).send(),
-                        )
-                        .await
-                        .ok()?
-                        .ok()?
-                        .error_for_status()
-                        .ok()?
-                        .bytes()
-                        .await
-                        .ok()?;
-                        Some((nidx, bytes.to_vec()))
-                    });
-                }
-            }
-            Ok(Some(_)) => {
-                set.abort_all();
-                return None;
-            }
-            Ok(None) => break,
-            Err(_) => {
-                set.abort_all();
-                return None;
-            }
-        }
-    }
-
-    let mut stitched = Vec::new();
-    for p in parts {
-        let bytes = p?;
-        stitched.extend_from_slice(&bytes);
-    }
-    if stitched.len() < 16_384 {
-        return None;
-    }
-    Some((stitched, content_type))
-}
-
 #[derive(Clone, Debug)]
 struct ScResolved {
     proxy_url: String,
@@ -1394,153 +1474,64 @@ async fn resolve_from_soundcloud(
     title: &str,
     expected_duration_sec: u64,
 ) -> Option<ScResolved> {
-    let cid = get_soundcloud_client_id().await?;
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
     let q = format!("{primary_artist} {clean_title}");
-    let url = format!(
-        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=10",
-        urlencoding::encode(&q),
-        cid
-    );
+    let items = crate::soundcloud::search_tracks(&q, 12).await;
 
-    let resp = tokio::time::timeout(Duration::from_secs(4), http_client().get(&url).send())
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let items = json["collection"].as_array()?;
-
-    // Храним метаданные трансcode URL и track_authorization отдельно по id
-    let mut meta_by_id: HashMap<String, (String, String, bool, String)> = HashMap::new();
+    let mut by_id: HashMap<String, crate::soundcloud::ScTrack> = HashMap::new();
     let mut cands = Vec::new();
-
     for item in items {
-        let dur_ms = item["duration"].as_u64().unwrap_or(0);
-        let dur_sec = dur_ms / 1000;
-        if dur_sec < 45 {
+        let dur_sec = item.duration_ms / 1000;
+        if dur_sec > 0 && dur_sec < 45 {
             continue;
         }
-        if expected_duration_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 18 {
+        if expected_duration_sec > 0 && dur_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 20 {
             continue;
         }
-        let Some(transcodings) = item["media"]["transcodings"].as_array() else {
-            continue;
-        };
-        // Берём ТОЛЬКО незашифрованные потоки (protocol == "progressive" или "hls", snipped == false)
-        let chosen_tc = transcodings
-            .iter()
-            .find(|tc| {
-                tc["format"]["protocol"].as_str() == Some("progressive")
-                    && tc["snipped"].as_bool() != Some(true)
-            })
-            .or_else(|| {
-                transcodings.iter().find(|tc| {
-                    tc["format"]["protocol"].as_str() == Some("hls")
-                        && tc["format"]["mime_type"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .starts_with("audio/mp4")
-                        && tc["snipped"].as_bool() != Some(true)
-                })
-            })
-            .or_else(|| {
-                transcodings.iter().find(|tc| {
-                    tc["format"]["protocol"].as_str() == Some("hls")
-                        && tc["snipped"].as_bool() != Some(true)
-                })
-            });
-        let Some(tc) = chosen_tc else {
-            continue;
-        };
-        let Some(tc_url) = tc["url"].as_str() else {
-            continue;
-        };
-        let is_progressive = tc["format"]["protocol"].as_str() == Some("progressive");
-        let preset = tc["preset"].as_str().unwrap_or("aac_160k").to_string();
-        let ta = item["track_authorization"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let sc_id = item["id"].as_u64().map(|n| n.to_string()).unwrap_or_default();
-        if sc_id.is_empty() {
-            continue;
-        }
-        let sc_title = item["title"].as_str().unwrap_or_default().to_string();
-        let sc_user = item["user"]["username"].as_str().unwrap_or_default().to_string();
-        meta_by_id.insert(sc_id.clone(), (tc_url.to_string(), ta, is_progressive, preset.clone()));
+        let id = item.id.clone();
         cands.push(MatchCandidate {
-            id: sc_id,
-            title: sc_title,
-            artist_or_channel: sc_user,
-            duration_sec: Some(dur_sec),
+            id: id.clone(),
+            title: item.title.clone(),
+            artist_or_channel: item.artist.clone(),
+            duration_sec: (dur_sec > 0).then_some(dur_sec),
             is_ytm_song: false,
             direct_url: None,
             user_agent: WEB_UA.to_string(),
-            quality_tag: preset,
+            quality_tag: item.preset.clone(),
         });
+        by_id.insert(id, item);
     }
 
-    let (accepted, _) = evaluate_and_rank(cands, expected_duration_sec, artist, title, 180);
+    let (accepted, _) = evaluate_and_rank(cands, expected_duration_sec, artist, title, 150);
     for (cand, sc) in accepted.into_iter().take(2) {
-        let Some((tc_url, ta, is_progressive, preset)) = meta_by_id.get(&cand.id).cloned() else {
+        let Some(sc_track) = by_id.get(&cand.id) else {
             continue;
         };
-        let mut resolve_url = format!("{tc_url}?client_id={cid}");
-        if !ta.is_empty() {
-            resolve_url.push_str(&format!("&track_authorization={}", urlencoding::encode(&ta)));
+        if let Some(proxy_url) = crate::soundcloud::resolve_track_proxy_url(sc_track).await {
+            return Some(ScResolved {
+                proxy_url,
+                id: cand.id,
+                title: cand.title,
+                artist: cand.artist_or_channel,
+                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                score: sc,
+            });
         }
-        let Ok(Ok(r)) =
-            tokio::time::timeout(Duration::from_secs(4), http_client().get(&resolve_url).send())
-                .await
-        else {
-            continue;
-        };
-        if !r.status().is_success() {
-            continue;
-        }
-        let Ok(j) = r.json::<serde_json::Value>().await else {
-            continue;
-        };
-        let Some(media_url) = j["url"].as_str() else {
-            continue;
-        };
+    }
 
-        if is_progressive {
-            if validate_stream_url(media_url, WEB_UA).await {
-                if let Some(proxy_url) =
-                    register_proxy_stream(media_url.to_string(), WEB_UA.to_string()).await
-                {
-                    return Some(ScResolved {
-                        proxy_url,
-                        id: cand.id,
-                        title: cand.title,
-                        artist: cand.artist_or_channel,
-                        duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                        score: sc,
-                    });
-                }
-            }
-        } else if let Some((stitched, ct)) = download_soundcloud_hls_fmp4(media_url).await {
-            let kb = stitched.len() / 1024;
-            if let Some(proxy_url) = register_buffered_stream(stitched, ct).await {
-                eprintln!(
-                    "[SpotiRust][SoundCloud] BUFFERED fMP4 {kb}KB ({preset}, {ct}) for \"{} - {}\"",
-                    cand.artist_or_channel, cand.title
-                );
-                return Some(ScResolved {
-                    proxy_url,
-                    id: cand.id,
-                    title: cand.title,
-                    artist: cand.artist_or_channel,
-                    duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                    score: sc,
-                });
-            }
-        }
+    // Последний резерв на Windows: yt-dlp scsearch1
+    if let Some(proxy_url) =
+        crate::soundcloud::resolve_via_ytdlp_scsearch(&primary_artist, &clean_title).await
+    {
+        return Some(ScResolved {
+            proxy_url,
+            id: format!("scsearch:{primary_artist}:{clean_title}"),
+            title: clean_title,
+            artist: primary_artist,
+            duration_sec: expected_duration_sec,
+            score: 160,
+        });
     }
     None
 }
@@ -2413,6 +2404,1244 @@ async fn race_youtube_visionos_fast(
 }
 
 // ============================================================================
+// ОФЛАЙН-КЭШ АУДИО НА ДИСКЕ (`cache/audio/{safe_id}.m4a`, LRU, 1-CLICK DOWNLOAD)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioCacheStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+fn audio_cache_dir() -> PathBuf {
+    crate::auth::app_data_dir().join("cache").join("audio")
+}
+
+fn sanitize_cache_id(track_id: &str) -> String {
+    let clean: String = track_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if !clean.is_empty() {
+        return clean;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(track_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for b in digest.iter().take(12) {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("h_{hex}")
+}
+
+/// Нормализованный ключ трека с префиксом провайдера (`sp:{id}` / `ym:{id}`) для
+/// `track_overrides.json` и дискового кэша совпадений.
+pub fn provider_track_key(track_id: &str) -> String {
+    let t = track_id.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = t.strip_prefix("ym:") {
+        format!("ym:{}", rest.trim())
+    } else if let Some(rest) = t.strip_prefix("sp:") {
+        format!("sp:{}", rest.trim())
+    } else if t.starts_with("sc:") || t.starts_with("yt:") || t.starts_with("dz:") {
+        t.to_string()
+    } else {
+        format!("sp:{t}")
+    }
+}
+
+/// Имя файла аудиокэша с префиксом провайдера (`sp_{id}` / `ym_{id}`), чтобы
+/// треки Spotify и Яндекс Музыки никогда не перезаписывали друг друга в `cache/audio/`.
+pub fn cached_audio_stem(track_id: &str) -> String {
+    let t = track_id.trim();
+    if let Some(rest) = t.strip_prefix("ym:") {
+        format!("ym_{}", sanitize_cache_id(rest))
+    } else if let Some(rest) = t.strip_prefix("sp:") {
+        format!("sp_{}", sanitize_cache_id(rest))
+    } else if let Some(rest) = t.strip_prefix("sc:") {
+        format!("sc_{}", sanitize_cache_id(rest))
+    } else if let Some(rest) = t.strip_prefix("yt:") {
+        format!("yt_{}", sanitize_cache_id(rest))
+    } else if let Some(rest) = t.strip_prefix("dz:") {
+        format!("dz_{}", sanitize_cache_id(rest))
+    } else {
+        format!("sp_{}", sanitize_cache_id(t))
+    }
+}
+
+pub fn cached_audio_path(track_id: &str) -> PathBuf {
+    let stem = cached_audio_stem(track_id);
+    audio_cache_dir().join(format!("{stem}.m4a"))
+}
+
+fn legacy_cached_audio_path(track_id: &str) -> Option<PathBuf> {
+    let t = track_id.trim();
+    if t.is_empty() || t.starts_with("ym:") || t.starts_with("sp:") {
+        return None;
+    }
+    let safe = sanitize_cache_id(t);
+    Some(audio_cache_dir().join(format!("{safe}.m4a")))
+}
+
+fn touch_file_mtime(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+fn existing_cached_audio_path(track_id: &str) -> Option<PathBuf> {
+    let path = cached_audio_path(track_id);
+    if std::fs::metadata(&path)
+        .map(|m| m.is_file() && m.len() > MIN_CACHED_AUDIO_BYTES)
+        .unwrap_or(false)
+    {
+        return Some(path);
+    }
+    if let Some(leg) = legacy_cached_audio_path(track_id) {
+        if std::fs::metadata(&leg)
+            .map(|m| m.is_file() && m.len() > MIN_CACHED_AUDIO_BYTES)
+            .unwrap_or(false)
+        {
+            return Some(leg);
+        }
+    }
+    None
+}
+
+pub fn is_track_cached(track_id: &str) -> bool {
+    if track_id.trim().is_empty() {
+        return false;
+    }
+    existing_cached_audio_path(track_id).is_some()
+}
+
+pub fn list_cached_track_ids() -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let dir = audio_cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return ids;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+            continue;
+        }
+        let ok_size = entry
+            .metadata()
+            .map(|m| m.is_file() && m.len() > MIN_CACHED_AUDIO_BYTES)
+            .unwrap_or(false);
+        if !ok_size {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if !stem.is_empty() {
+                if let Some(raw) = stem.strip_prefix("ym_") {
+                    ids.insert(format!("ym:{raw}"));
+                } else if let Some(raw) = stem.strip_prefix("sp_") {
+                    ids.insert(raw.to_string());
+                    ids.insert(format!("sp:{raw}"));
+                } else if let Some(raw) = stem.strip_prefix("sc_") {
+                    ids.insert(format!("sc:{raw}"));
+                } else if let Some(raw) = stem.strip_prefix("yt_") {
+                    ids.insert(format!("yt:{raw}"));
+                } else if let Some(raw) = stem.strip_prefix("dz_") {
+                    ids.insert(format!("dz:{raw}"));
+                } else {
+                    ids.insert(stem.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub fn get_cache_stats(limit_mb: u64) -> AudioCacheStats {
+    let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+    let dir = audio_cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return AudioCacheStats {
+            file_count: 0,
+            total_bytes: 0,
+            limit_bytes,
+        };
+    };
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() && meta.len() > MIN_CACHED_AUDIO_BYTES {
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    AudioCacheStats {
+        file_count,
+        total_bytes,
+        limit_bytes,
+    }
+}
+
+pub fn clear_audio_cache() -> Result<(), String> {
+    let dir = audio_cache_dir();
+    if !dir.exists() {
+        return Ok(());
+    }
+    let rd = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Не удалось открыть папку аудиокэша: {e}"))?;
+    let mut first_err: Option<String> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            if ext == "m4a" || ext == "tmp" {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    if first_err.is_none() {
+                        first_err = Some(format!("Не удалось удалить {}: {e}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut map) = proxy_stream_map().try_write() {
+        map.retain(|_, v| !matches!(v, ProxyStreamTarget::LocalFile { .. }));
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub fn enforce_cache_lru(limit_mb: u64) {
+    let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+    let dir = audio_cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                entries.push((path, len, mtime));
+            }
+        }
+    }
+    if total_bytes <= limit_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in entries {
+        if total_bytes <= limit_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn local_proxy_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn cache_inflight() -> &'static std::sync::Mutex<HashSet<String>> {
+    static INFLIGHT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+struct CacheInflightGuard(String);
+
+impl Drop for CacheInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = cache_inflight().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.trim().rsplit_once('/')?;
+    if total_str.trim() == "*" {
+        return None;
+    }
+    total_str.trim().parse::<u64>().ok()
+}
+
+async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<PathBuf, String> {
+    let dir = audio_cache_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Не удалось создать папку кэша: {e}"))?;
+    let target = dir.join(format!("{safe_id}.m4a"));
+    let tmp = dir.join(format!("{safe_id}.m4a.tmp"));
+
+    let client = if stream_url.starts_with("http://127.0.0.1:")
+        || stream_url.starts_with("http://localhost:")
+    {
+        local_proxy_client()
+    } else {
+        stream_client()
+    };
+
+    let result: Result<u64, String> = async {
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| format!("Не удалось создать временный файл кэша: {e}"))?;
+
+        let mut resp = tokio::time::timeout(Duration::from_secs(15), client.get(stream_url).send())
+            .await
+            .map_err(|_| "Таймаут загрузки аудиопотока".to_string())?
+            .map_err(|e| format!("Ошибка загрузки аудиопотока: {e}"))?;
+
+        let status = resp.status().as_u16();
+        if status != 200 && status != 206 {
+            return Err(format!("Сервер вернул HTTP {status} при кэшировании аудио"));
+        }
+
+        let expected_total = if status == 206 {
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            resp.content_length()
+        };
+
+        if let Some(exp) = expected_total {
+            if exp > MAX_CACHE_DOWNLOAD_BYTES {
+                return Err("Аудиофайл слишком большой для кэширования".to_string());
+            }
+        }
+
+        let mut written: u64 = 0;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    written = written.saturating_add(chunk.len() as u64);
+                    if written > MAX_CACHE_DOWNLOAD_BYTES {
+                        return Err("Превышен максимальный размер файла кэша".to_string());
+                    }
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| format!("Ошибка записи в кэш: {e}"))?;
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(format!("Ошибка чтения аудиопотока: {e}")),
+                Err(_) => return Err("Таймаут чтения чанка аудиопотока".to_string()),
+            }
+        }
+
+        if status == 206 {
+            if let Some(total) = expected_total {
+                let mut iterations = 0usize;
+                while written < total {
+                    iterations += 1;
+                    if iterations > 600 {
+                        return Err("Слишком много Range-запросов при кэшировании".to_string());
+                    }
+                    let range_end = written.saturating_add(499_999).min(total - 1);
+                    let range_val = format!("bytes={written}-{range_end}");
+                    let mut r2 = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        client.get(stream_url).header(RANGE, &range_val).send(),
+                    )
+                    .await
+                    .map_err(|_| "Таймаут Range-запроса при кэшировании".to_string())?
+                    .map_err(|e| format!("Ошибка Range-запроса при кэшировании: {e}"))?;
+
+                    let sc2 = r2.status().as_u16();
+                    if sc2 != 206 {
+                        return Err(format!("HTTP {sc2} на Range {range_val}"));
+                    }
+                    let mut seg_written: u64 = 0;
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(20), r2.chunk()).await {
+                            Ok(Ok(Some(chunk))) => {
+                                seg_written = seg_written.saturating_add(chunk.len() as u64);
+                                written = written.saturating_add(chunk.len() as u64);
+                                if written > MAX_CACHE_DOWNLOAD_BYTES {
+                                    return Err("Превышен максимальный размер файла кэша".to_string());
+                                }
+                                file.write_all(&chunk)
+                                    .await
+                                    .map_err(|e| format!("Ошибка записи в кэш: {e}"))?;
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => return Err(format!("Ошибка чтения Range-чанка: {e}")),
+                            Err(_) => return Err("Таймаут чтения Range-чанка".to_string()),
+                        }
+                    }
+                    if seg_written == 0 {
+                        return Err("Пустой Range-ответ при докачке кэша".to_string());
+                    }
+                }
+            }
+        } else if let Some(exp) = expected_total {
+            if exp > 0 && written < exp {
+                return Err(format!(
+                    "Неполная загрузка аудио: получено {written} из {exp} байт"
+                ));
+            }
+        }
+
+        file.flush()
+            .await
+            .map_err(|e| format!("Ошибка сохранения файла кэша: {e}"))?;
+        drop(file);
+
+        if written <= MIN_CACHED_AUDIO_BYTES {
+            return Err(format!(
+                "Слишком маленький аудиофайл ({written} байт), кэширование отменено"
+            ));
+        }
+
+        Ok(written)
+    }
+    .await;
+
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+
+    if target.exists() {
+        let _ = tokio::fs::remove_file(&target).await;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("Не удалось переместить файл кэша: {e}"));
+    }
+
+    Ok(target)
+}
+
+pub async fn download_track_to_cache(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+    limit_mb: u64,
+) -> Result<PathBuf, String> {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
+        return Err("Пустой идентификатор трека для кэширования".to_string());
+    }
+    let path = cached_audio_path(clean_id);
+    if is_track_cached(clean_id) {
+        touch_file_mtime(&path);
+        return Ok(path);
+    }
+
+    let safe_id = sanitize_cache_id(clean_id);
+    let mut acquired = false;
+    for _ in 0..100 {
+        let inserted = cache_inflight()
+            .lock()
+            .map(|mut set| set.insert(safe_id.clone()))
+            .unwrap_or(false);
+        if inserted {
+            acquired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if is_track_cached(clean_id) {
+            touch_file_mtime(&path);
+            return Ok(path);
+        }
+    }
+    if !acquired {
+        return Err("Трек уже скачивается, попробуй через пару секунд".to_string());
+    }
+    let _guard = CacheInflightGuard(safe_id.clone());
+
+    if is_track_cached(clean_id) {
+        touch_file_mtime(&path);
+        return Ok(path);
+    }
+
+    let sourced = resolve_audio_url(clean_id, artist, title, duration_ms).await?;
+    if is_track_cached(clean_id) {
+        touch_file_mtime(&path);
+        return Ok(path);
+    }
+
+    let saved = download_url_to_cache_file(&safe_id, &sourced.stream_url).await?;
+    if limit_mb > 0 {
+        enforce_cache_lru(limit_mb);
+    }
+    Ok(saved)
+}
+
+pub fn spawn_background_cache(track_id: String, stream_url: String, limit_mb: u64) {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() || limit_mb == 0 || stream_url.trim().is_empty() {
+        return;
+    }
+    if is_track_cached(clean_id) {
+        return;
+    }
+    let safe_id = sanitize_cache_id(clean_id);
+    {
+        let Ok(mut set) = cache_inflight().lock() else {
+            return;
+        };
+        if !set.insert(safe_id.clone()) {
+            return;
+        }
+    }
+    let guard = CacheInflightGuard(safe_id.clone());
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        drop(guard);
+        return;
+    };
+    handle.spawn(async move {
+        let _guard = guard;
+        if is_track_cached(&track_id) {
+            return;
+        }
+        match download_url_to_cache_file(&safe_id, &stream_url).await {
+            Ok(path) => {
+                let kb = std::fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0);
+                eprintln!("[AUDIO][cache] cached {safe_id} ({kb} KB)");
+                enforce_cache_lru(limit_mb);
+            }
+            Err(e) => {
+                eprintln!("[AUDIO][cache] background cache failed for {safe_id}: {e}");
+            }
+        }
+    });
+}
+
+// ============================================================================
+// РУЧНОЙ ВЫБОР ИСТОЧНИКА И `track_overrides.json`
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TrackSourceOverride {
+    pub track_id: String,
+    pub provider: AudioProvider,
+    pub matched_id: String,
+    pub matched_title: String,
+    pub matched_artist: String,
+    pub direct_url: Option<String>,
+    pub duration_sec: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AudioCandidate {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub channel: String,
+    pub provider: AudioProvider,
+    pub duration_sec: u64,
+    pub bitrate_kbps: u32,
+    pub score: i32,
+    pub stream_url_hint: Option<String>,
+}
+
+fn track_overrides_path() -> PathBuf {
+    crate::auth::app_data_dir().join("track_overrides.json")
+}
+
+fn track_overrides_mem() -> &'static std::sync::RwLock<Option<HashMap<String, TrackSourceOverride>>>
+{
+    static CACHE: OnceLock<std::sync::RwLock<Option<HashMap<String, TrackSourceOverride>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn load_track_overrides_map() -> HashMap<String, TrackSourceOverride> {
+    if let Ok(guard) = track_overrides_mem().read() {
+        if let Some(ref map) = *guard {
+            return map.clone();
+        }
+    }
+    let loaded = std::fs::read_to_string(track_overrides_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, TrackSourceOverride>>(&s).ok())
+        .unwrap_or_default();
+    if let Ok(mut guard) = track_overrides_mem().write() {
+        *guard = Some(loaded.clone());
+    }
+    loaded
+}
+
+fn persist_track_overrides_map(map: &HashMap<String, TrackSourceOverride>) -> Result<(), String> {
+    let path = track_overrides_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку данных: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(map)
+        .map_err(|e| format!("Ошибка сериализации track_overrides.json: {e}"))?;
+    std::fs::write(&path, json)
+        .map_err(|e| format!("Ошибка записи track_overrides.json: {e}"))?;
+    if let Ok(mut guard) = track_overrides_mem().write() {
+        *guard = Some(map.clone());
+    }
+    Ok(())
+}
+
+pub async fn search_unreleased_youtube(query: &str, limit: usize) -> Vec<crate::spotify::Track> {
+    let cands = search_youtube_candidates(query).await;
+    let mut out = Vec::new();
+    for c in cands {
+        if out.len() >= limit {
+            break;
+        }
+        if c.id.len() != 11 {
+            continue;
+        }
+        let Some(dur_s) = c.duration_sec else {
+            continue;
+        };
+        if dur_s < 40 || dur_s > 720 {
+            continue;
+        }
+        let title_lc = c.title.to_lowercase();
+        if title_lc.contains("reaction")
+            || title_lc.contains("реакция")
+            || title_lc.contains("interview")
+            || title_lc.contains("интервью")
+            || title_lc.contains("type beat")
+            || title_lc.contains("karaoke")
+        {
+            continue;
+        }
+        out.push(crate::spotify::Track {
+            id: format!("yt_unrel:{}", c.id),
+            title: c.title,
+            artist: if c.artist_or_channel.is_empty() {
+                "YouTube".to_string()
+            } else {
+                c.artist_or_channel
+            },
+            artist_id: String::new(),
+            album_id: String::new(),
+            album_name: "YouTube • Анрелиз".to_string(),
+            cover_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", c.id),
+            duration_ms: dur_s * 1000,
+        });
+    }
+    out
+}
+
+fn evict_track_caches_sync(track_id: &str) {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
+        return;
+    }
+    let mem_key = format!("track_id:{clean_id}");
+
+    // 1. Удаляем из memory_cache()
+    let mut evicted_mem = false;
+    for _ in 0..8 {
+        if let Ok(mut guard) = memory_cache().try_write() {
+            guard.remove(&mem_key);
+            evicted_mem = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if !evicted_mem {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let k = mem_key;
+            handle.spawn(async move {
+                memory_cache().write().await.remove(&k);
+            });
+        }
+    }
+
+    // 2. Удаляем из disk_cache_mem() и match_cache.json
+    let mut evicted_disk_mem = false;
+    for _ in 0..8 {
+        if let Ok(mut guard) = disk_cache_mem().try_write() {
+            if let Some(map) = guard.as_mut() {
+                map.remove(clean_id);
+            }
+            evicted_disk_mem = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if !evicted_disk_mem {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cid = clean_id.to_string();
+            handle.spawn(async move {
+                if let Some(map) = disk_cache_mem().write().await.as_mut() {
+                    map.remove(&cid);
+                }
+            });
+        }
+    }
+    if let Some(path) = disk_cache_path() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(mut map) = serde_json::from_str::<HashMap<String, DiskMatchEntry>>(&raw) {
+                if map.remove(clean_id).is_some() {
+                    if let Ok(json) = serde_json::to_string(&map) {
+                        let _ = std::fs::write(&path, json);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Удаляем офлайн-файл cache/audio/{safe_id}.m4a (и временный .tmp)
+    let audio_path = cached_audio_path(clean_id);
+    if audio_path.exists() {
+        let _ = std::fs::remove_file(&audio_path);
+    }
+    let tmp_path = audio_cache_dir().join(format!("{}.m4a.tmp", sanitize_cache_id(clean_id)));
+    if tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    if let Ok(mut pmap) = proxy_stream_map().try_write() {
+        pmap.retain(|_, v| match v {
+            ProxyStreamTarget::LocalFile { path, .. } => path != &audio_path,
+            _ => true,
+        });
+    }
+}
+
+pub fn invalidate_track_cache(track_id: &str) {
+    evict_track_caches_sync(track_id);
+}
+
+pub fn get_track_override(track_id: &str) -> Option<TrackSourceOverride> {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+    let key = provider_track_key(clean_id);
+    let map = load_track_overrides_map();
+    map.get(&key)
+        .or_else(|| map.get(clean_id))
+        .cloned()
+}
+
+pub fn set_track_override(mut ovr: TrackSourceOverride) -> Result<(), String> {
+    let clean_id = ovr.track_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Err("Пустой track_id для переопределения источника".to_string());
+    }
+    let key = provider_track_key(&clean_id);
+    ovr.track_id = key.clone();
+    let mut map = load_track_overrides_map();
+    map.remove(&clean_id);
+    map.insert(key, ovr);
+    persist_track_overrides_map(&map)?;
+    evict_track_caches_sync(&clean_id);
+    Ok(())
+}
+
+pub fn clear_track_override(track_id: &str) -> Result<(), String> {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
+        return Ok(());
+    }
+    let key = provider_track_key(clean_id);
+    let mut map = load_track_overrides_map();
+    let removed = map.remove(&key).is_some() | map.remove(clean_id).is_some();
+    if removed {
+        persist_track_overrides_map(&map)?;
+    }
+    evict_track_caches_sync(clean_id);
+    Ok(())
+}
+
+async fn fetch_jiosaavn_raw_candidates(artist: &str, title: &str) -> Vec<MatchCandidate> {
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let q = format!("{primary_artist} {clean_title}");
+
+    let mut set = JoinSet::new();
+    for &ep in JIOSAAVN_ENDPOINTS {
+        let qs = q.clone();
+        set.spawn(async move { fetch_jiosaavn_endpoint(ep, &qs).await });
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(cands))) if !cands.is_empty() => {
+                set.abort_all();
+                return cands;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    Vec::new()
+}
+
+async fn resolve_pinned_override(
+    ovr: &TrackSourceOverride,
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Option<SourcedTrack> {
+    let dur = if ovr.duration_sec > 0 {
+        ovr.duration_sec
+    } else {
+        expected_duration_sec
+    };
+    match ovr.provider {
+        AudioProvider::JioSaavn => {
+            if let Some(ref raw_url) = ovr.direct_url {
+                if !raw_url.is_empty() && validate_stream_url(raw_url, WEB_UA).await {
+                    if let Some(proxy_url) =
+                        register_proxy_stream(raw_url.clone(), WEB_UA.to_string()).await
+                    {
+                        return Some(SourcedTrack {
+                            stream_url: proxy_url,
+                            fallback_urls: Vec::new(),
+                            provider: AudioProvider::JioSaavn.as_str().to_string(),
+                            matched_id: ovr.matched_id.clone(),
+                            matched_title: ovr.matched_title.clone(),
+                            matched_artist: ovr.matched_artist.clone(),
+                            duration_sec: dur,
+                            score: 999,
+                        });
+                    }
+                }
+            }
+            let q_artist = if ovr.matched_artist.trim().is_empty() {
+                artist
+            } else {
+                &ovr.matched_artist
+            };
+            let q_title = if ovr.matched_title.trim().is_empty() {
+                title
+            } else {
+                &ovr.matched_title
+            };
+            let jio_cands = fetch_jiosaavn_raw_candidates(q_artist, q_title).await;
+            let chosen = jio_cands
+                .iter()
+                .find(|c| c.id == ovr.matched_id && c.direct_url.is_some())
+                .cloned()
+                .or_else(|| {
+                    let (accepted, _) =
+                        evaluate_and_rank(jio_cands, dur, q_artist, q_title, 100);
+                    accepted.into_iter().next().map(|(c, _)| c)
+                });
+            if let Some(cand) = chosen {
+                if let Some(raw_url) = cand.direct_url {
+                    if let Some(proxy_url) =
+                        register_proxy_stream(raw_url, cand.user_agent).await
+                    {
+                        return Some(SourcedTrack {
+                            stream_url: proxy_url,
+                            fallback_urls: Vec::new(),
+                            provider: AudioProvider::JioSaavn.as_str().to_string(),
+                            matched_id: cand.id,
+                            matched_title: cand.title,
+                            matched_artist: cand.artist_or_channel,
+                            duration_sec: cand.duration_sec.unwrap_or(dur),
+                            score: 999,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        AudioProvider::YtDlp
+        | AudioProvider::InnerTube
+        | AudioProvider::Piped
+        | AudioProvider::Invidious => {
+            if ovr.matched_id.trim().is_empty() {
+                return None;
+            }
+            let resolved = match resolve_stream_from_visionos(&ovr.matched_id).await {
+                Some(v) => Some(v),
+                None => extract_yt_audio_stream_fallback(&ovr.matched_id).await,
+            };
+            let (raw_url, ua, prov) = resolved?;
+            let proxy_url = register_proxy_stream(raw_url, ua).await?;
+            Some(SourcedTrack {
+                stream_url: proxy_url,
+                fallback_urls: Vec::new(),
+                provider: prov.as_str().to_string(),
+                matched_id: ovr.matched_id.clone(),
+                matched_title: ovr.matched_title.clone(),
+                matched_artist: ovr.matched_artist.clone(),
+                duration_sec: dur,
+                score: 999,
+            })
+        }
+        AudioProvider::SoundCloud => {
+            if let Some((proxy_url, mt, ma, mdur)) =
+                crate::soundcloud::resolve_by_id(&ovr.matched_id, artist, title).await
+            {
+                return Some(SourcedTrack {
+                    stream_url: proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: AudioProvider::SoundCloud.as_str().to_string(),
+                    matched_id: ovr.matched_id.clone(),
+                    matched_title: mt,
+                    matched_artist: ma,
+                    duration_sec: if mdur > 0 { mdur } else { dur },
+                    score: 999,
+                });
+            }
+            None
+        }
+        AudioProvider::Cached => None,
+    }
+}
+
+fn parse_jiosaavn_bitrate(quality_tag: &str) -> u32 {
+    if quality_tag.contains("320") {
+        320
+    } else if quality_tag.contains("160") {
+        160
+    } else if quality_tag.contains("96") {
+        96
+    } else {
+        320
+    }
+}
+
+pub async fn search_audio_candidates(
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+) -> Vec<AudioCandidate> {
+    let expected_duration_sec = duration_ms / 1000;
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let ytm_q = format!("{primary_artist} {clean_title}");
+    let yt_q = format!("{primary_artist} - {clean_title}");
+
+    enum SearchBatch {
+        JioSaavn(Vec<(MatchCandidate, i32)>),
+        Ytm(Vec<MatchCandidate>),
+        Yt(Vec<MatchCandidate>),
+        SoundCloud(Vec<crate::soundcloud::ScTrack>),
+    }
+
+    let mut set = JoinSet::new();
+    {
+        let a = artist.to_string();
+        let t = title.to_string();
+        set.spawn(async move {
+            let res = resolve_from_jiosaavn(&a, &t, expected_duration_sec)
+                .await
+                .unwrap_or_default();
+            SearchBatch::JioSaavn(res)
+        });
+    }
+    {
+        let q = ytm_q.clone();
+        set.spawn(async move { SearchBatch::Ytm(search_ytm_songs(&q).await) });
+    }
+    {
+        let q = yt_q;
+        set.spawn(async move { SearchBatch::Yt(search_youtube_candidates(&q).await) });
+    }
+    {
+        let q = ytm_q;
+        set.spawn(async move {
+            SearchBatch::SoundCloud(crate::soundcloud::search_tracks(&q, 5).await)
+        });
+    }
+
+    let mut jio_raw: Vec<(MatchCandidate, i32)> = Vec::new();
+    let mut yt_raw: Vec<MatchCandidate> = Vec::new();
+    let mut sc_raw: Vec<crate::soundcloud::ScTrack> = Vec::new();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(SearchBatch::JioSaavn(v)))) => jio_raw.extend(v),
+            Ok(Some(Ok(SearchBatch::Ytm(v)))) => yt_raw.extend(v),
+            Ok(Some(Ok(SearchBatch::Yt(v)))) => yt_raw.extend(v),
+            Ok(Some(Ok(SearchBatch::SoundCloud(v)))) => sc_raw.extend(v),
+            Ok(Some(Err(_))) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+
+    let mut dedup: HashMap<(AudioProvider, String), AudioCandidate> = HashMap::new();
+
+    for (cand, sc) in jio_raw {
+        if cand.id.trim().is_empty() || cand.direct_url.is_none() {
+            continue;
+        }
+        let item = AudioCandidate {
+            id: cand.id.clone(),
+            title: cand.title,
+            artist: cand.artist_or_channel.clone(),
+            channel: cand.artist_or_channel,
+            provider: AudioProvider::JioSaavn,
+            duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+            bitrate_kbps: parse_jiosaavn_bitrate(&cand.quality_tag),
+            score: sc,
+            stream_url_hint: cand.direct_url,
+        };
+        let key = (AudioProvider::JioSaavn, cand.id);
+        dedup
+            .entry(key)
+            .and_modify(|existing| {
+                if item.score > existing.score {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert(item);
+    }
+
+    for cand in yt_raw {
+        if cand.id.trim().is_empty() {
+            continue;
+        }
+        let Some(dur) = cand.duration_sec else {
+            continue;
+        };
+        let sc = match score_candidate(&cand, expected_duration_sec, artist, title) {
+            Ok(s) => s,
+            Err("no_duration_or_live" | "short_teaser" | "karaoke_or_tribute" | "no_title_match") => {
+                continue;
+            }
+            Err(_) => {
+                if cand.is_ytm_song {
+                    -200
+                } else {
+                    -240
+                }
+            }
+        };
+        let clean_artist = cand
+            .artist_or_channel
+            .strip_suffix(" - Topic")
+            .or_else(|| cand.artist_or_channel.strip_suffix("- Topic"))
+            .unwrap_or(&cand.artist_or_channel)
+            .trim()
+            .to_string();
+        let item = AudioCandidate {
+            id: cand.id.clone(),
+            title: cand.title,
+            artist: if clean_artist.is_empty() {
+                cand.artist_or_channel.clone()
+            } else {
+                clean_artist
+            },
+            channel: cand.artist_or_channel,
+            provider: AudioProvider::InnerTube,
+            duration_sec: dur,
+            bitrate_kbps: 128,
+            score: sc,
+            stream_url_hint: None,
+        };
+        let key = (AudioProvider::InnerTube, cand.id);
+        dedup
+            .entry(key)
+            .and_modify(|existing| {
+                if item.score > existing.score {
+                    *existing = item.clone();
+                }
+            })
+            .or_insert(item);
+    }
+
+    for sc_tr in sc_raw {
+        if sc_tr.id.trim().is_empty() {
+            continue;
+        }
+        let dur = sc_tr.duration_ms / 1000;
+        let item = AudioCandidate {
+            id: sc_tr.id.clone(),
+            title: sc_tr.title,
+            artist: sc_tr.artist.clone(),
+            channel: sc_tr.artist,
+            provider: AudioProvider::SoundCloud,
+            duration_sec: dur,
+            bitrate_kbps: if sc_tr.is_progressive { 128 } else { 160 },
+            score: 120,
+            stream_url_hint: Some(sc_tr.permalink_url),
+        };
+        dedup.entry((AudioProvider::SoundCloud, sc_tr.id)).or_insert(item);
+    }
+
+    fn cmp_cand(a: &AudioCandidate, b: &AudioCandidate) -> std::cmp::Ordering {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.bitrate_kbps.cmp(&a.bitrate_kbps))
+            .then_with(|| a.id.cmp(&b.id))
+    }
+
+    let mut jio_list: Vec<AudioCandidate> = Vec::new();
+    let mut yt_list: Vec<AudioCandidate> = Vec::new();
+    for c in dedup.into_values() {
+        if c.provider == AudioProvider::JioSaavn {
+            jio_list.push(c);
+        } else {
+            yt_list.push(c);
+        }
+    }
+    jio_list.sort_by(cmp_cand);
+    yt_list.sort_by(cmp_cand);
+
+    let mut selected: Vec<AudioCandidate> = Vec::with_capacity(8);
+    let jio_take = jio_list.len().min(3);
+    let yt_take = yt_list.len().min(5);
+    selected.extend(jio_list.drain(..jio_take));
+    selected.extend(yt_list.drain(..yt_take));
+
+    if selected.len() < 8 {
+        let mut leftovers = Vec::with_capacity(jio_list.len() + yt_list.len());
+        leftovers.extend(jio_list);
+        leftovers.extend(yt_list);
+        leftovers.sort_by(cmp_cand);
+        let need = 8 - selected.len();
+        selected.extend(leftovers.into_iter().take(need));
+    }
+
+    selected.sort_by(cmp_cand);
+    selected.truncate(8);
+    selected
+}
+
+pub async fn resolve_override_candidate(
+    track_id: &str,
+    cand: &AudioCandidate,
+) -> Result<SourcedTrack, String> {
+    let clean_id = track_id.trim();
+    if cand.id.trim().is_empty() {
+        return Err("Пустой идентификатор кандидата".to_string());
+    }
+
+    let (proxy_url, resolved_prov, override_direct_url) = match cand.provider {
+        AudioProvider::JioSaavn => {
+            let mut direct = cand
+                .stream_url_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http"))
+                .map(ToString::to_string);
+            if direct.is_none() {
+                let raw_cands = fetch_jiosaavn_raw_candidates(&cand.artist, &cand.title).await;
+                direct = raw_cands
+                    .into_iter()
+                    .find(|c| c.id == cand.id)
+                    .and_then(|c| c.direct_url);
+            }
+            let raw_url = direct
+                .ok_or_else(|| "Не удалось получить прямую ссылку JioSaavn".to_string())?;
+            let proxy = register_proxy_stream(raw_url.clone(), WEB_UA.to_string())
+                .await
+                .ok_or_else(|| "Не удалось зарегистрировать аудиопоток в прокси".to_string())?;
+            (proxy, AudioProvider::JioSaavn, Some(raw_url))
+        }
+        AudioProvider::YtDlp
+        | AudioProvider::InnerTube
+        | AudioProvider::Piped
+        | AudioProvider::Invidious => {
+            let resolved = match resolve_stream_from_visionos(&cand.id).await {
+                Some(v) => Some(v),
+                None => extract_yt_audio_stream_fallback(&cand.id).await,
+            };
+            let (raw_url, ua, prov) = resolved.ok_or_else(|| {
+                format!("Не удалось извлечь YouTube аудиопоток для {}", cand.id)
+            })?;
+            let proxy = register_proxy_stream(raw_url, ua)
+                .await
+                .ok_or_else(|| "Не удалось зарегистрировать аудиопоток в прокси".to_string())?;
+            (proxy, prov, None)
+        }
+        AudioProvider::SoundCloud => {
+            let (proxy, _, _, _) =
+                crate::soundcloud::resolve_by_id(&cand.id, &cand.artist, &cand.title)
+                    .await
+                    .ok_or_else(|| "Не удалось получить аудиопоток SoundCloud".to_string())?;
+            (proxy, AudioProvider::SoundCloud, cand.stream_url_hint.clone())
+        }
+        AudioProvider::Cached => {
+            let path = cached_audio_path(if clean_id.is_empty() {
+                &cand.id
+            } else {
+                clean_id
+            });
+            if !path.exists() {
+                return Err("Локальный кэш-файл не найден".to_string());
+            }
+            let proxy = register_file_stream(path, "audio/mp4").await?;
+            (proxy, AudioProvider::Cached, None)
+        }
+    };
+
+    let matched_artist = if !cand.artist.trim().is_empty() {
+        cand.artist.clone()
+    } else {
+        cand.channel.clone()
+    };
+
+    let sourced = SourcedTrack {
+        stream_url: proxy_url,
+        fallback_urls: Vec::new(),
+        provider: resolved_prov.as_str().to_string(),
+        matched_id: cand.id.clone(),
+        matched_title: cand.title.clone(),
+        matched_artist: matched_artist.clone(),
+        duration_sec: cand.duration_sec,
+        score: cand.score,
+    };
+
+    if !clean_id.is_empty() && cand.provider != AudioProvider::Cached {
+        let ovr = TrackSourceOverride {
+            track_id: clean_id.to_string(),
+            provider: resolved_prov,
+            matched_id: cand.id.clone(),
+            matched_title: cand.title.clone(),
+            matched_artist,
+            direct_url: override_direct_url,
+            duration_sec: cand.duration_sec,
+        };
+        set_track_override(ovr)?;
+        let cache_key = format!("track_id:{clean_id}");
+        memory_cache()
+            .write()
+            .await
+            .insert(cache_key, (sourced.clone(), Instant::now()));
+    }
+
+    Ok(sourced)
+}
+
+// ============================================================================
 // ГЛАВНЫЙ РЕЗОЛВЕР `SourcedTrack::resolve` (ПАРАЛЛЕЛЬНАЯ ГОНКА < 1–1.5 СЕК)
 // ============================================================================
 
@@ -2427,11 +3656,148 @@ pub async fn resolve_audio_url(
 
     // Кэш строго по spotify_track_id!
     let clean_id = track_id.trim();
+
+    // 0.0. Локальные аудиофайлы пользователя (MP3 / FLAC / WAV / M4A / OGG) — 0 мс, ноль сети!
+    if crate::local_files::is_local_track_id(clean_id) {
+        let Some((path, mime)) = crate::local_files::resolve_local_file_path(clean_id) else {
+            return Err("Локальный файл не найден на диске. Пересканируй папку в Настройках.".into());
+        };
+        let stream_url = register_file_stream(path, mime).await?;
+        return Ok(SourcedTrack {
+            stream_url,
+            fallback_urls: Vec::new(),
+            provider: "Local File".to_string(),
+            matched_id: clean_id.to_string(),
+            matched_title: title.to_string(),
+            matched_artist: artist.to_string(),
+            duration_sec: expected_duration_sec,
+            score: 1000,
+        });
+    }
+
     let cache_key = if !clean_id.is_empty() {
-        Some(format!("track_id:{clean_id}"))
+        Some(format!("track_id:{}", provider_track_key(clean_id)))
     } else {
         None
     };
+
+    // 0. Офлайн дисковый кэш (cache/audio/sp_{id}.m4a или ym_{id}.m4a) — 0 мс, ноль сети!
+    if !clean_id.is_empty() {
+        if let Some(local_path) = existing_cached_audio_path(clean_id) {
+            touch_file_mtime(&local_path);
+            if let Ok(stream_url) = register_file_stream(local_path, "audio/mp4").await {
+                let sourced = SourcedTrack {
+                    stream_url,
+                    fallback_urls: Vec::new(),
+                    provider: AudioProvider::Cached.as_str().to_string(),
+                    matched_id: clean_id.to_string(),
+                    matched_title: title.to_string(),
+                    matched_artist: artist.to_string(),
+                    duration_sec: expected_duration_sec,
+                    score: 1000,
+                };
+                eprintln!(
+                    "[AUDIO] resolved in {} ms via {} (offline_disk) | \"{artist} - {title}\" -> id={}",
+                    t_total.elapsed().as_millis(),
+                    sourced.provider,
+                    sourced.matched_id
+                );
+                return Ok(sourced);
+            }
+        }
+    }
+
+    // 0.2. Прямые анрелиз-треки SoundCloud (`sc:{id}`) и YouTube (`yt_unrel:{vid}`)
+    if let Some(sc_id) = clean_id.strip_prefix("sc:") {
+        if let Some((proxy_url, mt, ma, mdur)) =
+            crate::soundcloud::resolve_by_id(sc_id, artist, title).await
+        {
+            let sourced = SourcedTrack {
+                stream_url: proxy_url,
+                fallback_urls: Vec::new(),
+                provider: AudioProvider::SoundCloud.as_str().to_string(),
+                matched_id: sc_id.to_string(),
+                matched_title: mt,
+                matched_artist: ma,
+                duration_sec: if mdur > 0 { mdur } else { expected_duration_sec },
+                score: 950,
+            };
+            if let Some(ref key) = cache_key {
+                memory_cache()
+                    .write()
+                    .await
+                    .insert(key.clone(), (sourced.clone(), Instant::now()));
+            }
+            return Ok(sourced);
+        }
+    }
+    if let Some(vid) = clean_id.strip_prefix("yt_unrel:") {
+        let resolved = match resolve_stream_from_visionos(vid).await {
+            Some(v) => Some(v),
+            None => extract_yt_audio_stream_fallback(vid).await,
+        };
+        if let Some((raw_url, ua, prov)) = resolved {
+            if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                let sourced = SourcedTrack {
+                    stream_url: proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: prov.as_str().to_string(),
+                    matched_id: vid.to_string(),
+                    matched_title: title.to_string(),
+                    matched_artist: artist.to_string(),
+                    duration_sec: expected_duration_sec,
+                    score: 950,
+                };
+                if let Some(ref key) = cache_key {
+                    memory_cache()
+                        .write()
+                        .await
+                        .insert(key.clone(), (sourced.clone(), Instant::now()));
+                }
+                return Ok(sourced);
+            }
+        }
+    }
+
+    // 0.5. Пользовательское переопределение источника (`track_overrides.json`)
+    if !clean_id.is_empty() {
+        if let Some(ovr) = get_track_override(clean_id) {
+            if let Some(ref key) = cache_key {
+                if let Some((cached, ts)) = memory_cache().read().await.get(key).cloned() {
+                    if ts.elapsed() < MEMORY_CACHE_TTL && cached.matched_id == ovr.matched_id {
+                        eprintln!(
+                            "[AUDIO] resolved in {} ms via {} (override_mem_cache) | \"{artist} - {title}\" -> id={}",
+                            t_total.elapsed().as_millis(),
+                            cached.provider,
+                            cached.matched_id
+                        );
+                        return Ok(cached);
+                    }
+                }
+            }
+            if let Some(sourced) =
+                resolve_pinned_override(&ovr, artist, title, expected_duration_sec).await
+            {
+                eprintln!(
+                    "[AUDIO] resolved in {} ms via {} (pinned_override) | \"{artist} - {title}\" -> id={}",
+                    t_total.elapsed().as_millis(),
+                    sourced.provider,
+                    sourced.matched_id
+                );
+                if let Some(ref key) = cache_key {
+                    memory_cache()
+                        .write()
+                        .await
+                        .insert(key.clone(), (sourced.clone(), Instant::now()));
+                }
+                return Ok(sourced);
+            }
+            eprintln!(
+                "[AUDIO][override] pinned override {:?}:{} unavailable, falling back to auto-resolve",
+                ovr.provider, ovr.matched_id
+            );
+        }
+    }
 
     // 1. Мгновенный кэш в памяти (0 мс)
     if let Some(ref key) = cache_key {
@@ -2709,6 +4075,238 @@ pub async fn resolve_audio_url(
     );
     Err(format!(
         "Не удалось найти доступный аудиопоток для «{artist} — {title}». Проверь интернет или VPN."
+    ))
+}
+
+/// Автоматический ретрай и переключение на следующий источник/кандидат после ошибки HTML5 код 2 / 4:
+/// 1. Инвалидирует все кэши (память, match_cache.json, повреждённый локальный .m4a) для `track_id`.
+/// 2. Проходит цепочку `JioSaavn` -> `YouTube InnerTube` -> `SoundCloud` -> `yt-dlp / Piped / Invidious`,
+///    пропуская уже не сработавшие `(provider, matched_id)`.
+pub async fn resolve_audio_url_retry(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+    exclude_providers: &[String],
+    exclude_matched_ids: &[String],
+) -> Result<SourcedTrack, String> {
+    let clean_id = track_id.trim();
+    let expected_duration_sec = duration_ms / 1000;
+    invalidate_track_cache(clean_id);
+
+    eprintln!(
+        "[AUDIO][retry] track_id=\"{clean_id}\" exclude_prov={exclude_providers:?} exclude_ids={exclude_matched_ids:?}"
+    );
+
+    let is_excluded_id = |id: &str| {
+        !id.is_empty() && exclude_matched_ids.iter().any(|x| x == id)
+    };
+    let is_excluded_prov = |p: &str| {
+        exclude_providers
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(p))
+    };
+
+    // Для прямых анрелиз-треков пробуем альтернативный способ извлечения
+    if let Some(sc_id) = clean_id.strip_prefix("sc:") {
+        if !is_excluded_prov("SoundCloud") {
+            if let Some((proxy_url, mt, ma, mdur)) =
+                crate::soundcloud::resolve_by_id(sc_id, artist, title).await
+            {
+                return Ok(SourcedTrack {
+                    stream_url: proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: AudioProvider::SoundCloud.as_str().to_string(),
+                    matched_id: format!("{sc_id}:retry"),
+                    matched_title: mt,
+                    matched_artist: ma,
+                    duration_sec: if mdur > 0 { mdur } else { expected_duration_sec },
+                    score: 900,
+                });
+            }
+        }
+        if let Some(proxy_url) =
+            crate::soundcloud::resolve_via_ytdlp_scsearch(artist, title).await
+        {
+            return Ok(SourcedTrack {
+                stream_url: proxy_url,
+                fallback_urls: Vec::new(),
+                provider: AudioProvider::YtDlp.as_str().to_string(),
+                matched_id: format!("sc_ytdlp:{sc_id}"),
+                matched_title: title.to_string(),
+                matched_artist: artist.to_string(),
+                duration_sec: expected_duration_sec,
+                score: 800,
+            });
+        }
+    }
+    if let Some(vid) = clean_id.strip_prefix("yt_unrel:") {
+        if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(vid).await {
+            if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                return Ok(SourcedTrack {
+                    stream_url: proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: prov.as_str().to_string(),
+                    matched_id: format!("{vid}:fb"),
+                    matched_title: title.to_string(),
+                    matched_artist: artist.to_string(),
+                    duration_sec: expected_duration_sec,
+                    score: 850,
+                });
+            }
+        }
+    }
+
+    // Шаг 1: JioSaavn (следующий неисключённый кандидат с проверкой доступности потока)
+    if !is_excluded_prov("JioSaavn") {
+        if let Some(jio_ranked) = resolve_from_jiosaavn(artist, title, expected_duration_sec).await {
+            for (cand, sc) in jio_ranked.into_iter().take(4) {
+                if is_excluded_id(&cand.id) {
+                    continue;
+                }
+                if let Some(raw_url) = cand.direct_url {
+                    if validate_stream_url(&raw_url, &cand.user_agent).await {
+                        if let Some(proxy_url) =
+                            register_proxy_stream(raw_url, cand.user_agent).await
+                        {
+                            let sourced = SourcedTrack {
+                                stream_url: proxy_url,
+                                fallback_urls: Vec::new(),
+                                provider: AudioProvider::JioSaavn.as_str().to_string(),
+                                matched_id: cand.id,
+                                matched_title: cand.title,
+                                matched_artist: cand.artist_or_channel,
+                                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                                score: sc,
+                            };
+                            if !clean_id.is_empty() {
+                                memory_cache().write().await.insert(
+                                    format!("track_id:{clean_id}"),
+                                    (sourced.clone(), Instant::now()),
+                                );
+                            }
+                            return Ok(sourced);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Шаг 2: YouTube InnerTube (VISIONOS / ANDROID / IOS) по следующим кандидатам
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let q_ytm = format!("{primary_artist} {clean_title}");
+    let q_yt = format!("{primary_artist} - {clean_title}");
+    let (ytm_list, yt_list) = tokio::join!(
+        search_ytm_songs(&q_ytm),
+        search_youtube_candidates(&q_yt),
+    );
+    let mut all_yt = ytm_list;
+    all_yt.extend(yt_list);
+    let (yt_ranked, _) = evaluate_and_rank(all_yt, expected_duration_sec, artist, title, -180);
+
+    if !is_excluded_prov("InnerTube") {
+        for (cand, sc) in yt_ranked.iter().take(4) {
+            if is_excluded_id(&cand.id) {
+                continue;
+            }
+            let stream_opt = match resolve_stream_from_visionos(&cand.id).await {
+                Some(v) => Some(v),
+                None => match resolve_stream_from_innertube(
+                    &cand.id,
+                    "ANDROID_VR",
+                    "1.61.48",
+                    WEB_UA,
+                )
+                .await
+                {
+                    Some(v) => Some(v),
+                    None => {
+                        resolve_stream_from_innertube(&cand.id, "IOS", "20.10.4", WEB_UA).await
+                    }
+                },
+            };
+            if let Some((raw_url, ua, prov)) = stream_opt {
+                if validate_stream_url(&raw_url, &ua).await {
+                    if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                        let sourced = SourcedTrack {
+                            stream_url: proxy_url,
+                            fallback_urls: Vec::new(),
+                            provider: prov.as_str().to_string(),
+                            matched_id: cand.id.clone(),
+                            matched_title: cand.title.clone(),
+                            matched_artist: cand.artist_or_channel.clone(),
+                            duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                            score: *sc,
+                        };
+                        if !clean_id.is_empty() {
+                            memory_cache().write().await.insert(
+                                format!("track_id:{clean_id}"),
+                                (sourced.clone(), Instant::now()),
+                            );
+                        }
+                        return Ok(sourced);
+                    }
+                }
+            }
+        }
+    }
+
+    // Шаг 3: SoundCloud (progressive / HLS / yt-dlp scsearch)
+    if !is_excluded_prov("SoundCloud") {
+        if let Some(sc) = resolve_from_soundcloud(artist, title, expected_duration_sec).await {
+            if !is_excluded_id(&sc.id) {
+                let sourced = SourcedTrack {
+                    stream_url: sc.proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: AudioProvider::SoundCloud.as_str().to_string(),
+                    matched_id: sc.id,
+                    matched_title: sc.title,
+                    matched_artist: sc.artist,
+                    duration_sec: sc.duration_sec,
+                    score: sc.score,
+                };
+                if !clean_id.is_empty() {
+                    memory_cache().write().await.insert(
+                        format!("track_id:{clean_id}"),
+                        (sourced.clone(), Instant::now()),
+                    );
+                }
+                return Ok(sourced);
+            }
+        }
+    }
+
+    // Шаг 4: yt-dlp / Piped / Invidious по лучшим YouTube-кандидатам
+    for (cand, sc) in yt_ranked.into_iter().take(3) {
+        if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(&cand.id).await {
+            if validate_stream_url(&raw_url, &ua).await {
+                if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                    let sourced = SourcedTrack {
+                        stream_url: proxy_url,
+                        fallback_urls: Vec::new(),
+                        provider: prov.as_str().to_string(),
+                        matched_id: cand.id,
+                        matched_title: cand.title,
+                        matched_artist: cand.artist_or_channel,
+                        duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                        score: sc,
+                    };
+                    if !clean_id.is_empty() {
+                        memory_cache().write().await.insert(
+                            format!("track_id:{clean_id}"),
+                            (sourced.clone(), Instant::now()),
+                        );
+                    }
+                    return Ok(sourced);
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Все источники (JioSaavn, YouTube, SoundCloud, yt-dlp) не смогли отдать поток для «{artist} — {title}»."
     ))
 }
 
@@ -3438,5 +5036,56 @@ mod tests {
                 art, title, res.provider, res.matched_id, res.score, start_bytes.len(), mid_code, ms, cached_ms
             );
         }
+    }
+
+    #[test]
+    fn provider_badge_labels_and_cache_id_sanitization() {
+        use super::{parse_content_range_total, sanitize_cache_id, AudioProvider};
+
+        assert_eq!(AudioProvider::JioSaavn.badge_label(), "JioSaavn");
+        assert_eq!(AudioProvider::SoundCloud.badge_label(), "SoundCloud");
+        assert_eq!(AudioProvider::Cached.badge_label(), "Офлайн");
+        assert_eq!(AudioProvider::Cached.as_str(), "Offline Cache");
+        assert_eq!(AudioProvider::YtDlp.badge_label(), "YouTube");
+        assert_eq!(AudioProvider::InnerTube.badge_label(), "YouTube");
+        assert_eq!(AudioProvider::Piped.badge_label(), "YouTube");
+        assert_eq!(AudioProvider::Invidious.badge_label(), "YouTube");
+
+        assert_eq!(sanitize_cache_id("4cOdK2wGLETKBW3PvgPWqT"), "4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(sanitize_cache_id("sp:track_1-2"), "sptrack_1-2");
+        let hashed = sanitize_cache_id("!!!");
+        assert!(hashed.starts_with("h_") && hashed.len() == 26);
+
+        assert_eq!(super::cached_audio_stem("4cOdK2wGLETKBW3PvgPWqT"), "sp_4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(super::cached_audio_stem("ym:123456"), "ym_123456");
+        assert_eq!(super::provider_track_key("4cOdK2wGLETKBW3PvgPWqT"), "sp:4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(super::provider_track_key("ym:123456"), "ym:123456");
+
+        assert_eq!(parse_content_range_total("bytes 0-499999/3842100"), Some(3_842_100));
+        assert_eq!(parse_content_range_total("bytes 0-499999/*"), None);
+    }
+
+    #[test]
+    fn normalizes_audio_content_types_for_proxy() {
+        use super::normalize_audio_content_type;
+
+        assert_eq!(
+            normalize_audio_content_type(
+                Some("audio/mp4; codecs=\"mp4a.40.2\""),
+                "https://example.com/a"
+            ),
+            "audio/mp4"
+        );
+        assert_eq!(
+            normalize_audio_content_type(
+                Some("application/octet-stream"),
+                "https://cf-media.sndcdn.com/track.mp3"
+            ),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            normalize_audio_content_type(None, "https://rr1.googlevideo.com/videoplayback"),
+            "audio/mp4"
+        );
     }
 }

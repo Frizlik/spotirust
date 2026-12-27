@@ -1,6 +1,6 @@
 [package]
 name = "spotirust"
-version = "1.19.3"
+version = "1.20.0"
 edition = "2021"
 
 [features]
@@ -13,7 +13,7 @@ dioxus = { version = "0.6" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "system-proxy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "fs"] }
 urlencoding = "2.1"
 webbrowser = "1.0"
 dirs = "5.0"
@@ -22,14 +22,28 @@ sha2 = "0.10"
 base64 = "0.22"
 hmac = "0.12"
 sha1 = "0.10"
-aes-gcm = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
 regex = "1"
+lofty = "0.22"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+discord-rich-presence = "0.2"
+rfd = "0.15"
+arboard = "3.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
+souvlaki = "0.8"
+tray-icon = "0.19"
+global-hotkey = "0.6"
 
-[profile]
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+strip = "symbols"
 
 [profile.wasm-dev]
 inherits = "dev"

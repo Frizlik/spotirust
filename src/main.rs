@@ -1,15 +1,26 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod artist;
 mod audio_source;
 mod auth;
 mod cookies;
+mod desktop_tray;
+mod discord_rpc;
 mod library;
+mod local_files;
 mod lyrics;
+mod media_controls;
+mod share_card;
+mod soundcloud;
 mod spotify;
+mod stats;
 mod ui;
 mod updater;
 mod webapi;
+mod yandex;
 
 use artist::{ArtistProfile, ArtistSummary, PublicSearchCatalog};
+use auth::ActiveProvider;
 use dioxus::prelude::*;
 use lyrics::LyricsData;
 use spotify::{Album, Playlist, Track};
@@ -17,6 +28,7 @@ use std::collections::HashSet;
 use ui::album::AlbumView;
 use ui::artist::ArtistView;
 use ui::home::HomeView;
+use ui::icons::*;
 use ui::lyrics::LyricsView;
 use ui::mobile_player::{MobileChrome, MobileLibraryView};
 use ui::player_bar::PlayerBar;
@@ -25,42 +37,124 @@ use ui::right_panel::RightPanel;
 use ui::search::SearchView;
 use ui::settings::SettingsView;
 use ui::sidebar::Sidebar;
+use ui::stats::StatsView;
 use ui::styles::STYLE;
 use ui::topbar::Topbar;
 use ui::{
-    build_artist_id_map, AlbumLoadRequest, AlbumViewData, AppState, LeftFilter, LeftSort,
-    LoadState, Page, RecentItem, RightView, TrackMenuState,
+    build_artist_id_map, now_unix_secs, AlbumLoadRequest, AlbumViewData, AppState, LeftFilter,
+    LeftSort, LoadState, Page, RecentItem, RepeatMode, RightView, SleepTimerMode, TrackMenuState,
 };
 use updater::UpdateInfo;
 
+const HIDDEN_ENGINE_STYLE: &str = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;border:0;padding:0;";
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let payload = format!(
+            "=== SpotiRust PANIC (unix={ts}) ===\n{info}\n\nBacktrace:\n{bt}\n\n"
+        );
+        eprintln!("{payload}");
+        let data_log = auth::app_data_dir().join("crash.log");
+        let cfg_log = auth::app_config_dir().join("crash.log");
+        let mut crash_paths = vec![data_log];
+        if cfg_log != crash_paths[0] {
+            crash_paths.push(cfg_log);
+        }
+        for path in crash_paths {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = file.write_all(payload.as_bytes());
+            }
+        }
+    }));
+}
+
 #[cfg(feature = "desktop")]
 fn main() {
-    // Разрешаем WebView2 автозапуск звука в iframe при переключении и кроссфейде
+    install_panic_hook();
+    // Все данные WebView2 (кэш, куки, профиль) строго в %LOCALAPPDATA%\spotirust\webview2,
+    // чтобы не требовались права на запись в C:\Program Files
+    let wv_data_dir = auth::app_data_dir().join("webview2");
+    let _ = std::fs::create_dir_all(&wv_data_dir);
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv_data_dir);
+    // Разрешаем WebView2 автозапуск звука при переключении, gapless и кроссфейде
     std::env::set_var(
         "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
         "--autoplay-policy=no-user-gesture-required",
     );
-    use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
-    let cfg = Config::new().with_menu(None).with_window(
-        WindowBuilder::new()
-            .with_title("Spotify")
-            .with_inner_size(LogicalSize::new(1380.0, 880.0)),
-    );
+    use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
+    let boot_cfg = auth::load_config();
+    let close_beh = if boot_cfg.minimize_to_tray {
+        WindowCloseBehaviour::LastWindowHides
+    } else {
+        WindowCloseBehaviour::LastWindowExitsApp
+    };
+    let cfg = Config::new()
+        .with_data_directory(wv_data_dir)
+        .with_menu(None)
+        .with_close_behaviour(close_beh)
+        .with_window(
+            WindowBuilder::new()
+                .with_title("Spotify")
+                .with_inner_size(LogicalSize::new(1380.0, 880.0)),
+        );
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
 }
 
 #[cfg(not(feature = "desktop"))]
 fn main() {
+    install_panic_hook();
     dioxus::launch(App);
 }
 
 #[component]
 fn App() -> Element {
     let initial_cfg = auth::load_config();
+    let cfg_provider = initial_cfg.active_provider;
     let cfg_cid = initial_cfg.spotify_client_id.clone();
     let cfg_repo = initial_cfg.update_repo.clone();
     let cfg_auto = initial_cfg.auto_check_updates;
     let cfg_viz = initial_cfg.viz_intensity.min(100);
+    let cfg_cf = initial_cfg.crossfade_secs.min(12);
+    let cfg_gapless = initial_cfg.gapless_enabled;
+    let cfg_vol = initial_cfg.volume_pct.min(100);
+    let cfg_wave = initial_cfg.autoplay_wave;
+    let cfg_music_only = initial_cfg.music_only_mode;
+    let cfg_ui_theme = initial_cfg.ui_theme.clone();
+    let cfg_dyn_theme = cfg_ui_theme == "dynamic" || initial_cfg.dynamic_theme_enabled;
+    let cfg_bg_clip_ui = initial_cfg.bg_clip_ui_enabled;
+    let cfg_ui_trans = initial_cfg.ui_transparency_pct.min(85);
+    let cfg_rpc = initial_cfg.discord_rpc_enabled;
+    let cfg_cache_limit = initial_cfg.audio_cache_limit_mb;
+    let cfg_auto_cache = initial_cfg.auto_cache_audio;
+    let cfg_eq_on = initial_cfg.eq_enabled;
+    let cfg_eq_preset = initial_cfg.eq_preset.clone();
+    let cfg_eq_gains = initial_cfg.eq_gains;
+    let cfg_rate = initial_cfg.playback_rate.clamp(0.5, 1.5);
+    let cfg_pitch = initial_cfg.preserves_pitch;
+    let cfg_reverb = initial_cfg.reverb_pct.min(100);
+    let cfg_8d = initial_cfg.audio_8d_enabled;
+    let cfg_tray = initial_cfg.minimize_to_tray;
+    let cfg_hk_on = initial_cfg.global_hotkeys_enabled;
+    let cfg_hk_pp = initial_cfg.hotkey_play_pause.clone();
+    let cfg_hk_next = initial_cfg.hotkey_next.clone();
+    let cfg_hk_prev = initial_cfg.hotkey_prev.clone();
+    let cfg_hk_like = initial_cfg.hotkey_like.clone();
+    let cfg_hk_vu = initial_cfg.hotkey_vol_up.clone();
+    let cfg_hk_vd = initial_cfg.hotkey_vol_down.clone();
+    let cfg_viz_mode = initial_cfg.visualizer_mode.clone();
+    let cfg_local_on = initial_cfg.local_files_enabled;
+    let cfg_local_dirs = initial_cfg.local_files_dirs.clone();
+    let init_cached_ids = audio_source::list_cached_track_ids();
 
     let state = AppState {
         nav_history: use_signal(|| vec![Page::Home]),
@@ -77,27 +171,90 @@ fn App() -> Element {
         show_mobile_now_playing: use_signal(|| false),
         context_menu: use_signal(|| Option::<TrackMenuState>::None),
 
+        active_provider: use_signal(move || cfg_provider),
+        provider_gen: use_signal(|| 0u64),
         token: use_signal(|| Option::<library::Session>::None),
         user_name: use_signal(|| Option::<String>::None),
         show_login_modal: use_signal(|| false),
         show_update_modal: use_signal(|| false),
         client_id_input: use_signal(move || cfg_cid.clone()),
         spdc_input: use_signal(String::new),
+        yandex_token_input: use_signal(String::new),
         update_repo_input: use_signal(move || cfg_repo.clone()),
         auto_check_updates: use_signal(move || cfg_auto),
         available_update: use_signal(|| Option::<UpdateInfo>::None),
         update_status: use_signal(String::new),
         is_downloading_update: use_signal(|| false),
 
-        crossfade_secs: use_signal(|| 5u32),
-        gapless_enabled: use_signal(|| true),
-        volume_pct: use_signal(|| 100u32),
-        is_muted: use_signal(|| false),
+        crossfade_secs: use_signal(move || cfg_cf),
+        gapless_enabled: use_signal(move || cfg_gapless),
+        volume_pct: use_signal(move || cfg_vol),
+        is_muted: use_signal(move || cfg_vol == 0),
         current_track: use_signal(|| Option::<Track>::None),
         current_idx: use_signal(|| Option::<usize>::None),
         play_gen: use_signal(|| 0u64),
         is_playing: use_signal(|| false),
-        autoplay_wave: use_signal(|| true),
+        autoplay_wave: use_signal(move || cfg_wave),
+        shuffle_enabled: use_signal(|| false),
+        original_queue: use_signal(Vec::<Track>::new),
+        repeat_mode: use_signal(|| RepeatMode::Off),
+
+        music_only_mode: use_signal(move || cfg_music_only),
+        dynamic_theme_enabled: use_signal(move || cfg_dyn_theme),
+        ui_theme: use_signal(move || cfg_ui_theme.clone()),
+        bg_clip_ui_enabled: use_signal(move || cfg_bg_clip_ui),
+        ui_transparency_pct: use_signal(move || cfg_ui_trans),
+        lyrics_fullscreen: use_signal(|| false),
+        discord_rpc_enabled: use_signal(move || cfg_rpc),
+
+        show_dsp_panel: use_signal(|| false),
+        eq_enabled: use_signal(move || cfg_eq_on),
+        eq_preset: use_signal(move || cfg_eq_preset.clone()),
+        eq_gains: use_signal(move || cfg_eq_gains),
+        playback_rate: use_signal(move || cfg_rate),
+        preserves_pitch: use_signal(move || cfg_pitch),
+        reverb_pct: use_signal(move || cfg_reverb),
+        audio_8d_enabled: use_signal(move || cfg_8d),
+        loop_a_sec: use_signal(|| Option::<f64>::None),
+        loop_b_sec: use_signal(|| Option::<f64>::None),
+        sleep_timer: use_signal(|| SleepTimerMode::Off),
+        sleep_remaining_secs: use_signal(|| 0u64),
+
+        minimize_to_tray: use_signal(move || cfg_tray),
+        global_hotkeys_enabled: use_signal(move || cfg_hk_on),
+        hotkey_play_pause: use_signal(move || cfg_hk_pp.clone()),
+        hotkey_next: use_signal(move || cfg_hk_next.clone()),
+        hotkey_prev: use_signal(move || cfg_hk_prev.clone()),
+        hotkey_like: use_signal(move || cfg_hk_like.clone()),
+        hotkey_vol_up: use_signal(move || cfg_hk_vu.clone()),
+        hotkey_vol_down: use_signal(move || cfg_hk_vd.clone()),
+        visualizer_mode: use_signal(move || cfg_viz_mode.clone()),
+        translated_lyrics: use_signal(|| Option::<Vec<String>>::None),
+        show_translated_lyrics: use_signal(|| false),
+        translation_loading: use_signal(|| false),
+        local_files_enabled: use_signal(move || cfg_local_on),
+        local_files_dirs: use_signal(move || cfg_local_dirs.clone()),
+        local_tracks: use_signal(Vec::<Track>::new),
+        local_scanning: use_signal(|| false),
+
+        current_audio_badge: use_signal(String::new),
+        show_source_modal: use_signal(|| false),
+        source_candidates: use_signal(Vec::<audio_source::AudioCandidate>::new),
+        source_candidates_loading: use_signal(|| false),
+        cached_track_ids: use_signal(move || init_cached_ids.clone()),
+        downloading_track_ids: use_signal(HashSet::<String>::new),
+        audio_cache_limit_mb: use_signal(move || cfg_cache_limit),
+        auto_cache_audio: use_signal(move || cfg_auto_cache),
+        toast_gen: use_signal(|| 0u64),
+        resolve_task: use_signal(|| Option::<Task>::None),
+        preload_task: use_signal(|| Option::<Task>::None),
+        metadata_task: use_signal(|| Option::<Task>::None),
+        sync_task: use_signal(|| Option::<Task>::None),
+        next_preloaded_badge: use_signal(String::new),
+        audio_retry_count: use_signal(|| 0u8),
+        audio_failed_providers: use_signal(Vec::<String>::new),
+        audio_failed_ids: use_signal(Vec::<String>::new),
+        current_matched_id: use_signal(String::new),
 
         made_for_you: use_signal(Vec::<Playlist>::new),
         new_releases: use_signal(Vec::<Album>::new),
@@ -112,6 +269,8 @@ fn App() -> Element {
         search_loading: use_signal(|| false),
         search_tracks: use_signal(Vec::<Track>::new),
         search_catalog: use_signal(PublicSearchCatalog::default),
+        search_unreleased: use_signal(Vec::<Track>::new),
+        search_unreleased_loading: use_signal(|| false),
 
         queue_title: use_signal(|| String::from("Моя волна")),
         queue_subtitle: use_signal(|| String::from("ПЛЕЙЛИСТ")),
@@ -125,6 +284,8 @@ fn App() -> Element {
         artist_state: use_signal(|| LoadState::<ArtistProfile>::Idle),
         artist_gen: use_signal(|| 0u64),
         last_artist_req: use_signal(|| (String::new(), None)),
+        artist_unreleased: use_signal(|| LoadState::<Vec<Track>>::Idle),
+        artist_unreleased_for: use_signal(String::new),
         followed_artists: use_signal(HashSet::<String>::new),
         current_artist_summary: use_signal(|| Option::<ArtistSummary>::None),
 
@@ -146,7 +307,7 @@ fn App() -> Element {
     };
     use_context_provider(|| state);
 
-    // Инициализация двухдекового моста window.__spDeck + восстановление сессии + автообновление
+    // Инициализация двухдекового Web Audio API моста window.__spDeck + Discord RPC + Windows SMTC + таймер сна
     use_effect(move || {
         let _ = document::eval(
             r#"
@@ -154,7 +315,7 @@ window.__spDeck = window.__spDeck || (function() {
     let lastActiveLyricIdx = -1;
     let currentReqId = 0;
 
-    // Чистый двухдековый HTML5 <audio> движок (архитектура Spotube: JioSaavn / yt-dlp / InnerTube / Piped через 127.0.0.1 Range-прокси)
+    // Чистый двухдековый HTML5 <audio> движок + Web Audio API 10-band EQ / Speed / A-B Loop / Dynamic Theme
     let activeDeck = 0;
     let masterVol = 100;
     let crossfadeSec = 5;
@@ -162,34 +323,217 @@ window.__spDeck = window.__spDeck || (function() {
     let nextAudioReady = false;
     let fading = false;
     let fadeTimer = null;
+    let oldDeckResetTimer = null;
+    let pendingPreload = null;
     let deckFallbacks = [[], []];
     let audioBound = false;
     let lastCurSec = 0;
     let lastDurSec = 0;
     let lastPlaying = false;
 
-    // Web Audio AnalyserNode для реактивного визуализатора на экране текста
+    // 10-полосный EQ, Speed/Pitch, A-B повтор, трекер прослушивания 30с, ручной скролл текстов
+    const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    let eqEnabled = false;
+    let eqGains = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let playbackRate = 1.0;
+    let preservesPitch = true;
+    let loopA = null;
+    let loopB = null;
+    let loopPollTimer = null;
+    let transitionTimer = null;
+    let listenAccumSec = 0;
+    let listenLastTime = 0;
+    let listenTrackEpoch = 0;
+    let reportedListenEpoch = -1;
+    let preloadAskedEpoch = -1;
+    let suppressAutoAdvance = false;
+    let userScrollPauseUntil = 0;
+    let dynamicThemeOn = false;
+    let lastThemeCover = '';
+
+    // Web Audio API граф (создаётся строго один раз!):
+    // MediaElementSource(0/1) -> deckGains[0/1] -> eqFilters[0..9] -> panner8d -> (dryGain + convolver->wetGain) -> analyser -> destination
+    let audioGraphInitialized = false;
     let audioCtx = null;
+    let deckGains = [null, null];
+    let eqFilters = [];
+    let panner8d = null;
+    let dryGain = null;
+    let wetGain = null;
+    let convolver = null;
+    let reverbPct = 0;
+    let audio8dOn = false;
+    let audio8dPhase = 0;
+    let audio8dTimer = null;
     let analyser = null;
+    let analyserWaveBins = null;
     let analyserBins = null;
     const wiredDecks = [false, false];
 
-    function ensureAnalyser(el, idx) {
+    function applyEqNodes() {
+        if (!eqFilters.length) return;
+        for (let i = 0; i < eqFilters.length; i++) {
+            const g = eqEnabled ? (Number(eqGains[i]) || 0) : 0;
+            try { eqFilters[i].gain.value = Math.max(-12, Math.min(12, g)); } catch (_) {}
+        }
+    }
+
+    function applyRateToElement(el) {
+        if (!el) return;
         try {
-            if (!el || wiredDecks[idx]) return;
-            const Ctx = window.AudioContext || window.webkitAudioContext;
-            if (!Ctx) return;
-            if (!audioCtx) {
-                audioCtx = new Ctx();
-                analyser = audioCtx.createAnalyser();
-                analyser.fftSize = 256;
-                analyser.smoothingTimeConstant = 0.82;
-                analyser.connect(audioCtx.destination);
-                analyserBins = new Uint8Array(analyser.frequencyBinCount);
+            el.playbackRate = Math.max(0.5, Math.min(1.5, Number(playbackRate) || 1.0));
+            el.preservesPitch = !!preservesPitch;
+            el.webkitPreservesPitch = !!preservesPitch;
+            el.mozPreservesPitch = !!preservesPitch;
+        } catch (_) {}
+    }
+
+    function setDeckGain(idx, gain01, immediate) {
+        const v = Math.max(0, Math.min(1, Number(gain01) || 0));
+        const el = getAudio(idx);
+        if (wiredDecks[idx] && deckGains[idx] && audioCtx) {
+            if (el) {
+                try { if (el.volume !== 1) el.volume = 1; } catch (_) {}
             }
-            const src = audioCtx.createMediaElementSource(el);
-            src.connect(analyser);
-            wiredDecks[idx] = true;
+            try {
+                const now = audioCtx.currentTime;
+                const param = deckGains[idx].gain;
+                param.cancelScheduledValues(now);
+                if (immediate) {
+                    param.setValueAtTime(v, now);
+                } else {
+                    param.setTargetAtTime(v, now, 0.015);
+                }
+            } catch (_) {}
+        } else if (el) {
+            try { el.volume = v; } catch (_) {}
+        }
+    }
+
+    function initAudioGraphOnce() {
+        if (audioGraphInitialized) return;
+        const a0 = getAudio(0);
+        const a1 = getAudio(1);
+        if (!a0 || !a1) return;
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) {
+            audioGraphInitialized = true;
+            return;
+        }
+        try {
+            audioCtx = new Ctx();
+            eqFilters = EQ_FREQS.map((freq, i) => {
+                const f = audioCtx.createBiquadFilter();
+                f.type = i === 0 ? 'lowshelf' : (i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking');
+                f.frequency.value = freq;
+                f.Q.value = 1.4;
+                f.gain.value = 0;
+                return f;
+            });
+            for (let i = 0; i < eqFilters.length - 1; i++) {
+                eqFilters[i].connect(eqFilters[i + 1]);
+            }
+
+            // 8D StereoPanner + программный стерео Impulse Response для ConvolverNode (Reverb)
+            panner8d = (typeof audioCtx.createStereoPanner === 'function') ? audioCtx.createStereoPanner() : null;
+            dryGain = audioCtx.createGain();
+            wetGain = audioCtx.createGain();
+            convolver = audioCtx.createConvolver();
+            try {
+                const sr = audioCtx.sampleRate || 44100;
+                const irLen = Math.floor(sr * 2.4);
+                const irBuf = audioCtx.createBuffer(2, irLen, sr);
+                for (let ch = 0; ch < 2; ch++) {
+                    const data = irBuf.getChannelData(ch);
+                    for (let i = 0; i < irLen; i++) {
+                        const decay = Math.pow(1 - i / irLen, 2.75);
+                        const preDelay = i < Math.floor(sr * 0.015) ? 0.15 : 1.0;
+                        data[i] = (Math.random() * 2 - 1) * decay * preDelay * 0.55;
+                    }
+                }
+                convolver.buffer = irBuf;
+            } catch (_) {}
+
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 256;
+            analyser.smoothingTimeConstant = 0.82;
+
+            const eqOut = eqFilters[eqFilters.length - 1];
+            const fxIn = panner8d ? panner8d : eqOut;
+            if (panner8d) {
+                eqOut.connect(panner8d);
+            }
+            fxIn.connect(dryGain);
+            fxIn.connect(convolver);
+            convolver.connect(wetGain);
+            dryGain.connect(analyser);
+            wetGain.connect(analyser);
+            analyser.connect(audioCtx.destination);
+            analyserBins = new Uint8Array(analyser.frequencyBinCount);
+            analyserWaveBins = new Uint8Array(analyser.fftSize);
+            applyEqNodes();
+            applyReverbAnd8dNodes();
+
+            [a0, a1].forEach((el, idx) => {
+                if (wiredDecks[idx]) return;
+                try {
+                    const g = audioCtx.createGain();
+                    g.gain.value = idx === activeDeck ? (masterVol / 100) : 0;
+                    const src = audioCtx.createMediaElementSource(el);
+                    src.connect(g);
+                    g.connect(eqFilters[0]);
+                    deckGains[idx] = g;
+                    wiredDecks[idx] = true;
+                    el.volume = 1;
+                } catch (_) {}
+            });
+            audioGraphInitialized = true;
+        } catch (_) {
+            audioGraphInitialized = true;
+        }
+    }
+
+    function applyReverbAnd8dNodes() {
+        const effRev = Math.min(100, Math.max(0, reverbPct) + (audio8dOn ? 16 : 0)) / 100;
+        if (dryGain && wetGain && audioCtx) {
+            const now = audioCtx.currentTime;
+            try {
+                dryGain.gain.setTargetAtTime(1.0 - effRev * 0.35, now, 0.04);
+                wetGain.gain.setTargetAtTime(effRev * 0.95, now, 0.04);
+            } catch (_) {
+                dryGain.gain.value = 1.0 - effRev * 0.35;
+                wetGain.gain.value = effRev * 0.95;
+            }
+        }
+        if (audio8dOn) {
+            if (!audio8dTimer) {
+                audio8dTimer = setInterval(() => {
+                    if (!panner8d || !audio8dOn) return;
+                    if (!lastPlaying || document.hidden) return;
+                    audio8dPhase += 0.045;
+                    try {
+                        panner8d.pan.value = Math.sin(audio8dPhase) * 0.82;
+                    } catch (_) {}
+                }, 30);
+            }
+        } else {
+            if (audio8dTimer) {
+                clearInterval(audio8dTimer);
+                audio8dTimer = null;
+            }
+            if (panner8d) {
+                try { panner8d.pan.value = 0; } catch (_) {}
+            }
+        }
+    }
+
+    function safePlay(el) {
+        if (!el) return;
+        try {
+            const pr = el.play();
+            if (pr && typeof pr.catch === 'function') {
+                pr.catch(() => {});
+            }
         } catch (_) {}
     }
 
@@ -201,30 +545,178 @@ window.__spDeck = window.__spDeck || (function() {
         } catch (_) {}
     }
 
+    function hasActiveLoopAB() {
+        return loopA != null && loopB != null && loopB > loopA + 0.35;
+    }
+
     function getAudio(idx) {
         return document.getElementById('sp-audio-' + idx);
     }
 
-    function syncClipVideo(cur, playing) {
-        const v = document.getElementById('sp-clip-video');
-        if (!v) return;
-        v.muted = true;
-        if (playing) {
-            if (v.paused && v.readyState >= 1) {
-                const pr = v.play();
-                if (pr && typeof pr.catch === 'function') pr.catch(() => {});
-            }
+    function updateLoopBracketUi(dur) {
+        const bar = document.getElementById('pb-ab-track');
+        if (!bar) return;
+        if (loopA != null && loopB != null && loopB > loopA && dur > 0) {
+            const left = Math.max(0, Math.min(100, (loopA / dur) * 100));
+            const right = Math.max(left, Math.min(100, (loopB / dur) * 100));
+            bar.style.display = 'block';
+            bar.style.left = left + '%';
+            bar.style.width = Math.max(0.8, right - left) + '%';
         } else {
-            if (!v.paused) {
-                try { v.pause(); } catch (_) {}
-            }
+            bar.style.display = 'none';
         }
-        if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 2) {
-            const target = cur % v.duration;
-            if (Math.abs(v.currentTime - target) > 0.75) {
-                try { v.currentTime = target; } catch (_) {}
-            }
+    }
+
+    function checkLoopAB() {
+        if (loopA == null || loopB == null || loopB <= loopA + 0.35) return;
+        const cur = getAudio(activeDeck);
+        if (!cur || cur.paused || !cur.getAttribute('src')) return;
+        if (cur.currentTime >= loopB) {
+            try { cur.currentTime = loopA; } catch (_) {}
         }
+    }
+
+    function ensureLoopTimer() {
+        if (loopA != null && loopB != null && loopB > loopA + 0.35) {
+            if (!loopPollTimer) {
+                loopPollTimer = setInterval(checkLoopAB, 100);
+            }
+        } else if (loopPollTimer) {
+            clearInterval(loopPollTimer);
+            loopPollTimer = null;
+        }
+    }
+
+    function resetDynamicAccentVars() {
+        const root = document.documentElement;
+        root.style.setProperty('--dynamic-accent', '#1db954');
+        root.style.setProperty('--dynamic-accent-hover', '#1ed760');
+        root.style.setProperty('--dynamic-hero-tint', 'rgba(29, 185, 84, 0.22)');
+    }
+
+    function rgbToHsl(r, g, b) {
+        r /= 255; g /= 255; b /= 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        let h = 0, s = 0, l = (max + min) / 2;
+        if (max !== min) {
+            const d = max - min;
+            s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+            switch (max) {
+                case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+                case g: h = (b - r) / d + 2; break;
+                case b: h = (r - g) / d + 4; break;
+            }
+            h /= 6;
+        }
+        return [h, s, l];
+    }
+
+    function hslToRgb(h, s, l) {
+        function hue2rgb(p, q, t) {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            if (t < 1 / 6) return p + (q - p) * 6 * t;
+            if (t < 1 / 2) return q;
+            if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+            return p;
+        }
+        let r, g, b;
+        if (s === 0) { r = g = b = l; }
+        else {
+            const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+            const p = 2 * l - q;
+            r = hue2rgb(p, q, h + 1 / 3);
+            g = hue2rgb(p, q, h);
+            b = hue2rgb(p, q, h - 1 / 3);
+        }
+        return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+    }
+
+    function extractCoverColor(url) {
+        if (!dynamicThemeOn || !url) {
+            if (!dynamicThemeOn) resetDynamicAccentVars();
+            return;
+        }
+        lastThemeCover = url;
+        try {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = function() {
+                if (!dynamicThemeOn || lastThemeCover !== url) return;
+                try {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = 24;
+                    canvas.height = 24;
+                    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                    if (!ctx) return;
+                    ctx.drawImage(img, 0, 0, 24, 24);
+                    const data = ctx.getImageData(0, 0, 24, 24).data;
+                    let bestR = 29, bestG = 185, bestB = 84;
+                    let sumR = 0, sumG = 0, sumB = 0, wSum = 0;
+                    for (let i = 0; i < data.length; i += 4) {
+                        const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+                        if (a < 180) continue;
+                        const [h, s, l] = rgbToHsl(r, g, b);
+                        if (l < 0.12 || l > 0.90) continue;
+                        const weight = 0.25 + s * s * 3.0 + (1 - Math.abs(l - 0.5)) * 0.8;
+                        sumR += r * weight;
+                        sumG += g * weight;
+                        sumB += b * weight;
+                        wSum += weight;
+                    }
+                    if (wSum > 0.1) {
+                        bestR = sumR / wSum;
+                        bestG = sumG / wSum;
+                        bestB = sumB / wSum;
+                    }
+                    const [bh, bs, bl] = rgbToHsl(bestR, bestG, bestB);
+                    const sAcc = Math.max(0.42, Math.min(0.82, bs * 1.15));
+                    const lAcc = Math.max(0.46, Math.min(0.60, bl));
+                    const [ar, ag, ab] = hslToRgb(bh, sAcc, lAcc);
+                    const [hr, hg, hb] = hslToRgb(bh, Math.min(0.88, sAcc + 0.06), Math.min(0.68, lAcc + 0.08));
+                    const hex = '#' + [ar, ag, ab].map(x => x.toString(16).padStart(2, '0')).join('');
+                    const hexHover = '#' + [hr, hg, hb].map(x => x.toString(16).padStart(2, '0')).join('');
+                    const root = document.documentElement;
+                    root.style.setProperty('--dynamic-accent', hex);
+                    root.style.setProperty('--dynamic-accent-hover', hexHover);
+                    root.style.setProperty('--dynamic-hero-tint', `rgba(${ar}, ${ag}, ${ab}, 0.28)`);
+                } catch (_) {}
+            };
+            img.src = url;
+        } catch (_) {}
+    }
+
+    function bindLyricsScrollPause() {
+        const col = document.querySelector('.imm-lyrics-col');
+        if (!col || col.dataset.spScrollBound) return;
+        col.dataset.spScrollBound = '1';
+        const pauseAuto = () => { userScrollPauseUntil = Date.now() + 5000; };
+        col.addEventListener('wheel', pauseAuto, { passive: true });
+        col.addEventListener('touchmove', pauseAuto, { passive: true });
+    }
+
+    function syncClipVideo(cur, playing) {
+        const videos = document.querySelectorAll('.sp-sync-clip-video, #sp-clip-video, #sp-global-bg-video');
+        if (!videos.length) return;
+        videos.forEach((v) => {
+            v.muted = true;
+            if (playing) {
+                if (v.paused && v.readyState >= 1) {
+                    const pr = v.play();
+                    if (pr && typeof pr.catch === 'function') pr.catch(() => {});
+                }
+            } else {
+                if (!v.paused) {
+                    try { v.pause(); } catch (_) {}
+                }
+            }
+            if (v.readyState >= 1 && isFinite(v.duration) && v.duration > 2) {
+                const target = cur % v.duration;
+                if (Math.abs(v.currentTime - target) > 0.75) {
+                    try { v.currentTime = target; } catch (_) {}
+                }
+            }
+        });
     }
 
     function fmt(sec) {
@@ -235,6 +727,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function updateSyncedLyrics(curSec) {
+        bindLyricsScrollPause();
         const nodes = document.querySelectorAll('.lyric-line[data-ts]');
         if (!nodes.length) { lastActiveLyricIdx = -1; return; }
         let activeIdx = -1;
@@ -249,8 +742,17 @@ window.__spDeck = window.__spDeck || (function() {
             nodes[i].classList.toggle('active', i === activeIdx);
             nodes[i].classList.toggle('past', i < activeIdx);
         }
-        if (activeIdx >= 0) {
-            try { nodes[activeIdx].scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+        if (activeIdx >= 0 && Date.now() > userScrollPauseUntil) {
+            try {
+                const node = nodes[activeIdx];
+                const col = node.closest('.imm-lyrics-col');
+                if (col) {
+                    const colRect = col.getBoundingClientRect();
+                    const nodeRect = node.getBoundingClientRect();
+                    const targetTop = col.scrollTop + (nodeRect.top - colRect.top) - (colRect.height * 0.45) + (nodeRect.height * 0.5);
+                    col.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+                }
+            } catch (_) {}
         }
     }
 
@@ -287,6 +789,7 @@ window.__spDeck = window.__spDeck || (function() {
         if (md && dur > 0) md.textContent = durStr;
         if (mf) mf.style.width = pct + '%';
 
+        updateLoopBracketUi(dur);
         updateImmersiveProgress(cur, dur);
         syncClipVideo(cur, lastPlaying);
         updateSyncedLyrics(cur);
@@ -295,6 +798,8 @@ window.__spDeck = window.__spDeck || (function() {
     function resetProgressUi() {
         lastCurSec = 0;
         lastDurSec = 0;
+        listenAccumSec = 0;
+        listenLastTime = 0;
         const s = document.getElementById('pb-scrub');
         const ms = document.getElementById('mob-scrub');
         const is_s = document.getElementById('imm-scrub');
@@ -309,6 +814,7 @@ window.__spDeck = window.__spDeck || (function() {
         if (ic) ic.textContent = '0:00';
         if (ir) ir.textContent = '-0:00';
         if (mf) mf.style.width = '0%';
+        updateLoopBracketUi(0);
     }
 
     function clearFade() {
@@ -316,13 +822,18 @@ window.__spDeck = window.__spDeck || (function() {
         fading = false;
     }
 
+    function stopTransitionMonitor() {
+        if (transitionTimer) { clearInterval(transitionTimer); transitionTimer = null; }
+    }
+
     function resetAudioDeck(idx) {
         deckFallbacks[idx] = [];
+        setDeckGain(idx, 0, true);
         const a = getAudio(idx);
         if (!a) return;
         try {
             a.pause();
-            a.volume = 0;
+            if (!wiredDecks[idx]) a.volume = 0;
             a.removeAttribute('src');
             a.load();
         } catch (_) {}
@@ -343,34 +854,126 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
+    function triggerAudioRetry(errCode, reqId, resumeSec) {
+        const inp = document.getElementById('sp-audio-retry-input');
+        if (inp) {
+            const sec = (isFinite(resumeSec) && resumeSec > 3) ? resumeSec.toFixed(1) : '0';
+            inp.value = String(errCode) + '|' + String(reqId) + '|' + sec;
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+            triggerError('Ошибка воспроизведения потока (HTML5 код ' + errCode + ').');
+        }
+    }
+
+    function triggerListen30s(secs) {
+        const inp = document.getElementById('sp-listen-30s');
+        if (inp) {
+            inp.value = String(Math.max(30, Math.round(secs)));
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    }
+
+    function clearOldDeckResetTimer() {
+        if (oldDeckResetTimer) { clearTimeout(oldDeckResetTimer); oldDeckResetTimer = null; }
+    }
+
     function finishAudioFadeNow() {
         if (!fading) return;
         clearFade();
+        clearOldDeckResetTimer();
         const oldIdx = activeDeck;
         const newIdx = 1 - activeDeck;
         resetAudioDeck(oldIdx);
         activeDeck = newIdx;
         const nxt = getAudio(activeDeck);
-        if (nxt) nxt.volume = Math.max(0, Math.min(1, masterVol / 100));
+        if (nxt) {
+            setDeckGain(activeDeck, masterVol / 100, true);
+            applyRateToElement(nxt);
+        }
+        if (pendingPreload) {
+            const p = pendingPreload;
+            pendingPreload = null;
+            if (p.reqId == null || Number(p.reqId) === currentReqId) {
+                loadPreloadIntoInactiveDeck(p.sourced, p.reqId);
+            }
+        }
+    }
+
+    function loadPreloadIntoInactiveDeck(sourced, reqId) {
+        if (reqId != null && Number(reqId) !== currentReqId) return;
+        if (!sourced || !sourced.streamUrl) return;
+        if (fading) {
+            pendingPreload = { sourced, reqId };
+            return;
+        }
+        clearOldDeckResetTimer();
+        const othIdx = 1 - activeDeck;
+        const oth = getAudio(othIdx);
+        if (!oth) return;
+        resetAudioDeck(othIdx);
+        deckFallbacks[othIdx] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
+        setDeckGain(othIdx, 0, true);
+        oth.src = sourced.streamUrl;
+        oth.load();
+        applyRateToElement(oth);
+        nextAudioReady = true;
+    }
+
+    function startGaplessSwap() {
+        if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return false;
+        const oldIdx = activeDeck;
+        const nxtIdx = 1 - activeDeck;
+        const nxt = getAudio(nxtIdx);
+        if (!nxt || !nxt.getAttribute('src')) return false;
+
+        clearOldDeckResetTimer();
+        pendingPreload = null;
+        nextAudioReady = false;
+        activeDeck = nxtIdx;
+        initAudioGraphOnce();
+        resumeAnalyser();
+        applyRateToElement(nxt);
+        setDeckGain(nxtIdx, masterVol / 100, true);
+        setDeckGain(oldIdx, 0, true);
+        safePlay(nxt);
+        oldDeckResetTimer = setTimeout(() => {
+            oldDeckResetTimer = null;
+            if (activeDeck !== oldIdx && !nextAudioReady) resetAudioDeck(oldIdx);
+        }, 25);
+
+        lastActiveLyricIdx = -1;
+        listenAccumSec = 0;
+        listenLastTime = 0;
+        listenTrackEpoch++;
+        preloadAskedEpoch = -1;
+        const adv = document.getElementById('sp-crossfade-advance');
+        if (adv) adv.click();
+        return true;
     }
 
     function startAudioCrossfade() {
-        if (fading || !nextAudioReady) return;
-        const cur = getAudio(activeDeck);
-        const nxt = getAudio(1 - activeDeck);
+        if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return;
+        const curIdx = activeDeck;
+        const nxtIdx = 1 - activeDeck;
+        const cur = getAudio(curIdx);
+        const nxt = getAudio(nxtIdx);
         if (!cur || !nxt || !nxt.getAttribute('src')) return;
 
         fading = true;
         nextAudioReady = false;
-        ensureAnalyser(nxt, 1 - activeDeck);
+        initAudioGraphOnce();
         resumeAnalyser();
-        nxt.volume = 0;
-        const pr = nxt.play();
-        if (pr && typeof pr.catch === 'function') pr.catch(() => {});
+        applyRateToElement(nxt);
+        setDeckGain(nxtIdx, 0, true);
+        safePlay(nxt);
 
-        const steps = Math.max(10, crossfadeSec * 20);
+        const steps = Math.max(10, Math.round(crossfadeSec * 25));
         let step = 0;
         lastActiveLyricIdx = -1;
+        listenAccumSec = 0;
+        listenLastTime = 0;
+        listenTrackEpoch++;
+        preloadAskedEpoch = -1;
         const adv = document.getElementById('sp-crossfade-advance');
         if (adv) adv.click();
 
@@ -378,12 +981,49 @@ window.__spDeck = window.__spDeck || (function() {
             step++;
             const t = Math.min(1, step / steps);
             const vMax = Math.max(0, Math.min(1, masterVol / 100));
-            try { cur.volume = Math.max(0, Math.cos(t * Math.PI * 0.5) * vMax); } catch (_) {}
-            try { nxt.volume = Math.min(vMax, Math.sin(t * Math.PI * 0.5) * vMax); } catch (_) {}
+            setDeckGain(curIdx, Math.cos(t * Math.PI * 0.5) * vMax, false);
+            setDeckGain(nxtIdx, Math.sin(t * Math.PI * 0.5) * vMax, false);
             if (step >= steps) {
                 finishAudioFadeNow();
             }
-        }, 50);
+        }, 40);
+    }
+
+    function checkAutoTransition() {
+        const el = getAudio(activeDeck);
+        if (!el || el.paused || !el.getAttribute('src')) return;
+        const dur = el.duration;
+        const cur = el.currentTime || 0;
+        if (!isFinite(dur) || dur <= 0) return;
+        const rem = dur - cur;
+
+        // Резервная предзагрузка за 20 сек до конца, если nextAudioReady ещё false
+        if (!nextAudioReady && !fading && !suppressAutoAdvance && preloadAskedEpoch !== listenTrackEpoch && rem <= 20 && rem > 1.0) {
+            preloadAskedEpoch = listenTrackEpoch;
+            const preBtn = document.getElementById('sp-preload-next-trigger');
+            if (preBtn) preBtn.click();
+        }
+
+        if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return;
+
+        if (crossfadeSec > 0) {
+            if (rem <= crossfadeSec && rem > 0.25) {
+                startAudioCrossfade();
+            } else if (rem <= 0.25 && rem >= 0.0) {
+                startGaplessSwap();
+            }
+        } else if (gaplessEnabled) {
+            // Бесшовный Gapless: старт второй деки за ~0.15с до конца текущего трека
+            if (rem <= 0.16 && rem >= 0.0) {
+                startGaplessSwap();
+            }
+        }
+    }
+
+    function startTransitionMonitor() {
+        if (!transitionTimer) {
+            transitionTimer = setInterval(checkAutoTransition, 80);
+        }
     }
 
     function ensureAudioListeners() {
@@ -393,73 +1033,107 @@ window.__spDeck = window.__spDeck || (function() {
         if (!a0 || !a1) return;
         audioBound = true;
 
+        try {
+            let vp = document.querySelector('meta[name="viewport"]');
+            if (!vp) {
+                vp = document.createElement('meta');
+                vp.name = 'viewport';
+                document.head.appendChild(vp);
+            }
+            vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
+        } catch (_) {}
+
+        const unlockIosAudio = () => { resumeAnalyser(); };
+        document.addEventListener('touchstart', unlockIosAudio, { once: true, passive: true });
+        document.addEventListener('pointerdown', unlockIosAudio, { once: true, passive: true });
+
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
+            el.setAttribute('playsinline', '');
+            el.setAttribute('webkit-playsinline', 'true');
             el.addEventListener('playing', () => {
                 if (idx !== activeDeck) return;
                 resumeAnalyser();
+                applyRateToElement(el);
                 if (!fading) {
-                    el.volume = Math.max(0, Math.min(1, masterVol / 100));
+                    setDeckGain(idx, masterVol / 100, true);
                 }
+                startTransitionMonitor();
                 triggerState(true);
             });
             el.addEventListener('pause', () => {
                 if (idx !== activeDeck || el.ended || fading) return;
+                stopTransitionMonitor();
                 triggerState(false);
             });
             el.addEventListener('timeupdate', () => {
                 if (idx !== activeDeck) return;
                 const dur = el.duration;
                 const cur = el.currentTime || 0;
+                if (!el.paused) {
+                    const delta = cur - listenLastTime;
+                    if (delta > 0 && delta < 2.2) {
+                        listenAccumSec += delta;
+                        if (listenAccumSec >= 30 && reportedListenEpoch !== listenTrackEpoch) {
+                            reportedListenEpoch = listenTrackEpoch;
+                            triggerListen30s(listenAccumSec);
+                        }
+                    }
+                }
+                listenLastTime = cur;
+                checkLoopAB();
                 if (isFinite(dur) && dur > 0) {
                     updateProgressUi(cur, dur);
-                    const rem = dur - cur;
-                    if (!el.paused && crossfadeSec > 0 && nextAudioReady && !fading && rem <= crossfadeSec && rem > 0.25) {
-                        startAudioCrossfade();
-                    }
+                    checkAutoTransition();
                 }
             });
             el.addEventListener('ended', () => {
                 if (idx !== activeDeck) return;
+                if (hasActiveLoopAB()) {
+                    try { el.currentTime = loopA; } catch (_) {}
+                    safePlay(el);
+                    return;
+                }
                 if (fading) {
                     finishAudioFadeNow();
                     return;
                 }
-                if (gaplessEnabled && nextAudioReady) {
-                    const nxtIdx = 1 - activeDeck;
-                    const nxt = getAudio(nxtIdx);
-                    if (nxt && nxt.getAttribute('src')) {
-                        nextAudioReady = false;
-                        resetAudioDeck(activeDeck);
-                        activeDeck = nxtIdx;
-                        ensureAnalyser(nxt, activeDeck);
-                        resumeAnalyser();
-                        nxt.volume = Math.max(0, Math.min(1, masterVol / 100));
-                        const pr = nxt.play();
-                        if (pr && typeof pr.catch === 'function') pr.catch(() => {});
-                        lastActiveLyricIdx = -1;
-                        const adv = document.getElementById('sp-crossfade-advance');
-                        if (adv) adv.click();
-                        return;
-                    }
+                if (!suppressAutoAdvance && nextAudioReady) {
+                    if (startGaplessSwap()) return;
                 }
+                stopTransitionMonitor();
                 lastActiveLyricIdx = -1;
                 const btn = document.getElementById('sp-ended-trigger');
                 if (btn) btn.click();
             });
             el.addEventListener('error', () => {
-                if (idx !== activeDeck) return;
                 if (!el.getAttribute('src')) return;
                 const nextFallback = (deckFallbacks[idx] || []).shift();
+                if (idx !== activeDeck) {
+                    if (nextFallback) {
+                        el.src = nextFallback;
+                        el.load();
+                        applyRateToElement(el);
+                    } else {
+                        nextAudioReady = false;
+                        resetAudioDeck(idx);
+                    }
+                    return;
+                }
                 if (nextFallback) {
                     el.src = nextFallback;
                     el.load();
-                    const pr = el.play();
-                    if (pr && typeof pr.catch === 'function') pr.catch(() => {});
+                    applyRateToElement(el);
+                    safePlay(el);
                 } else {
                     const errCode = el.error ? el.error.code : 0;
+                    const resumeSec = (isFinite(el.currentTime) && el.currentTime > 3) ? el.currentTime : 0;
                     resetAudioDeck(idx);
-                    triggerError('Ошибка воспроизведения потока (HTML5 код ' + errCode + '). Попробуй следующий трек или обнови.');
+                    if (errCode === 2 || errCode === 4) {
+                        triggerAudioRetry(errCode, currentReqId, resumeSec);
+                    } else {
+                        triggerError('Ошибка воспроизведения потока (HTML5 код ' + errCode + '). Попробуй выбрать другой источник.');
+                    }
                 }
             });
         });
@@ -472,23 +1146,35 @@ window.__spDeck = window.__spDeck || (function() {
             if (id < currentReqId) return;
             currentReqId = id;
             lastActiveLyricIdx = -1;
+            listenTrackEpoch++;
+            preloadAskedEpoch = -1;
             clearFade();
+            clearOldDeckResetTimer();
+            pendingPreload = null;
+            stopTransitionMonitor();
             nextAudioReady = false;
             resetAudioDeck(0);
             resetAudioDeck(1);
             resetProgressUi();
         },
-        playNow(sourced, reqId) {
+        playNow(sourced, reqId, resumeSec) {
             ensureAudioListeners();
             const id = reqId != null ? Number(reqId) : (currentReqId + 1);
             if (id < currentReqId) return;
             currentReqId = id;
             lastActiveLyricIdx = -1;
+            listenTrackEpoch++;
+            preloadAskedEpoch = -1;
             clearFade();
+            clearOldDeckResetTimer();
+            pendingPreload = null;
+            stopTransitionMonitor();
             nextAudioReady = false;
-            resetProgressUi();
+            const seekAfter = (resumeSec != null && isFinite(Number(resumeSec)) && Number(resumeSec) > 3) ? Number(resumeSec) : 0;
+            if (seekAfter <= 0) {
+                resetProgressUi();
+            }
 
-            // При новом клике принудительно ставим на паузу и сбрасываем src неактивной деки
             resetAudioDeck(1 - activeDeck);
 
             if (!sourced || !sourced.streamUrl) {
@@ -498,31 +1184,74 @@ window.__spDeck = window.__spDeck || (function() {
             }
             const cur = getAudio(activeDeck);
             if (!cur) return;
-            ensureAnalyser(cur, activeDeck);
+            initAudioGraphOnce();
             resumeAnalyser();
             try { cur.pause(); } catch (_) {}
             deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
-            cur.volume = Math.max(0, Math.min(1, masterVol / 100));
+            setDeckGain(activeDeck, masterVol / 100, true);
             cur.src = sourced.streamUrl;
             cur.load();
-            const pr = cur.play();
-            if (pr && typeof pr.catch === 'function') {
-                pr.catch(() => {});
+            if (seekAfter > 0) {
+                const onMeta = () => {
+                    try {
+                        if (isFinite(cur.duration) && seekAfter < cur.duration - 1.5) {
+                            cur.currentTime = seekAfter;
+                        }
+                    } catch (_) {}
+                };
+                cur.addEventListener('loadedmetadata', onMeta, { once: true });
             }
+            applyRateToElement(cur);
+            safePlay(cur);
         },
         preloadNext(sourced, reqId) {
             ensureAudioListeners();
-            if (reqId != null && Number(reqId) !== currentReqId) return;
-            if (!sourced || !sourced.streamUrl) return;
-            const othIdx = 1 - activeDeck;
-            const oth = getAudio(othIdx);
-            if (!oth) return;
-            resetAudioDeck(othIdx);
-            deckFallbacks[othIdx] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
-            oth.volume = 0;
-            oth.src = sourced.streamUrl;
-            oth.load();
-            nextAudioReady = true;
+            loadPreloadIntoInactiveDeck(sourced, reqId);
+        },
+        play() {
+            ensureAudioListeners();
+            const cur = getAudio(activeDeck);
+            if (!cur || !cur.getAttribute('src')) return;
+            initAudioGraphOnce();
+            resumeAnalyser();
+            applyRateToElement(cur);
+            setDeckGain(activeDeck, masterVol / 100, true);
+            safePlay(cur);
+        },
+        pause() {
+            ensureAudioListeners();
+            if (fading) finishAudioFadeNow();
+            stopTransitionMonitor();
+            const cur = getAudio(activeDeck);
+            if (cur) { try { cur.pause(); } catch (_) {} }
+        },
+        stopAndReset() {
+            currentReqId++;
+            if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
+            if (oldDeckResetTimer) { clearTimeout(oldDeckResetTimer); oldDeckResetTimer = null; }
+            stopTransitionMonitor();
+            fading = false;
+            nextAudioReady = false;
+            pendingPreload = null;
+            deckFallbacks = [[], []];
+            loopA = null;
+            loopB = null;
+            lastCurSec = 0;
+            lastDurSec = 0;
+            lastPlaying = false;
+            lastActiveLyricIdx = -1;
+            [0, 1].forEach((d) => {
+                const el = getAudio(d);
+                if (el) {
+                    try {
+                        el.pause();
+                        el.removeAttribute('src');
+                        el.load();
+                    } catch (_) {}
+                }
+            });
+            updateImmersiveProgress(0, 0);
+            syncClipVideo(0, false);
         },
         toggle() {
             ensureAudioListeners();
@@ -530,11 +1259,13 @@ window.__spDeck = window.__spDeck || (function() {
             const cur = getAudio(activeDeck);
             if (!cur || !cur.getAttribute('src')) return;
             if (cur.paused) {
-                ensureAnalyser(cur, activeDeck);
+                initAudioGraphOnce();
                 resumeAnalyser();
-                cur.volume = Math.max(0, Math.min(1, masterVol / 100));
-                cur.play().catch(() => {});
+                applyRateToElement(cur);
+                setDeckGain(activeDeck, masterVol / 100, true);
+                safePlay(cur);
             } else {
+                stopTransitionMonitor();
                 cur.pause();
             }
         },
@@ -545,6 +1276,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (cur && isFinite(cur.duration) && cur.duration > 0) {
                 cur.currentTime = (p / 100) * cur.duration;
                 syncClipVideo(cur.currentTime, !cur.paused);
+                checkAutoTransition();
             }
         },
         seekToSec(sec) {
@@ -552,18 +1284,18 @@ window.__spDeck = window.__spDeck || (function() {
             if (fading) finishAudioFadeNow();
             const cur = getAudio(activeDeck);
             if (cur && cur.getAttribute('src')) {
-                ensureAnalyser(cur, activeDeck);
+                initAudioGraphOnce();
                 resumeAnalyser();
                 cur.currentTime = t;
                 syncClipVideo(t, true);
-                cur.play().catch(() => {});
+                safePlay(cur);
+                checkAutoTransition();
             }
         },
         setVolume(vol) {
             masterVol = Math.max(0, Math.min(100, Number(vol)));
             if (!fading) {
-                const cur = getAudio(activeDeck);
-                if (cur) cur.volume = masterVol / 100;
+                setDeckGain(activeDeck, masterVol / 100, false);
             }
         },
         setCrossfade(sec) {
@@ -572,12 +1304,80 @@ window.__spDeck = window.__spDeck || (function() {
         setGapless(enabled) {
             gaplessEnabled = !!enabled;
         },
+        setSuppressAutoAdvance(flag) {
+            suppressAutoAdvance = !!flag;
+        },
+        setEq(enabled, gainsArr) {
+            eqEnabled = !!enabled;
+            if (Array.isArray(gainsArr) && gainsArr.length === 10) {
+                eqGains = gainsArr.map(v => Math.max(-12, Math.min(12, Number(v) || 0)));
+            }
+            const cur = getAudio(activeDeck);
+            if (cur && cur.getAttribute('src')) initAudioGraphOnce();
+            applyEqNodes();
+        },
+        setPlaybackRate(rate, preserve) {
+            playbackRate = Math.max(0.5, Math.min(1.5, Number(rate) || 1.0));
+            preservesPitch = !!preserve;
+            applyRateToElement(getAudio(0));
+            applyRateToElement(getAudio(1));
+        },
+        setReverb(pct) {
+            reverbPct = Math.max(0, Math.min(100, Number(pct) || 0));
+            const cur = getAudio(activeDeck);
+            if (cur && cur.getAttribute('src') && (reverbPct > 0 || audio8dOn)) initAudioGraphOnce();
+            applyReverbAnd8dNodes();
+        },
+        set8dAudio(enabled) {
+            audio8dOn = !!enabled;
+            const cur = getAudio(activeDeck);
+            if (cur && cur.getAttribute('src') && (reverbPct > 0 || audio8dOn)) initAudioGraphOnce();
+            applyReverbAnd8dNodes();
+        },
+        setLoopAB(aSec, bSec) {
+            loopA = (aSec != null && isFinite(Number(aSec))) ? Math.max(0, Number(aSec)) : null;
+            loopB = (bSec != null && isFinite(Number(bSec))) ? Math.max(0, Number(bSec)) : null;
+            updateLoopBracketUi(lastDurSec);
+            ensureLoopTimer();
+        },
+        captureLoopPoint(which) {
+            const cur = getAudio(activeDeck);
+            const sec = (cur && isFinite(cur.currentTime)) ? cur.currentTime : lastCurSec;
+            const inp = document.getElementById('sp-loop-point-input');
+            if (inp) {
+                inp.value = which + ':' + sec.toFixed(2);
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        },
+        setDynamicTheme(enabled, coverUrl) {
+            dynamicThemeOn = !!enabled;
+            document.body.classList.toggle('dynamic-theme', dynamicThemeOn);
+            if (!dynamicThemeOn) {
+                resetDynamicAccentVars();
+            } else if (coverUrl) {
+                extractCoverColor(coverUrl);
+            }
+        },
+        setUiTheme(themeId, coverUrl) {
+            const t = String(themeId || 'classic');
+            document.documentElement.dataset.theme = t;
+            try { localStorage.setItem('spotirust_theme', t); } catch (_) {}
+            const isDyn = t === 'dynamic';
+            dynamicThemeOn = isDyn;
+            document.body.classList.toggle('dynamic-theme', isDyn);
+            if (!isDyn) {
+                resetDynamicAccentVars();
+            } else if (coverUrl) {
+                extractCoverColor(coverUrl);
+            }
+        },
         getAnalyserData() {
             if (!lastPlaying || !analyser || !analyserBins) {
-                return { active: false, bass: 0, mid: 0, high: 0 };
+                return { active: false, playing: !!lastPlaying, bass: 0, mid: 0, high: 0, bins: null, wave: null };
             }
             try {
                 analyser.getByteFrequencyData(analyserBins);
+                if (analyserWaveBins) analyser.getByteTimeDomainData(analyserWaveBins);
                 let b = 0, m = 0, h = 0;
                 for (let i = 0; i < 8; i++) b += analyserBins[i];
                 for (let i = 8; i < 32; i++) m += analyserBins[i];
@@ -585,10 +1385,52 @@ window.__spDeck = window.__spDeck || (function() {
                 const bn = b / (8 * 255);
                 const mn = m / (24 * 255);
                 const hn = h / (40 * 255);
-                return { active: (bn + mn + hn) > 0.01, bass: bn, mid: mn, high: hn };
+                return { active: (bn + mn + hn) > 0.008, playing: true, bass: bn, mid: mn, high: hn, bins: analyserBins, wave: analyserWaveBins };
             } catch (_) {
-                return { active: false, bass: 0, mid: 0, high: 0 };
+                return { active: false, playing: !!lastPlaying, bass: 0, mid: 0, high: 0, bins: null, wave: null };
             }
+        },
+        isPlaying() {
+            return !!lastPlaying;
+        },
+        setMediaSession(title, artist, album, coverUrl, playing) {
+            if (!('mediaSession' in navigator)) return;
+            try {
+                if (!window.__spMsBound) {
+                    window.__spMsBound = true;
+                    const bind = (act, fn) => {
+                        try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
+                    };
+                    bind('play', () => window.__spDeck?.play());
+                    bind('pause', () => window.__spDeck?.pause());
+                    bind('previoustrack', () => {
+                        const b = document.getElementById('sp-ms-prev');
+                        if (b) b.click();
+                    });
+                    bind('nexttrack', () => {
+                        const b = document.getElementById('sp-ms-next');
+                        if (b) b.click();
+                    });
+                    bind('seekto', (details) => {
+                        if (details && isFinite(Number(details.seekTime))) {
+                            window.__spDeck?.seekToSec(Number(details.seekTime));
+                        }
+                    });
+                }
+                if (title) {
+                    const artwork = coverUrl ? [{ src: coverUrl, sizes: '512x512' }] : [];
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: String(title),
+                        artist: String(artist || ''),
+                        album: String(album || ''),
+                        artwork
+                    });
+                    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+                } else {
+                    navigator.mediaSession.metadata = null;
+                    navigator.mediaSession.playbackState = 'none';
+                }
+            } catch (_) {}
         },
         syncImmersiveUi() {
             lastActiveLyricIdx = -1;
@@ -601,9 +1443,10 @@ window.__spDeck = window.__spDeck || (function() {
 
 window.__spViz = window.__spViz || (function() {
     let rafId = null;
-    let accent = '#c94c5b';
+    let accent = '#1db954';
     let intensity = 75;
     let bgClipActive = false;
+    let mode = 'bars';
     let t = 0;
     let particles = [];
     for (let i = 0; i < 70; i++) {
@@ -620,14 +1463,14 @@ window.__spViz = window.__spViz || (function() {
 
     function hexToRgb(hex) {
         const clean = String(hex || '').replace('#', '');
-        if (clean.length !== 6) return [201, 76, 91];
+        if (clean.length !== 6) return [29, 185, 84];
         const n = parseInt(clean, 16);
-        if (isNaN(n)) return [201, 76, 91];
+        if (isNaN(n)) return [29, 185, 84];
         return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
     }
 
-    function clearCanvas() {
-        const canvas = document.getElementById('sp-viz-canvas');
+    function clearEl(id) {
+        const canvas = document.getElementById(id);
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -636,121 +1479,178 @@ window.__spViz = window.__spViz || (function() {
         }
     }
 
+    function resetCoverPulse() {
+        const el = document.querySelector('.imm-cover-wrap');
+        if (el) {
+            el.style.transform = '';
+            el.style.boxShadow = '';
+        }
+    }
+
+    function clearAll() {
+        clearEl('sp-viz-canvas');
+        resetCoverPulse();
+    }
+
     function frame() {
-        const canvas = document.getElementById('sp-viz-canvas');
-        if (!canvas) {
+        const playing = window.__spDeck && window.__spDeck.isPlaying ? window.__spDeck.isPlaying() : false;
+        if (document.hidden || mode === 'off' || !playing) {
             rafId = null;
+            clearAll();
             return;
         }
-        const rect = canvas.getBoundingClientRect();
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const w = Math.max(1, Math.floor(rect.width));
-        const h = Math.max(1, Math.floor(rect.height));
-        if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-            canvas.width = Math.floor(w * dpr);
-            canvas.height = Math.floor(h * dpr);
-        }
-        const ctx = canvas.getContext('2d');
-        if (!ctx) { rafId = requestAnimationFrame(frame); return; }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, w, h);
-
-        const rawScale = Math.max(0, Math.min(1, intensity / 100));
-        if (rawScale <= 0.005) {
-            rafId = null;
-            return;
-        }
-        const eff = rawScale * (bgClipActive ? 0.55 : 1.0);
-        const ampScale = 0.45 + 0.55 * eff;
-
         const data = (window.__spDeck && window.__spDeck.getAnalyserData)
             ? window.__spDeck.getAnalyserData()
-            : { active: false, bass: 0, mid: 0, high: 0 };
+            : { active: false, playing: false, bass: 0, mid: 0, high: 0, bins: null, wave: null };
 
-        t += 0.016 + (data.active ? data.bass * 0.018 * ampScale : 0);
-        const bass = (data.active ? data.bass : 0.12 + 0.05 * Math.sin(t * 1.1)) * ampScale;
-        const mid = (data.active ? data.mid : 0.08 + 0.04 * Math.cos(t * 0.9)) * ampScale;
-        const high = (data.active ? data.high : 0.06 + 0.03 * Math.sin(t * 1.7)) * ampScale;
+        t += 0.016 + (data.active ? data.bass * 0.02 : 0);
 
-        const [cr, cg, cb] = hexToRgb(accent);
-        const cx = w * 0.62;
-        const cy = h * 0.50;
-        const baseR = Math.min(w, h) * (0.29 + bass * 0.09);
-
-        // Мягкое радиальное свечение за орбитальным кольцом
-        const glow = ctx.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, baseR * 2.15);
-        glow.addColorStop(0, `rgba(${Math.min(255, cr + 40)}, ${Math.min(255, cg + 35)}, ${Math.min(255, cb + 45)}, ${(0.20 + bass * 0.16) * eff})`);
-        glow.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${(0.09 + mid * 0.08) * eff})`);
-        glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = glow;
-        ctx.fillRect(0, 0, w, h);
-
-        // 5 реактивных гармонических орбитальных волн (интенсивность настраивается ползунком)
-        ctx.save();
-        ctx.globalCompositeOperation = 'lighter';
-        const rings = 5;
-        const segs = 120;
-        for (let rIdx = 0; rIdx < rings; rIdx++) {
-            const p = rIdx / (rings - 1);
-            const alpha = (0.22 + (1 - p) * 0.34 + bass * 0.18) * eff;
-            const width = 1.0 + (rIdx % 2 === 0 ? 1.1 : 0.45) + bass * 0.85;
-            const rBase = baseR * (0.78 + p * 0.42);
-            const freq1 = 3 + (rIdx % 3);
-            const freq2 = 5 + rIdx;
-            const rr = Math.min(255, cr + Math.round(65 + p * 35));
-            const gg = Math.min(255, cg + Math.round(28 + (1 - p) * 40));
-            const bb = Math.min(255, cb + Math.round(52 + p * 30));
-
-            ctx.beginPath();
-            for (let i = 0; i <= segs; i++) {
-                const a = (i / segs) * Math.PI * 2;
-                const w1 = Math.sin(a * freq1 + t * (0.9 + rIdx * 0.18)) * (12 * ampScale + bass * 42);
-                const w2 = Math.cos(a * freq2 - t * (1.25 - rIdx * 0.12)) * (8 * ampScale + mid * 30);
-                const w3 = Math.sin(a * 9 + t * 2.1 + rIdx) * (high * 18);
-                const rad = rBase + w1 + w2 + w3;
-                const x = cx + Math.cos(a) * rad * 1.16;
-                const y = cy + Math.sin(a) * rad * 0.94;
-                if (i === 0) ctx.moveTo(x, y);
-                else ctx.lineTo(x, y);
+        const canvas = document.getElementById('sp-viz-canvas');
+        const rawScale = Math.max(0, Math.min(1, intensity / 100));
+        if (canvas && rawScale > 0.005) {
+            const rect = canvas.getBoundingClientRect();
+            const dpr = Math.min(2, window.devicePixelRatio || 1);
+            const w = Math.max(1, Math.floor(rect.width));
+            const h = Math.max(1, Math.floor(rect.height));
+            if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+                canvas.width = Math.floor(w * dpr);
+                canvas.height = Math.floor(h * dpr);
             }
-            ctx.closePath();
-            ctx.strokeStyle = `rgba(${rr}, ${gg}, ${bb}, ${Math.min(0.85, alpha)})`;
-            ctx.lineWidth = width;
-            ctx.stroke();
-        }
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                ctx.clearRect(0, 0, w, h);
 
-        // Тёплые светящиеся частицы
-        for (let i = 0; i < particles.length; i++) {
-            const pt = particles[i];
-            pt.x += pt.vx * (1 + bass * 1.8);
-            pt.y += pt.vy * (1 + bass * 1.5);
-            if (pt.x < -0.02) pt.x = 1.02;
-            if (pt.x > 1.02) pt.x = -0.02;
-            if (pt.y < -0.02) pt.y = 1.02;
-            const twinkle = 0.65 + 0.35 * Math.sin(t * 2.4 + pt.phase);
-            ctx.fillStyle = `rgba(${Math.min(255, cr + 90)}, ${Math.min(255, cg + 75)}, ${Math.min(255, cb + 85)}, ${pt.a * twinkle * eff})`;
-            ctx.beginPath();
-            ctx.arc(pt.x * w, pt.y * h, pt.r * (1 + bass * 0.55), 0, Math.PI * 2);
-            ctx.fill();
+                const eff = rawScale * (bgClipActive ? 0.55 : 1.0);
+                const ampScale = 0.45 + 0.55 * eff;
+                const bass = (data.active ? data.bass : 0.12 + 0.05 * Math.sin(t * 1.1)) * ampScale;
+                const mid = (data.active ? data.mid : 0.08 + 0.04 * Math.cos(t * 0.9)) * ampScale;
+                const high = (data.active ? data.high : 0.06 + 0.03 * Math.sin(t * 1.7)) * ampScale;
+                const [cr, cg, cb] = hexToRgb(accent);
+
+                if (mode === 'bars' && data.bins) {
+                    const count = 48;
+                    const gap = 6;
+                    const totalW = Math.min(w * 0.88, 960);
+                    const startX = (w - totalW) * 0.5;
+                    const bw = Math.max(4, (totalW - gap * (count - 1)) / count);
+                    const baseY = h - 22;
+                    const maxH = h * 0.34 * eff;
+                    for (let i = 0; i < count; i++) {
+                        const bi = Math.min(data.bins.length - 1, Math.floor((i / count) * 72));
+                        const v = data.bins[bi] / 255;
+                        const bh = Math.max(4, v * maxH);
+                        const x = startX + i * (bw + gap);
+                        const grad = ctx.createLinearGradient(x, baseY - bh, x, baseY);
+                        grad.addColorStop(0, `rgba(${Math.min(255, cr + 70)}, ${Math.min(255, cg + 70)}, ${Math.min(255, cb + 70)}, ${0.72 * eff})`);
+                        grad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, ${0.14 * eff})`);
+                        ctx.fillStyle = grad;
+                        ctx.beginPath();
+                        if (ctx.roundRect) ctx.roundRect(x, baseY - bh, bw, bh, 4);
+                        else ctx.rect(x, baseY - bh, bw, bh);
+                        ctx.fill();
+                    }
+                } else if (mode === 'wave' && data.wave) {
+                    ctx.save();
+                    ctx.globalCompositeOperation = 'lighter';
+                    for (let layer = 0; layer < 2; layer++) {
+                        ctx.beginPath();
+                        const len = data.wave.length;
+                        for (let i = 0; i < len; i++) {
+                            const x = (i / (len - 1)) * w;
+                            const v = (data.wave[i] - 128) / 128;
+                            const y = h * (0.55 + layer * 0.04) + v * (h * 0.24 * eff) * (layer === 0 ? 1 : -0.65);
+                            if (i === 0) ctx.moveTo(x, y);
+                            else ctx.lineTo(x, y);
+                        }
+                        ctx.strokeStyle = layer === 0
+                            ? `rgba(${Math.min(255, cr + 75)}, ${Math.min(255, cg + 60)}, ${Math.min(255, cb + 75)}, ${0.65 * eff})`
+                            : `rgba(${cr}, ${cg}, ${cb}, ${0.34 * eff})`;
+                        ctx.lineWidth = layer === 0 ? 2.6 : 1.6;
+                        ctx.stroke();
+                    }
+                    ctx.restore();
+                } else {
+                    const cx = w * 0.62;
+                    const cy = h * 0.50;
+                    const baseR = Math.min(w, h) * (0.29 + bass * 0.11);
+                    const glow = ctx.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, baseR * 2.15);
+                    glow.addColorStop(0, `rgba(${Math.min(255, cr + 40)}, ${Math.min(255, cg + 35)}, ${Math.min(255, cb + 45)}, ${(0.22 + bass * 0.18) * eff})`);
+                    glow.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${(0.09 + mid * 0.08) * eff})`);
+                    glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+                    ctx.fillStyle = glow;
+                    ctx.fillRect(0, 0, w, h);
+
+                    ctx.save();
+                    ctx.globalCompositeOperation = 'lighter';
+                    const rings = 5;
+                    const segs = 120;
+                    for (let rIdx = 0; rIdx < rings; rIdx++) {
+                        const p = rIdx / (rings - 1);
+                        const alpha = (0.22 + (1 - p) * 0.34 + bass * 0.18) * eff;
+                        const width = 1.0 + (rIdx % 2 === 0 ? 1.1 : 0.45) + bass * 0.85;
+                        const rBase = baseR * (0.78 + p * 0.42);
+                        const rr = Math.min(255, cr + Math.round(65 + p * 35));
+                        const gg = Math.min(255, cg + Math.round(28 + (1 - p) * 40));
+                        const bb = Math.min(255, cb + Math.round(52 + p * 30));
+                        ctx.beginPath();
+                        for (let i = 0; i <= segs; i++) {
+                            const a = (i / segs) * Math.PI * 2;
+                            const w1 = Math.sin(a * (3 + (rIdx % 3)) + t * (0.9 + rIdx * 0.18)) * (12 * ampScale + bass * 42);
+                            const w2 = Math.cos(a * (5 + rIdx) - t * (1.25 - rIdx * 0.12)) * (8 * ampScale + mid * 30);
+                            const w3 = Math.sin(a * 9 + t * 2.1 + rIdx) * (high * 18);
+                            const rad = rBase + w1 + w2 + w3;
+                            const x = cx + Math.cos(a) * rad * 1.16;
+                            const y = cy + Math.sin(a) * rad * 0.94;
+                            if (i === 0) ctx.moveTo(x, y);
+                            else ctx.lineTo(x, y);
+                        }
+                        ctx.closePath();
+                        ctx.strokeStyle = `rgba(${rr}, ${gg}, ${bb}, ${Math.min(0.85, alpha)})`;
+                        ctx.lineWidth = width;
+                        ctx.stroke();
+                    }
+                    ctx.restore();
+                }
+
+                // Пульсация обложки в такт басу (в режиме 'pulse')
+                const coverEl = document.querySelector('.imm-cover-wrap');
+                if (coverEl) {
+                    if (mode === 'pulse') {
+                        const sc = (1.0 + bass * 0.10).toFixed(3);
+                        coverEl.style.transform = `scale(${sc})`;
+                        coverEl.style.boxShadow = `0 12px ${Math.round(24 + bass * 38)}px rgba(${cr}, ${cg}, ${cb}, ${(0.35 + bass * 0.45).toFixed(2)})`;
+                    } else {
+                        coverEl.style.transform = '';
+                        coverEl.style.boxShadow = '';
+                    }
+                }
+            }
+        } else {
+            clearEl('sp-viz-canvas');
+            resetCoverPulse();
         }
-        ctx.restore();
 
         rafId = requestAnimationFrame(frame);
     }
 
     function maybeKick() {
-        if (intensity <= 0) {
+        const playing = window.__spDeck && window.__spDeck.isPlaying ? window.__spDeck.isPlaying() : false;
+        if (document.hidden || mode === 'off' || !playing) {
             if (rafId) {
                 cancelAnimationFrame(rafId);
                 rafId = null;
             }
-            clearCanvas();
+            clearAll();
             return;
         }
         if (!rafId && document.getElementById('sp-viz-canvas')) {
             rafId = requestAnimationFrame(frame);
         }
     }
+
+    document.addEventListener('visibilitychange', maybeKick);
+    setInterval(maybeKick, 450);
 
     return {
         ensureStarted(newAccent, newIntensity, newBgClip) {
@@ -769,51 +1669,293 @@ window.__spViz = window.__spViz || (function() {
         },
         setBgClipActive(flag) {
             bgClipActive = !!flag;
+        },
+        setMode(newMode) {
+            mode = String(newMode || 'bars');
+            maybeKick();
         }
     };
 })();
+
+window.__spShareCard = window.__spShareCard || {
+    async renderAndCopy(payload) {
+        try {
+            const W = 960, H = 500;
+            const canvas = document.createElement('canvas');
+            canvas.width = W;
+            canvas.height = H;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+
+            const accent = payload.accent || '#1db954';
+            const loadImg = (src) => new Promise((resolve) => {
+                if (!src) return resolve(null);
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                const timer = setTimeout(() => resolve(null), 2600);
+                img.onload = () => { clearTimeout(timer); resolve(img); };
+                img.onerror = () => { clearTimeout(timer); resolve(null); };
+                img.src = src;
+            });
+
+            const coverImg = await loadImg(payload.coverUrl);
+
+            // 1. Размытый фон из обложки или богатый градиент
+            const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+            bgGrad.addColorStop(0, accent);
+            bgGrad.addColorStop(0.55, '#18181c');
+            bgGrad.addColorStop(1, '#09090b');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, W, H);
+
+            if (coverImg) {
+                ctx.save();
+                ctx.filter = 'blur(42px) saturate(1.4) brightness(0.45)';
+                ctx.drawImage(coverImg, -60, -60, W + 120, H + 120);
+                ctx.restore();
+            }
+
+            const scrim = ctx.createLinearGradient(0, 0, W, H);
+            scrim.addColorStop(0, 'rgba(10,10,14,0.38)');
+            scrim.addColorStop(1, 'rgba(6,6,8,0.78)');
+            ctx.fillStyle = scrim;
+            ctx.fillRect(0, 0, W, H);
+
+            // 2. Стеклянная карточка внутри
+            ctx.save();
+            ctx.fillStyle = 'rgba(20,20,24,0.52)';
+            ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+            ctx.lineWidth = 2;
+            if (ctx.roundRect) {
+                ctx.beginPath();
+                ctx.roundRect(36, 36, W - 72, H - 72, 26);
+                ctx.fill();
+                ctx.stroke();
+            } else {
+                ctx.fillRect(36, 36, W - 72, H - 72);
+            }
+            ctx.restore();
+
+            // 3. Чёткая обложка с тенью
+            const covX = 76, covY = 86, covS = 290;
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.55)';
+            ctx.shadowBlur = 32;
+            ctx.shadowOffsetY = 14;
+            if (ctx.roundRect) {
+                ctx.beginPath();
+                ctx.roundRect(covX, covY, covS, covS, 18);
+                ctx.clip();
+            }
+            if (coverImg) {
+                ctx.drawImage(coverImg, covX, covY, covS, covS);
+            } else {
+                const cg = ctx.createLinearGradient(covX, covY, covX + covS, covY + covS);
+                cg.addColorStop(0, '#1db954');
+                cg.addColorStop(1, '#121212');
+                ctx.fillStyle = cg;
+                ctx.fillRect(covX, covY, covS, covS);
+            }
+            ctx.restore();
+
+            // 4. Текст: название, артист, цитата из текста
+            const tx = covX + covS + 44;
+            const maxW = W - tx - 72;
+            const drawWrapped = (text, x, y, maxWidth, lineH, maxLines, font, color) => {
+                ctx.font = font;
+                ctx.fillStyle = color;
+                const words = String(text || '').split(/\s+/);
+                let line = '';
+                let cy = y;
+                let lines = 0;
+                for (let i = 0; i < words.length; i++) {
+                    const test = line ? (line + ' ' + words[i]) : words[i];
+                    if (ctx.measureText(test).width > maxWidth && line) {
+                        lines++;
+                        if (lines >= maxLines) {
+                            ctx.fillText(line + '…', x, cy);
+                            return cy + lineH;
+                        }
+                        ctx.fillText(line, x, cy);
+                        line = words[i];
+                        cy += lineH;
+                    } else {
+                        line = test;
+                    }
+                }
+                if (line) {
+                    ctx.fillText(line, x, cy);
+                    cy += lineH;
+                }
+                return cy;
+            };
+
+            let yPos = drawWrapped(payload.title || 'Без названия', tx, 148, maxW, 46, 2, '900 38px "Segoe UI", Inter, sans-serif', '#ffffff');
+            yPos = drawWrapped(payload.artist || '', tx, yPos + 10, maxW, 30, 1, '600 23px "Segoe UI", Inter, sans-serif', 'rgba(255,255,255,0.78)');
+
+            if (payload.lyric && String(payload.lyric).trim()) {
+                ctx.fillStyle = 'rgba(29, 185, 84, 0.9)';
+                ctx.fillRect(tx, yPos + 20, 4, 72);
+                drawWrapped('«' + String(payload.lyric).trim() + '»', tx + 18, yPos + 46, maxW - 18, 28, 3, 'italic 600 20px "Segoe UI", Inter, sans-serif', 'rgba(255,255,255,0.92)');
+            }
+
+            // 5. Логотип SpotiRust внизу
+            ctx.beginPath();
+            ctx.arc(92, H - 64, 13, 0, Math.PI * 2);
+            ctx.fillStyle = '#1db954';
+            ctx.fill();
+            ctx.font = '800 18px "Segoe UI", Inter, sans-serif';
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText('SpotiRust', 114, H - 58);
+
+            const dataUrl = canvas.toDataURL('image/png');
+            const out = document.getElementById('sp-share-card-out');
+            if (out) {
+                out.value = dataUrl;
+                out.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        } catch (e) {
+            console.error('shareCard error', e);
+        }
+    }
+};
+
+if (!window.__spEscFsBound) {
+    window.__spEscFsBound = true;
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            const btn = document.getElementById('sp-exit-lyrics-fs');
+            if (btn) btn.click();
+        }
+    });
+}
 "#,
         );
+
+        // Инициализация сохранённых параметров аудиодвижка, темы, Discord RPC и Windows SMTC
+        let init_cf = *state.crossfade_secs.read();
+        let init_gl = if *state.gapless_enabled.read() { "true" } else { "false" };
+        let init_vol = *state.volume_pct.read();
+        let _ = document::eval(&format!(
+            "window.__spDeck?.setCrossfade({init_cf}); window.__spDeck?.setGapless({init_gl}); window.__spDeck?.setVolume({init_vol});"
+        ));
+        state.apply_dsp_to_js();
+        let init_theme = { state.ui_theme.read().clone() };
+        if let Ok(t_json) = serde_json::to_string(&init_theme) {
+            let _ = document::eval(&format!("window.__spDeck?.setUiTheme({t_json}, '')"));
+        }
+        let init_vmode = { state.visualizer_mode.read().clone() };
+        if let Ok(vm_json) = serde_json::to_string(&init_vmode) {
+            let _ = document::eval(&format!("window.__spViz?.setMode({vm_json})"));
+        }
+
+        discord_rpc::init(*state.discord_rpc_enabled.read());
+        media_controls::init();
+        desktop_tray::init_tray_and_hotkeys(state.current_hotkey_bindings());
+        if *state.local_files_enabled.read() && !state.local_files_dirs.read().is_empty() {
+            state.rescan_local_files();
+        }
+
+        // Фоновый цикл (250 мс): медиа-клавиши Windows SMTC + System Tray + Глобальные хоткеи + таймер сна
+        spawn_forever(async move {
+            let mut sleep_sig = state.sleep_timer;
+            let mut rem_sig = state.sleep_remaining_secs;
+            let mut playing_sig = state.is_playing;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+                for act in desktop_tray::poll_tray_actions() {
+                    match act {
+                        desktop_tray::TrayAction::ShowWindow => {
+                            #[cfg(feature = "desktop")]
+                            {
+                                let win = dioxus::desktop::window();
+                                win.set_visible(true);
+                                win.set_minimized(false);
+                                win.set_focus();
+                            }
+                        }
+                        desktop_tray::TrayAction::TogglePlay => state.toggle_play(),
+                        desktop_tray::TrayAction::NextTrack => state.play_next_track(),
+                        desktop_tray::TrayAction::PrevTrack => state.play_prev_track(),
+                        desktop_tray::TrayAction::QuitApp => {
+                            discord_rpc::clear();
+                            media_controls::set_stopped();
+                            std::process::exit(0);
+                        }
+                    }
+                }
+
+                for hk in desktop_tray::poll_hotkey_actions() {
+                    match hk {
+                        desktop_tray::HotkeyAction::PlayPause => state.toggle_play(),
+                        desktop_tray::HotkeyAction::Next => state.play_next_track(),
+                        desktop_tray::HotkeyAction::Prev => state.play_prev_track(),
+                        desktop_tray::HotkeyAction::Like => {
+                            if let Some(tr) = state.current_track.read().clone() {
+                                state.toggle_like(tr);
+                            }
+                        }
+                        desktop_tray::HotkeyAction::VolUp => {
+                            let cur_v = *state.volume_pct.read();
+                            state.set_volume((cur_v + 5).min(100));
+                        }
+                        desktop_tray::HotkeyAction::VolDown => {
+                            let cur_v = *state.volume_pct.read();
+                            state.set_volume(cur_v.saturating_sub(5));
+                        }
+                    }
+                }
+
+                for ev in media_controls::poll_events() {
+                    match ev {
+                        media_controls::MediaKeyEvent::Play => {
+                            let _ = document::eval("window.__spDeck?.play()");
+                        }
+                        media_controls::MediaKeyEvent::Pause | media_controls::MediaKeyEvent::Stop => {
+                            let _ = document::eval("window.__spDeck?.pause()");
+                        }
+                        media_controls::MediaKeyEvent::Toggle => {
+                            state.toggle_play();
+                        }
+                        media_controls::MediaKeyEvent::Next => {
+                            state.play_next_track();
+                        }
+                        media_controls::MediaKeyEvent::Previous => {
+                            state.play_prev_track();
+                        }
+                        media_controls::MediaKeyEvent::SeekTo(sec) => {
+                            let _ = document::eval(&format!("window.__spDeck?.seekToSec({sec:.2})"));
+                        }
+                    }
+                }
+
+                let sleep_mode = *sleep_sig.read();
+                if let SleepTimerMode::UntilUnix(deadline) = sleep_mode {
+                    let now = now_unix_secs();
+                    if now >= deadline {
+                        sleep_sig.set(SleepTimerMode::Off);
+                        rem_sig.set(0);
+                        playing_sig.set(false);
+                        let _ = document::eval("window.__spDeck?.pause()");
+                        state.sync_external_presence(0.0);
+                        state.show_toast("Таймер сна: воспроизведение остановлено", false);
+                    } else {
+                        let left = deadline - now;
+                        if *rem_sig.read() != left {
+                            rem_sig.set(left);
+                        }
+                    }
+                }
+            }
+        });
 
         spawn_forever(async move {
             audio_source::prewarm_audio_engines().await;
         });
 
-        let mut token = state.token;
-        let mut status = state.status;
-        let mut is_err = state.is_err;
-        let mut user_name = state.user_name;
-        spawn(async move {
-            if let Some(saved_web) = webapi::load_saved_web_session() {
-                status.set("Восстанавливаю сессию Spotify...".into());
-                match webapi::profile_name(&saved_web).await {
-                    Some(name) => {
-                        let sess = library::Session::Web(saved_web);
-                        user_name.set(Some(name));
-                        token.set(Some(sess.clone()));
-                        state.sync_all(sess);
-                        return;
-                    }
-                    None => {
-                        webapi::clear_web_session();
-                    }
-                }
-            }
-            if let Some(saved) = auth::load_saved_session() {
-                status.set("Восстанавливаю сессию Spotify...".into());
-                match auth::ensure_valid_session(saved).await {
-                    Ok(valid) => {
-                        let sess = library::Session::OAuth(valid);
-                        token.set(Some(sess.clone()));
-                        state.sync_all(sess);
-                    }
-                    Err(e) => {
-                        is_err.set(true);
-                        status.set(e);
-                    }
-                }
-            }
-        });
+        let boot_provider = *state.active_provider.read();
+        state.restore_provider_session(boot_provider, true);
 
         let mut available_update = state.available_update;
         let mut update_status = state.update_status;
@@ -833,6 +1975,7 @@ window.__spViz = window.__spViz || (function() {
         let mut is_err = state.is_err;
         let mut status = state.status;
         let mut token = state.token;
+        let mut ap = state.active_provider;
         let cid = state.client_id_input.read().clone();
         if cid.trim().len() < 16 {
             is_err.set(true);
@@ -845,6 +1988,8 @@ window.__spViz = window.__spViz || (function() {
         spawn(async move {
             match auth::login_with_pkce(&cid, |msg| status.set(msg)).await {
                 Ok(sess) => {
+                    ap.set(ActiveProvider::Spotify);
+                    state.persist_config();
                     let sess = library::Session::OAuth(sess);
                     token.set(Some(sess.clone()));
                     state.sync_all(sess);
@@ -857,21 +2002,33 @@ window.__spViz = window.__spViz || (function() {
         });
     };
 
+    let mut web_login_busy = use_signal(|| false);
     let start_web_auto_login = move |_| {
+        if *web_login_busy.read() {
+            return;
+        }
+        web_login_busy.set(true);
         let mut show_login_modal = state.show_login_modal;
         let mut is_err = state.is_err;
         let mut status = state.status;
         let mut token = state.token;
         let mut user_name = state.user_name;
-        show_login_modal.set(false);
+        let mut spdc_sig = state.spdc_input;
+        let mut ap = state.active_provider;
         is_err.set(false);
-        status.set("Ищу сессию Spotify в браузере...".into());
+        status.set("Открываю сайт Spotify для автоматического входа...".into());
         spawn(async move {
-            match webapi::connect_auto().await {
+            let res = webapi::connect_auto_with_status(|msg| status.set(msg)).await;
+            web_login_busy.set(false);
+            match res {
                 Ok((sess, name)) => {
+                    ap.set(ActiveProvider::Spotify);
+                    state.persist_config();
+                    spdc_sig.set(sess.sp_dc.clone());
                     user_name.set(Some(name));
                     let sess = library::Session::Web(sess);
                     token.set(Some(sess.clone()));
+                    show_login_modal.set(false);
                     state.sync_all(sess);
                 }
                 Err(e) => {
@@ -889,10 +2046,11 @@ window.__spViz = window.__spViz || (function() {
         let mut status = state.status;
         let mut token = state.token;
         let mut user_name = state.user_name;
+        let mut ap = state.active_provider;
         let raw = state.spdc_input.read().clone();
         if raw.trim().is_empty() {
             is_err.set(true);
-            status.set("Вставь значение cookie sp_dc (или нажми «Подключить автоматически»).".into());
+            status.set("Вставь значение cookie sp_dc (или нажми «Войти через Spotify»).".into());
             return;
         }
         show_login_modal.set(false);
@@ -901,8 +2059,83 @@ window.__spViz = window.__spViz || (function() {
         spawn(async move {
             match webapi::connect_with_sp_dc(&raw).await {
                 Ok((sess, name)) => {
+                    ap.set(ActiveProvider::Spotify);
+                    state.persist_config();
                     user_name.set(Some(name));
                     let sess = library::Session::Web(sess);
+                    token.set(Some(sess.clone()));
+                    state.sync_all(sess);
+                }
+                Err(e) => {
+                    is_err.set(true);
+                    status.set(e);
+                    show_login_modal.set(true);
+                }
+            }
+        });
+    };
+
+    let mut yandex_login_busy = use_signal(|| false);
+    let start_yandex_auto_login = move |_| {
+        if *yandex_login_busy.read() {
+            return;
+        }
+        yandex_login_busy.set(true);
+        let mut show_login_modal = state.show_login_modal;
+        let mut is_err = state.is_err;
+        let mut status = state.status;
+        let mut token = state.token;
+        let mut user_name = state.user_name;
+        let mut ap = state.active_provider;
+        let mut ym_inp = state.yandex_token_input;
+        is_err.set(false);
+        status.set("Открываю окно входа Яндекс Музыки...".into());
+        spawn(async move {
+            let res = yandex::connect_auto_with_status(|msg| status.set(msg)).await;
+            yandex_login_busy.set(false);
+            match res {
+                Ok(sess) => {
+                    ap.set(ActiveProvider::Yandex);
+                    state.persist_config();
+                    ym_inp.set(String::new());
+                    user_name.set(Some(sess.display_name.clone()));
+                    let sess = library::Session::Yandex(sess);
+                    token.set(Some(sess.clone()));
+                    show_login_modal.set(false);
+                    state.sync_all(sess);
+                }
+                Err(e) => {
+                    is_err.set(true);
+                    status.set(e);
+                    show_login_modal.set(true);
+                }
+            }
+        });
+    };
+
+    let connect_yandex_token = move |_| {
+        let mut show_login_modal = state.show_login_modal;
+        let mut is_err = state.is_err;
+        let mut status = state.status;
+        let mut token = state.token;
+        let mut user_name = state.user_name;
+        let mut ap = state.active_provider;
+        let raw = state.yandex_token_input.read().clone();
+        if raw.trim().is_empty() {
+            is_err.set(true);
+            status.set("Вставь OAuth-токен Яндекс Музыки (или нажми «Войти через Яндекс Музыку»).".into());
+            return;
+        }
+        show_login_modal.set(false);
+        is_err.set(false);
+        status.set("Проверяю аккаунт Яндекс Музыки...".into());
+        spawn(async move {
+            match yandex::connect_with_token(&raw).await {
+                Ok(sess) => {
+                    ap.set(ActiveProvider::Yandex);
+                    state.persist_config();
+                    user_name.set(Some(sess.display_name.clone()));
+                    let sess = library::Session::Yandex(sess);
                     token.set(Some(sess.clone()));
                     state.sync_all(sess);
                 }
@@ -918,18 +2151,74 @@ window.__spViz = window.__spViz || (function() {
     let mut show_login_modal = state.show_login_modal;
     let mut show_update_modal = state.show_update_modal;
     let mut spdc_input = state.spdc_input;
+    let mut yandex_token_input = state.yandex_token_input;
     let mut client_id_input = state.client_id_input;
     let mut update_repo_input = state.update_repo_input;
     let mut auto_check_updates = state.auto_check_updates;
     let mut context_menu = state.context_menu;
-    let mut token = state.token;
-    let mut user_name = state.user_name;
+    let modal_provider = *state.active_provider.read();
 
     let cur_page = state.current_page();
+    let cur_theme = state.ui_theme.read().clone();
+    let bg_clip_on = *state.bg_clip_ui_enabled.read();
+    let ui_trans = (*state.ui_transparency_pct.read()).min(85);
+    let is_lyrics_fs = *state.lyrics_fullscreen.read() && cur_page == Page::Lyrics;
+    let cur_track_bg = state.current_track.read().clone();
+    let global_clip_url = state
+        .current_clip
+        .read()
+        .as_ref()
+        .and_then(|c| c.stream_url.clone());
+
+    let glass_active = bg_clip_on && ui_trans > 0;
+    let surface_alpha: f32 = if glass_active {
+        ((100 - ui_trans) as f32 / 100.0).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+    let blur_px: f32 = if glass_active {
+        6.0 + (ui_trans as f32) * 0.22
+    } else {
+        0.0
+    };
+    let shell_class = match (glass_active, is_lyrics_fs) {
+        (true, true) => "shell glass-ui lyrics-fs",
+        (true, false) => "shell glass-ui",
+        (false, true) => "shell lyrics-fs",
+        (false, false) => "shell",
+    };
 
     rsx! {
         style { "{STYLE}" }
-        div { class: "shell",
+        div {
+            class: "{shell_class}",
+            "data-theme": "{cur_theme}",
+            style: "--ui-surface-alpha: {surface_alpha:.2}; --ui-backdrop-blur: {blur_px:.0}px;",
+            // ГЛОБАЛЬНЫЙ ФОН-КЛИП (ИЛИ АНИМИРОВАННАЯ РАЗМЫТАЯ ОБЛОЖКА) ПОД ВСЕМ ИНТЕРФЕЙСОМ
+            if bg_clip_on {
+                if let Some(ref tr_bg) = cur_track_bg {
+                    div { class: "global-bg-stage",
+                        if let Some(ref vid_url) = global_clip_url {
+                            video {
+                                id: "sp-global-bg-video",
+                                class: "global-bg-video sp-sync-clip-video",
+                                src: "{vid_url}",
+                                autoplay: true,
+                                muted: true,
+                                r#loop: true,
+                                playsinline: true,
+                            }
+                        } else if !tr_bg.cover_url.is_empty() {
+                            div {
+                                class: "global-bg-cover-fallback",
+                                style: "background-image: url('{tr_bg.cover_url}');",
+                            }
+                        }
+                        div { class: "global-bg-scrim" }
+                    }
+                }
+            }
+
             // 1. ВЕРХНЯЯ ПАНЕЛЬ (64px)
             Topbar {}
 
@@ -938,13 +2227,6 @@ window.__spViz = window.__spViz || (function() {
                 Sidebar {}
 
                 div { class: "center-col",
-                    if !state.status.read().is_empty() {
-                        div {
-                            class: if *state.is_err.read() { "status-bar err" } else { "status-bar" },
-                            "{state.status}"
-                        }
-                    }
-
                     match cur_page {
                         Page::Home => rsx! { HomeView {} },
                         Page::Search => rsx! { SearchView {} },
@@ -954,28 +2236,42 @@ window.__spViz = window.__spViz || (function() {
                         Page::Album => rsx! { AlbumView {} },
                         Page::Lyrics => rsx! { LyricsView {} },
                         Page::Settings => rsx! { SettingsView {} },
+                        Page::Stats => rsx! { StatsView {} },
                     }
                 }
 
                 RightPanel {}
             }
 
+            // ВСПЛЫВАЮЩИЙ ТОСТ (без зелёных отладочных баннеров над контентом!)
+            if !state.status.read().is_empty() {
+                div {
+                    class: if *state.is_err.read() { "sp-toast err" } else { "sp-toast info" },
+                    "{state.status}"
+                }
+            }
+
             // 3. НИЖНЯЯ ПАНЕЛЬ ПЛЕЕРА (80px, десктоп) + МОБИЛЬНЫЙ ХРОМ (< 900px)
             PlayerBar {}
             MobileChrome {}
 
-            // КОНТЕКСТНОЕ МЕНЮ ТРЕКА (...)
-            if let Some(ctx) = context_menu.read().clone() {
-                {
-                    let left = ctx.x.clamp(12.0, 980.0);
-                    let top = ctx.y.clamp(12.0, 560.0);
+            // КОНТЕКСТНОЕ МЕНЮ ТРЕКА (... и ПКМ)
+            {
+                let ctx_opt = { context_menu.read().clone() };
+                if let Some(ctx) = ctx_opt {
+                    let left = ctx.x.clamp(12.0, 1140.0);
+                    let top = ctx.y.clamp(12.0, 520.0);
                     let liked = state.is_liked(&ctx.track.id);
+                    let cached = state.is_track_cached(&ctx.track.id);
+                    let tr_next = ctx.track.clone();
                     let tr_q = ctx.track.clone();
+                    let tr_dl = ctx.track.clone();
                     let tr_rad = ctx.track.clone();
                     let tr_art = ctx.track.artist.clone();
                     let tr_aid = Some(ctx.track.artist_id.clone());
                     let tr_alb = ctx.track.clone();
                     let tr_like = ctx.track.clone();
+                    let tr_share = ctx.track.clone();
                     rsx! {
                         div {
                             class: "ctx-backdrop",
@@ -988,26 +2284,46 @@ window.__spViz = window.__spViz || (function() {
                                 class: "menu-item",
                                 onclick: move |_| {
                                     context_menu.set(None);
-                                    state.add_to_queue(tr_q.clone());
+                                    state.play_next(tr_next.clone());
                                 },
-                                "Добавить в очередь"
+                                span { "Включить следующим" }
+                                AddToQueueIcon { size: 15 }
                             }
                             button {
                                 class: "menu-item",
                                 onclick: move |_| {
                                     context_menu.set(None);
-                                    state.start_radio_for_track(tr_rad.clone());
+                                    state.add_to_queue(tr_q.clone());
                                 },
-                                "К радио по треку"
+                                span { "Добавить в очередь" }
+                                QueueIcon { size: 15 }
+                            }
+                            button {
+                                class: "menu-item",
+                                onclick: move |_| {
+                                    context_menu.set(None);
+                                    state.download_track(tr_dl.clone());
+                                },
+                                span { if cached { "Сохранено офлайн" } else { "Скачать офлайн" } }
+                                DownloadCircleIcon { size: 15, downloaded: cached }
                             }
                             div { class: "menu-sep" }
                             button {
                                 class: "menu-item",
                                 onclick: move |_| {
                                     context_menu.set(None);
+                                    state.start_radio_for_track(tr_rad.clone());
+                                },
+                                span { "К радио по треку" }
+                                RadioIcon { size: 15 }
+                            }
+                            button {
+                                class: "menu-item",
+                                onclick: move |_| {
+                                    context_menu.set(None);
                                     state.open_artist(tr_art.clone(), tr_aid.clone());
                                 },
-                                "К исполнителю"
+                                span { "К исполнителю" }
                             }
                             button {
                                 class: "menu-item",
@@ -1015,46 +2331,208 @@ window.__spViz = window.__spViz || (function() {
                                     context_menu.set(None);
                                     state.open_album_for_track(tr_alb.clone());
                                 },
-                                "К альбому"
+                                span { "К альбому" }
                             }
                             div { class: "menu-sep" }
                             button {
                                 class: "menu-item",
                                 onclick: move |_| {
                                     context_menu.set(None);
+                                    state.copy_share_card(tr_share.clone(), None);
+                                },
+                                span { "Скопировать карточку трека" }
+                                ShareCardIcon { size: 15 }
+                            }
+                            button {
+                                class: "menu-item",
+                                onclick: move |_| {
+                                    context_menu.set(None);
                                     state.toggle_like(tr_like.clone());
                                 },
-                                if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" }
+                                span { if liked { "Удалить из любимых треков" } else { "Добавить в любимые треки" } }
+                                HeartIcon { size: 15, filled: liked }
+                            }
+                        }
+                    }
+                } else {
+                    rsx! {}
+                }
+            }
+
+            // МОДАЛКА РУЧНОГО ВЫБОРА ИСТОЧНИКА ТРЕКА (Фича 5: JioSaavn / YouTube + track_overrides.json)
+            if *state.show_source_modal.read() {
+                {
+                    let mut show_src = state.show_source_modal;
+                    let cur_tr_opt = state.current_track.read().clone();
+                    let loading = *state.source_candidates_loading.read();
+                    let cands = state.source_candidates.read().clone();
+                    let has_override = cur_tr_opt
+                        .as_ref()
+                        .and_then(|t| audio_source::get_track_override(&t.id))
+                        .is_some();
+                    rsx! {
+                        div {
+                            class: "modal-bg",
+                            onclick: move |_| show_src.set(false),
+                            div {
+                                class: "source-modal",
+                                onclick: move |ev| ev.stop_propagation(),
+                                div { class: "source-modal-head",
+                                    div {
+                                        h3 { style: "margin:0;font-size:18px;font-weight:800;", "Выбрать другую версию" }
+                                        if let Some(ref tr) = cur_tr_opt {
+                                            div { style: "font-size:12px;color:#b3b3b3;margin-top:3px;",
+                                                "{tr.artist} — {tr.title}"
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        class: "icon-btn",
+                                        onclick: move |_| show_src.set(false),
+                                        CloseIcon { size: 16 }
+                                    }
+                                }
+
+                                if loading {
+                                    div { style: "padding:28px 8px;text-align:center;color:#b3b3b3;font-size:13px;",
+                                        "Ищу доступные версии на JioSaavn и YouTube..."
+                                    }
+                                } else if cands.is_empty() {
+                                    div { style: "padding:24px 8px;text-align:center;color:#a7a7a7;font-size:13px;",
+                                        "Альтернативные источники не найдены."
+                                    }
+                                } else {
+                                    div { class: "source-cand-list",
+                                        for (ci, cand) in cands.into_iter().enumerate() {
+                                            {
+                                                let cand_click = cand.clone();
+                                                let dur_m = cand.duration_sec / 60;
+                                                let dur_s = cand.duration_sec % 60;
+                                                let prov_lbl = cand.provider.badge_label();
+                                                let sub_txt = if !cand.channel.is_empty() {
+                                                    cand.channel.clone()
+                                                } else {
+                                                    cand.artist.clone()
+                                                };
+                                                rsx! {
+                                                    button {
+                                                        key: "src-cand-{cand.id}-{ci}",
+                                                        class: "source-cand-row",
+                                                        onclick: move |_| state.select_audio_candidate(cand_click.clone()),
+                                                        div { class: "source-cand-meta",
+                                                            div { class: "source-cand-title", "{cand.title}" }
+                                                            div { class: "source-cand-sub", "{sub_txt}" }
+                                                        }
+                                                        div { class: "source-cand-badges",
+                                                            span { class: "source-pill provider", "{prov_lbl}" }
+                                                            span { class: "source-pill kbps", "{cand.bitrate_kbps} kbps" }
+                                                            span { class: "source-pill", "{dur_m}:{dur_s:02}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                div { class: "modal-actions", style: "margin-top:8px;",
+                                    if has_override {
+                                        button {
+                                            class: "pill",
+                                            onclick: move |_| state.clear_current_source_override(),
+                                            "Сбросить на Авто"
+                                        }
+                                    }
+                                    button {
+                                        class: "pill",
+                                        onclick: move |_| show_src.set(false),
+                                        "Закрыть"
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (JioSaavn / yt-dlp / InnerTube / Piped через Range-прокси 127.0.0.1, без iframe!)
-            audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", style: "display:none;" }
-            audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", style: "display:none;" }
+            // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (смонтирован в корне App, без display:none!)
+            audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
 
-            // СКРЫТЫЕ ТРИГГЕРЫ СИНХРОНИЗАЦИИ UI С ДВУХДЕКОВЫМ ДВИЖКОМ
+            // СКРЫТЫЕ ТРИГГЕРЫ СИНХРОНИЗАЦИИ UI С ДВУХДЕКОВЫМ ДВИЖКОМ (без display:none!)
             button {
                 id: "sp-state-playing",
-                style: "display:none;",
+                style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(true);
+                    state.sync_external_presence(0.0);
                 }
             }
             button {
                 id: "sp-state-paused",
-                style: "display:none;",
+                style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(false);
+                    state.sync_external_presence(0.0);
+                }
+            }
+            input {
+                id: "sp-listen-30s",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let secs = ev.value().trim().parse::<u64>().unwrap_or(30);
+                    state.record_current_listen(secs);
+                }
+            }
+            input {
+                id: "sp-loop-point-input",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let val = ev.value();
+                    let mut a_sig = state.loop_a_sec;
+                    let mut b_sig = state.loop_b_sec;
+                    if let Some(raw) = val.strip_prefix("A:") {
+                        if let Ok(sec) = raw.parse::<f64>() {
+                            a_sig.set(Some(sec));
+                            let cur_b = { *b_sig.read() };
+                            if let Some(b) = cur_b {
+                                if b <= sec + 0.5 {
+                                    b_sig.set(None);
+                                }
+                            }
+                            state.apply_dsp_to_js();
+                        }
+                    } else if let Some(raw) = val.strip_prefix("B:") {
+                        if let Ok(sec) = raw.parse::<f64>() {
+                            let cur_a = { *a_sig.read() };
+                            if let Some(a) = cur_a {
+                                if sec > a + 0.5 {
+                                    b_sig.set(Some(sec));
+                                    state.apply_dsp_to_js();
+                                } else {
+                                    state.show_toast("Точка B должна быть позже точки A", true);
+                                }
+                            } else {
+                                a_sig.set(Some(0.0));
+                                b_sig.set(Some(sec));
+                                state.apply_dsp_to_js();
+                            }
+                        }
+                    }
+                }
+            }
+            button {
+                id: "sp-preload-next-trigger",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                onclick: move |_| {
+                    state.preload_upcoming_track();
                 }
             }
             button {
                 id: "sp-crossfade-advance",
-                style: "display:none;",
+                style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
                     let mut current_idx = state.current_idx;
                     let mut current_track = state.current_track;
@@ -1064,114 +2542,114 @@ window.__spViz = window.__spViz || (function() {
                     let mut current_clip = state.current_clip;
                     let mut clip_loading = state.clip_loading;
                     let mut recent_tracks = state.recent_tracks;
-                    let mut queue = state.queue;
-                    let cur_opt = *current_idx.read();
-                    if let Some(idx) = cur_opt {
-                        let gen = *state.play_gen.read();
-                        let list = queue.read().clone();
-                        if let Some(next_tr) = list.get(idx + 1).cloned() {
-                            current_idx.set(Some(idx + 1));
-                            current_track.set(Some(next_tr.clone()));
-                            current_lyrics.set(None);
-                            lyrics_loading.set(true);
-                            current_clip.set(None);
-                            clip_loading.set(false);
+                    let mut badge_sig = state.current_audio_badge;
+                    let mut next_badge_sig = state.next_preloaded_badge;
+                    let mut retry_cnt = state.audio_retry_count;
+                    let mut failed_provs = state.audio_failed_providers;
+                    let mut failed_ids = state.audio_failed_ids;
+                    let mut meta_slot = state.metadata_task;
+                    let queue = state.queue;
 
-                            let mut rec = recent_tracks.read().clone();
-                            rec.retain(|t| t.id != next_tr.id);
-                            rec.insert(0, next_tr.clone());
-                            rec.truncate(20);
-                            recent_tracks.set(rec);
+                    // Сначала читаем все значения в локальные переменные и освобождаем read-guards!
+                    let cur_opt = { *current_idx.read() };
+                    let Some(idx) = cur_opt else {
+                        return;
+                    };
+                    let gen = { *state.play_gen.read() };
+                    let next_tr_opt = { queue.read().get(idx + 1).cloned() };
+                    let Some(next_tr) = next_tr_opt else {
+                        return;
+                    };
+                    let preloaded_badge = { next_badge_sig.read().clone() };
 
-                            let next_art = next_tr.artist.clone();
-                            let next_art_id = if artist::is_valid_spotify_id(&next_tr.artist_id) {
-                                Some(next_tr.artist_id.clone())
-                            } else {
-                                build_artist_id_map(&state.liked_cache.read(), &queue.read())
-                                    .get(&artist::primary_artist_name(&next_tr.artist).to_lowercase())
-                                    .cloned()
-                            };
-                            spawn(async move {
-                                let sum =
-                                    artist::fetch_artist_summary(&next_art, next_art_id.as_deref())
-                                        .await;
-                                if *state.play_gen.read() == gen {
-                                    current_artist_summary.set(sum);
-                                }
-                            });
+                    state.clear_loop_ab();
+                    retry_cnt.set(0);
+                    failed_provs.set(Vec::new());
+                    failed_ids.set(Vec::new());
+                    current_idx.set(Some(idx + 1));
+                    current_track.set(Some(next_tr.clone()));
+                    current_lyrics.set(None);
+                    lyrics_loading.set(true);
+                    current_clip.set(None);
+                    clip_loading.set(false);
 
-                            let lyr_art = next_tr.artist.clone();
-                            let lyr_title = next_tr.title.clone();
-                            let lyr_dur = next_tr.duration_ms / 1000;
-                            spawn(async move {
-                                let lyr = lyrics::fetch_lyrics(&lyr_art, &lyr_title, lyr_dur).await;
-                                if *state.play_gen.read() == gen {
-                                    current_lyrics.set(lyr);
-                                    lyrics_loading.set(false);
-                                }
-                            });
+                    let next_badge = if !preloaded_badge.is_empty() {
+                        preloaded_badge
+                    } else if state.is_track_cached(&next_tr.id) {
+                        "Офлайн".to_string()
+                    } else {
+                        "Авто".to_string()
+                    };
+                    badge_sig.set(next_badge);
+                    next_badge_sig.set(String::new());
 
-                            if let Some(after_tr) = list.get(idx + 2).cloned() {
-                                spawn(async move {
-                                    if let Ok(sourced) = audio_source::resolve_audio_url(
-                                        &after_tr.id,
-                                        &after_tr.artist,
-                                        &after_tr.title,
-                                        after_tr.duration_ms,
-                                    )
-                                    .await
-                                    {
-                                        if *state.play_gen.read() != gen {
-                                            return;
-                                        }
-                                        if let Ok(j) = serde_json::to_string(&sourced) {
-                                            let _ = document::eval(&format!(
-                                                "window.__spDeck?.preloadNext({j}, {gen})"
-                                            ));
-                                        }
-                                    }
-                                });
-                            } else if *state.autoplay_wave.read() {
-                                if let Some(tok) = state.token.read().clone() {
-                                    spawn(async move {
-                                        if let Ok(more) =
-                                            library::get_radio_for_track(&next_tr, &tok).await
-                                        {
-                                            if *state.play_gen.read() != gen || more.is_empty() {
-                                                return;
-                                            }
-                                            let first_more = more[0].clone();
-                                            let mut q = queue.read().clone();
-                                            q.extend(more);
-                                            queue.set(q);
-                                            if let Ok(sourced) = audio_source::resolve_audio_url(
-                                                &first_more.id,
-                                                &first_more.artist,
-                                                &first_more.title,
-                                                first_more.duration_ms,
-                                            )
-                                            .await
-                                            {
-                                                if *state.play_gen.read() != gen {
-                                                    return;
-                                                }
-                                                if let Ok(j) = serde_json::to_string(&sourced) {
-                                                    let _ = document::eval(&format!(
-                                                        "window.__spDeck?.preloadNext({j}, {gen})"
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        }
+                    let dyn_on = { *state.dynamic_theme_enabled.read() };
+                    state.apply_dynamic_theme_js(dyn_on, &next_tr.cover_url);
+                    state.sync_external_presence(0.0);
+                    if *state.bg_clip_ui_enabled.read() {
+                        state.load_current_clip();
                     }
+
+                    let mut rec = { recent_tracks.read().clone() };
+                    rec.retain(|t| t.id != next_tr.id);
+                    rec.insert(0, next_tr.clone());
+                    rec.truncate(20);
+                    recent_tracks.set(rec);
+
+                    let next_art = next_tr.artist.clone();
+                    let next_art_id = if artist::is_valid_spotify_id(&next_tr.artist_id) {
+                        Some(next_tr.artist_id.clone())
+                    } else {
+                        let liked_snap = { state.liked_cache.read().clone() };
+                        let q_snap = { queue.read().clone() };
+                        build_artist_id_map(&liked_snap, &q_snap)
+                            .get(&artist::primary_artist_name(&next_tr.artist).to_lowercase())
+                            .cloned()
+                    };
+
+                    // Отменяем прошлую задачу метаданных и запускаем новую для перешедшего трека
+                    let prev_meta = { *meta_slot.read() };
+                    meta_slot.set(None);
+                    if let Some(t) = prev_meta {
+                        t.cancel();
+                    }
+                    let lyr_tid = next_tr.id.clone();
+                    let lyr_art = next_tr.artist.clone();
+                    let lyr_title = next_tr.title.clone();
+                    let lyr_dur = next_tr.duration_ms / 1000;
+                    let play_gen_sig = state.play_gen;
+                    let meta_task = spawn_forever(async move {
+                        let (sum, lyr) = tokio::join!(
+                            artist::fetch_artist_summary(&next_art, next_art_id.as_deref()),
+                            lyrics::fetch_lyrics_for_track(&lyr_tid, &lyr_art, &lyr_title, lyr_dur),
+                        );
+                        if { *play_gen_sig.read() } == gen {
+                            current_artist_summary.set(sum);
+                            current_lyrics.set(lyr);
+                            lyrics_loading.set(false);
+                        }
+                    });
+                    meta_slot.set(meta_task);
+
+                    // Сразу предзагружаем новый `current_idx + 1` (или подтягиваем волну)
+                    state.preload_upcoming_track();
+                }
+            }
+            input {
+                id: "sp-audio-retry-input",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let raw = ev.value();
+                    let mut parts = raw.split('|');
+                    let err_code = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(2);
+                    let req_id = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                    let resume_sec = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    state.handle_audio_playback_error(err_code, req_id, resume_sec);
                 }
             }
             input {
                 id: "sp-audio-error-input",
-                style: "display:none;",
+                style: "{HIDDEN_ENGINE_STYLE}",
                 oninput: move |ev| {
                     let mut p = state.is_playing;
                     let mut e = state.is_err;
@@ -1188,60 +2666,184 @@ window.__spViz = window.__spViz || (function() {
             }
             button {
                 id: "sp-ended-trigger",
-                style: "display:none;",
+                style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| state.on_track_ended(),
             }
+            button {
+                id: "sp-ms-next",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                onclick: move |_| state.play_next_track(),
+            }
+            button {
+                id: "sp-ms-prev",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                onclick: move |_| state.play_prev_track(),
+            }
+            button {
+                id: "sp-exit-lyrics-fs",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                onclick: move |_| {
+                    let mut fs = state.lyrics_fullscreen;
+                    if *fs.read() {
+                        fs.set(false);
+                    }
+                }
+            }
+            input {
+                id: "sp-share-card-out",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let val = ev.value();
+                    if !val.trim().is_empty() {
+                        state.handle_share_card_png_data(val);
+                    }
+                }
+            }
 
-            // МОДАЛКА ВХОДА В SPOTIFY
+            // МОДАЛКА ВЫБОРА ПЛАТФОРМЫ И ВХОДА (SPOTIFY / ЯНДЕКС МУЗЫКА — СТРОГО ИЗОЛИРОВАННЫЕ)
             if *show_login_modal.read() {
                 div { class: "modal-bg",
                     div { class: "modal",
-                        h3 { "Вход в Spotify" }
-                        p { "Медиатека (плейлисты, любимые треки, поиск) загружается из твоего аккаунта Spotify." }
-                        button {
-                            class: "green-pill-btn",
-                            style: "justify-content:center;padding:12px 18px;font-size:14px;",
-                            onclick: start_web_auto_login,
-                            "Подключить автоматически"
-                        }
-                        p { "Или вставь cookie sp_dc вручную:" }
-                        input {
-                            class: "modal-input",
-                            placeholder: "Вставь sp_dc сюда",
-                            value: "{spdc_input}",
-                            oninput: move |e| spdc_input.set(e.value()),
-                        }
-                        button {
-                            class: "pill",
-                            onclick: connect_spdc,
-                            "Подключить по sp_dc"
-                        }
-                        p { style: "font-size:12px;color:#a7a7a7;margin-top:6px;", "Официальный OAuth 2.0 PKCE (свой Client ID из Developer Dashboard):" }
-                        input {
-                            class: "modal-input",
-                            placeholder: "Spotify Client ID (32 символа, опционально)",
-                            value: "{client_id_input}",
-                            oninput: move |e| client_id_input.set(e.value()),
-                        }
-                        button {
-                            class: "pill",
-                            onclick: start_pkce_login,
-                            "Войти через OAuth PKCE"
-                        }
-                        div { class: "modal-actions",
-                            button { class: "pill", onclick: move |_| auth::open_developer_dashboard(), "Developer Dashboard" }
+                        h3 { "Выбор платформы и вход" }
+                        p { "Spotify и Яндекс Музыка работают полностью раздельно — медиатеки, лайки и очереди никогда не смешиваются." }
+                        div { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;",
                             button {
-                                class: "pill",
-                                onclick: move |_| {
-                                    auth::clear_session();
-                                    webapi::clear_web_session();
-                                    token.set(None);
-                                    user_name.set(None);
-                                    show_login_modal.set(false);
+                                class: if modal_provider == ActiveProvider::Spotify { "pill active" } else { "pill" },
+                                style: if modal_provider == ActiveProvider::Spotify {
+                                    "justify-content:center;padding:10px 12px;font-weight:800;background:#1DB954;color:#000000;"
+                                } else {
+                                    "justify-content:center;padding:10px 12px;font-weight:700;"
                                 },
-                                "Выйти"
+                                onclick: move |_| state.select_provider_in_modal(ActiveProvider::Spotify),
+                                "Spotify"
                             }
-                            button { class: "pill", onclick: move |_| show_login_modal.set(false), "Закрыть" }
+                            button {
+                                class: if modal_provider == ActiveProvider::Yandex { "pill active" } else { "pill" },
+                                style: if modal_provider == ActiveProvider::Yandex {
+                                    "justify-content:center;padding:10px 12px;font-weight:800;background:#FFCC00;color:#000000;"
+                                } else {
+                                    "justify-content:center;padding:10px 12px;font-weight:700;"
+                                },
+                                onclick: move |_| state.select_provider_in_modal(ActiveProvider::Yandex),
+                                "Яндекс Музыка"
+                            }
+                        }
+
+                        if modal_provider == ActiveProvider::Spotify {
+                            button {
+                                class: "green-pill-btn",
+                                style: "justify-content:center;padding:12px 18px;font-size:14px;",
+                                disabled: *web_login_busy.read(),
+                                onclick: start_web_auto_login,
+                                if *web_login_busy.read() {
+                                    "Ожидаю вход в окне Spotify..."
+                                } else {
+                                    "Войти через Spotify"
+                                }
+                            }
+                            if !state.status.read().is_empty() {
+                                div {
+                                    style: if *state.is_err.read() {
+                                        "font-size:12px;color:var(--text-negative);background:rgba(243,114,127,0.12);border:1px solid rgba(243,114,127,0.3);padding:8px 10px;border-radius:6px;line-height:1.4;"
+                                    } else {
+                                        "font-size:12px;color:var(--bright-accent);background:rgba(29,185,84,0.12);border:1px solid rgba(29,185,84,0.3);padding:8px 10px;border-radius:6px;line-height:1.4;"
+                                    },
+                                    "{state.status}"
+                                }
+                            }
+                            details { style: "margin-top:4px;border-top:1px solid rgba(255,255,255,0.08);padding-top:8px;",
+                                summary { style: "cursor:pointer;font-size:12px;color:#a7a7a7;user-select:none;",
+                                    "Войти вручную по sp_dc или OAuth PKCE (запасной вариант)"
+                                }
+                                div { style: "display:flex;flex-direction:column;gap:8px;margin-top:8px;",
+                                    input {
+                                        class: "modal-input",
+                                        placeholder: "Вставь sp_dc сюда",
+                                        value: "{spdc_input}",
+                                        oninput: move |e| spdc_input.set(e.value()),
+                                    }
+                                    button {
+                                        class: "pill",
+                                        onclick: connect_spdc,
+                                        "Подключить по sp_dc"
+                                    }
+                                    p { style: "font-size:12px;color:#a7a7a7;margin:4px 0 0;", "Официальный OAuth 2.0 PKCE (свой Client ID из Developer Dashboard):" }
+                                    input {
+                                        class: "modal-input",
+                                        placeholder: "Spotify Client ID (32 символа, опционально)",
+                                        value: "{client_id_input}",
+                                        oninput: move |e| client_id_input.set(e.value()),
+                                    }
+                                    button {
+                                        class: "pill",
+                                        onclick: start_pkce_login,
+                                        "Войти через OAuth PKCE"
+                                    }
+                                    button { class: "pill", onclick: move |_| auth::open_developer_dashboard(), "Developer Dashboard" }
+                                }
+                            }
+                            div { class: "modal-actions",
+                                button {
+                                    class: "pill",
+                                    onclick: move |_| {
+                                        state.logout_active_provider();
+                                        show_login_modal.set(false);
+                                    },
+                                    "Выйти"
+                                }
+                                button { class: "pill", onclick: move |_| show_login_modal.set(false), "Закрыть" }
+                            }
+                        } else {
+                            button {
+                                class: "green-pill-btn",
+                                style: "justify-content:center;padding:12px 18px;font-size:14px;background:#FFCC00;color:#000000;",
+                                disabled: *yandex_login_busy.read(),
+                                onclick: start_yandex_auto_login,
+                                if *yandex_login_busy.read() {
+                                    "Ожидаю вход в окне Яндекса..."
+                                } else {
+                                    "Войти через Яндекс Музыку"
+                                }
+                            }
+                            if !state.status.read().is_empty() {
+                                div {
+                                    style: if *state.is_err.read() {
+                                        "font-size:12px;color:var(--text-negative);background:rgba(243,114,127,0.12);border:1px solid rgba(243,114,127,0.3);padding:8px 10px;border-radius:6px;line-height:1.4;"
+                                    } else {
+                                        "font-size:12px;color:#FFCC00;background:rgba(255,204,0,0.12);border:1px solid rgba(255,204,0,0.3);padding:8px 10px;border-radius:6px;line-height:1.4;"
+                                    },
+                                    "{state.status}"
+                                }
+                            }
+                            details { style: "margin-top:4px;border-top:1px solid rgba(255,255,255,0.08);padding-top:8px;",
+                                summary { style: "cursor:pointer;font-size:12px;color:#a7a7a7;user-select:none;",
+                                    "Войти вручную по OAuth-токену (запасной вариант)"
+                                }
+                                div { style: "display:flex;flex-direction:column;gap:8px;margin-top:8px;",
+                                    input {
+                                        class: "modal-input",
+                                        placeholder: "y0_AgA... (OAuth токен Яндекс Музыки)",
+                                        value: "{yandex_token_input}",
+                                        oninput: move |e| yandex_token_input.set(e.value()),
+                                    }
+                                    button {
+                                        class: "pill",
+                                        onclick: connect_yandex_token,
+                                        "Подключить по токену Яндекса"
+                                    }
+                                }
+                            }
+                            div { class: "modal-actions",
+                                button {
+                                    class: "pill",
+                                    onclick: move |_| {
+                                        state.logout_active_provider();
+                                        show_login_modal.set(false);
+                                    },
+                                    "Выйти"
+                                }
+                                button { class: "pill", onclick: move |_| show_login_modal.set(false), "Закрыть" }
+                            }
                         }
                     }
                 }
@@ -1277,20 +2879,27 @@ window.__spViz = window.__spViz || (function() {
                         if !state.update_status.read().is_empty() {
                             div { class: "status-bar", style: "margin:0;", "{state.update_status}" }
                         }
-                        if let Some(upd) = state.available_update.read().clone() {
-                            if !upd.release_notes.trim().is_empty() {
-                                p { style: "max-height:110px;overflow-y:auto;background:#121212;padding:10px;border-radius:6px;white-space:pre-wrap;", "{upd.release_notes}" }
-                            }
-                            button {
-                                class: "green-pill-btn",
-                                style: "justify-content:center;padding:12px 18px;font-size:14px;",
-                                disabled: *state.is_downloading_update.read(),
-                                onclick: move |_| state.install_update_now(),
-                                if *state.is_downloading_update.read() {
-                                    "Загрузка обновления..."
-                                } else {
-                                    "Скачать и установить v{upd.version}"
+                        {
+                            let avail_upd = { state.available_update.read().clone() };
+                            if let Some(upd) = avail_upd {
+                                rsx! {
+                                    if !upd.release_notes.trim().is_empty() {
+                                        p { style: "max-height:110px;overflow-y:auto;background:#121212;padding:10px;border-radius:6px;white-space:pre-wrap;", "{upd.release_notes}" }
+                                    }
+                                    button {
+                                        class: "green-pill-btn",
+                                        style: "justify-content:center;padding:12px 18px;font-size:14px;",
+                                        disabled: *state.is_downloading_update.read(),
+                                        onclick: move |_| state.install_update_now(),
+                                        if *state.is_downloading_update.read() {
+                                            "Загрузка обновления..."
+                                        } else {
+                                            "Скачать и установить v{upd.version}"
+                                        }
+                                    }
                                 }
+                            } else {
+                                rsx! {}
                             }
                         }
                         div { class: "modal-actions",
