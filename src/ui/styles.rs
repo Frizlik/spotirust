@@ -556,10 +556,10 @@ body.dynamic-theme .home-grad,
   .imm-source-tag { display: none; }
 }
 @container imm (max-width: 680px) {
-  .imm-body { padding: 0 14px 16px; }
-  .imm-split { grid-template-columns: 1fr; gap: 18px; overflow-y: auto; }
-  .imm-player-col { align-items: flex-start; }
-  .imm-lyrics-col { padding: 12px 6px 24vh 4px; overflow-y: visible; }
+  .imm-body { padding: 0 12px 0; overflow: hidden; display: flex; flex-direction: column; }
+  .imm-split { display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  .imm-player-col { align-items: stretch; flex-shrink: 0; }
+  .imm-lyrics-col { flex: 1; min-height: 0; padding: 14px 6px calc(140px + env(safe-area-inset-bottom)) 4px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
   .imm-lyric-line { font-size: 21px; }
 }
 
@@ -914,9 +914,9 @@ body.dynamic-theme .home-grad,
   .sp-toast { bottom: calc(128px + env(safe-area-inset-bottom)); max-width: calc(100vw - 24px); font-size: 12px; padding: 9px 14px; }
   .dsp-popover { right: 12px; left: 12px; width: auto; bottom: calc(128px + env(safe-area-inset-bottom)); }
 
-  /* Модалка входа и остальные модалки на мобилке: 100% ширина, 20px padding, скролл под клавиатуру iOS */
-  .modal-bg { padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom)); align-items: flex-start; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-  .modal, .source-modal { width: 100%; max-width: 100%; padding: 20px; border-radius: 14px; max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  /* Модалка входа и остальные модалки на мобилке: всегда ниже Dynamic Island и статус-бара */
+  .modal-bg { padding: calc(env(safe-area-inset-top) + 18px) 12px calc(env(safe-area-inset-bottom) + 16px); align-items: flex-start; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .modal, .source-modal { width: 100%; max-width: 100%; margin-top: 4px; padding: 20px; border-radius: 14px; max-height: calc(100dvh - 38px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow-y: auto; -webkit-overflow-scrolling: touch; }
   .login-modal-title { font-size: 24px; line-height: 1.2; word-break: normal; overflow-wrap: break-word; }
   .modal-input { font-size: 16px; }
 
@@ -934,18 +934,29 @@ body.dynamic-theme .home-grad,
   .artist-hero-spotify { flex-direction: column; align-items: flex-start; gap: 14px; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; min-height: auto; }
   .artist-hero-avatar { width: 140px; height: 140px; }
   .artist-hero-name-xl { font-size: 36px; letter-spacing: -1px; }
-  .track-table-head, .track-row, .track-table-head.compact, .track-row.compact { grid-template-columns: 28px 1fr 84px; }
-  .track-table-head { padding: 0 12px; }
-  .track-row { margin: 0 2px; padding: 0 10px; }
-  .track-album, .track-date, .track-plays { display: none; }
-  .lyrics-stage { padding: calc(20px + env(safe-area-inset-top)) 16px calc(130px + env(safe-area-inset-bottom)); }
-  .imm-topbar { flex-wrap: wrap; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; gap: 8px; }
-  .imm-source-tag, .imm-viz-label { display: none; }
-  .imm-viz-range { width: 54px; }
-  .imm-body { padding: 0 12px calc(130px + env(safe-area-inset-bottom)); overflow-y: auto; }
-  .imm-split { grid-template-columns: 1fr; gap: 18px; align-items: start; }
-  .imm-player-card { max-width: none; }
-  .imm-lyrics-col { padding: 16px 6px 48px; }
+
+  /* Чистые мобильные строки треков без десктопной шапки таблицы (# / Альбом / Дата добавления) */
+  .track-table-head { display: none !important; }
+  .track-num-cell, .track-album, .track-date, .track-plays { display: none !important; }
+  .track-row, .track-row.compact, .track-row.album-mode { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; height: 64px; margin: 0; padding: 0 12px; }
+  .track-row .track-main { min-width: 0; gap: 12px; }
+  .track-row .track-main .cover { width: 48px; height: 48px; border-radius: 4px; }
+  .track-row .track-main .meta { min-width: 0; flex: 1; }
+  .track-row .track-main .title, .track-row .track-main .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track-row .track-actions-cell { gap: 4px; }
+  .track-row .row-action-btn { opacity: 1; padding: 6px; }
+  .track-row .dur { display: none; }
+
+  /* Полноэкранный «Плеер и текст»: отдельный скроллящийся контейнер текста с автоскроллом */
+  .lyrics-stage { padding: calc(20px + env(safe-area-inset-top)) 16px calc(140px + env(safe-area-inset-bottom)); }
+  .imm-topbar { flex-wrap: wrap; padding: calc(10px + env(safe-area-inset-top)) 12px 8px; gap: 6px; }
+  .imm-source-tag, .imm-viz-label, .imm-viz-ctrl { display: none; }
+  .imm-body { padding: 0 12px 0; overflow: hidden; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .imm-split { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  .imm-player-col { flex-shrink: 0; }
+  .imm-player-card { max-width: none; padding: 12px 14px; gap: 10px; }
+  .imm-cover-wrap { width: 52px; height: 52px; }
+  .imm-lyrics-col { flex: 1; min-height: 0; overflow-y: auto !important; -webkit-overflow-scrolling: touch; padding: 14px 6px calc(140px + env(safe-area-inset-bottom)) 4px; }
   .imm-lyric-line { font-size: 22px; }
   .imm-lyric-tr { font-size: 14px; }
   .lyric-line { font-size: 22px; }

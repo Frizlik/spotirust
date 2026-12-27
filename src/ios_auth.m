@@ -13,22 +13,24 @@
 
 // MARK: - Native iOS Audio Session (Playback even in Silent mode & Lock Screen) + WKWebView Configuration
 
-static void spotirust_activate_playback_session(void) {
+static void spotirust_activate_playback_session(BOOL forceReactivate) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    [session setCategory:AVAudioSessionCategoryPlayback
-                    mode:AVAudioSessionModeDefault
-                 options:0
-                   error:&err];
-    [session setActive:YES error:&err];
+    if (forceReactivate || ![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeDefault
+                     options:0
+                       error:&err];
+        [session setActive:YES error:&err];
+    }
 }
 
 void spotirust_ios_configure_audio(void) {
     if ([NSThread isMainThread]) {
-        spotirust_activate_playback_session();
+        spotirust_activate_playback_session(YES);
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
-            spotirust_activate_playback_session();
+            spotirust_activate_playback_session(YES);
         });
     }
 }
@@ -52,24 +54,19 @@ void spotirust_ios_configure_audio(void) {
             method_exchangeImplementations(origMethod, swizMethod);
         }
 
-        // 2. Activate AVAudioSessionCategoryPlayback at launch and keep it active across
-        //    foreground switches & phone call / Siri interruptions.
+        // 2. Activate AVAudioSessionCategoryPlayback once at launch and re-activate ONLY after
+        //    real system audio interruptions (phone call / Siri) — never re-set category on normal
+        //    foreground return / Dynamic Island tap so active playback is never interrupted!
         dispatch_async(dispatch_get_main_queue(), ^{
-            spotirust_activate_playback_session();
+            spotirust_activate_playback_session(YES);
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-            [nc addObserverForName:UIApplicationDidBecomeActiveNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification * _Nonnull note) {
-                            spotirust_activate_playback_session();
-                        }];
             [nc addObserverForName:AVAudioSessionInterruptionNotification
                             object:[AVAudioSession sharedInstance]
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
                             if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
-                                spotirust_activate_playback_session();
+                                spotirust_activate_playback_session(YES);
                             }
                         }];
         });

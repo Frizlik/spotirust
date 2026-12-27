@@ -359,10 +359,23 @@ window.__spDeck = window.__spDeck || (function() {
     let userScrollPauseUntil = 0;
     let dynamicThemeOn = false;
     let lastThemeCover = '';
+    let shouldBePlaying = false;
+    let lastMediaPosSyncMs = 0;
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
     const deckUnlocked = [false, false];
+
+    // Устанавливаем viewport-fit=cover немедленно при старте, чтобы env(safe-area-inset-top) работал уже на экране входа!
+    try {
+        let vp = document.querySelector('meta[name="viewport"]');
+        if (!vp) {
+            vp = document.createElement('meta');
+            vp.name = 'viewport';
+            document.head.appendChild(vp);
+        }
+        vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
+    } catch (_) {}
 
     // Web Audio API граф (создаётся строго один раз!):
     // MediaElementSource(0/1) -> deckGains[0/1] -> eqFilters[0..9] -> panner8d -> (dryGain + convolver->wetGain) -> analyser -> destination
@@ -547,8 +560,68 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
+    function syncMediaSessionPlaybackState(playing) {
+        if (!('mediaSession' in navigator)) return;
+        try {
+            navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+        } catch (_) {}
+    }
+
+    function syncMediaSessionPosition(force) {
+        if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+        const el = getAudio(activeDeck);
+        if (!el || !el.getAttribute('src')) return;
+        const dur = el.duration;
+        const pos = el.currentTime || 0;
+        if (!isFinite(dur) || dur <= 0 || !isFinite(pos) || pos < 0) return;
+        const now = Date.now();
+        if (!force && now - lastMediaPosSyncMs < 1500) return;
+        lastMediaPosSyncMs = now;
+        try {
+            navigator.mediaSession.setPositionState({
+                duration: dur,
+                playbackRate: Math.max(0.5, Number(el.playbackRate) || 1.0),
+                position: Math.min(dur, Math.max(0, pos))
+            });
+        } catch (_) {}
+    }
+
+    function bindMediaSessionHandlersOnce() {
+        if (!('mediaSession' in navigator) || window.__spMsBound) return;
+        window.__spMsBound = true;
+        const bind = (act, fn) => {
+            try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
+        };
+        bind('play', () => window.__spDeck?.play());
+        bind('pause', () => window.__spDeck?.pause());
+        bind('previoustrack', () => {
+            const b = document.getElementById('sp-ms-prev');
+            if (b) b.click();
+        });
+        bind('nexttrack', () => {
+            const b = document.getElementById('sp-ms-next');
+            if (b) b.click();
+        });
+        bind('seekto', (details) => {
+            if (details && isFinite(Number(details.seekTime))) {
+                window.__spDeck?.seekToSec(Number(details.seekTime));
+            }
+        });
+        // Явно отключаем seekbackward/seekforward, чтобы iOS показывал кнопки «Предыдущий / Следующий» вместо ±10 сек
+        bind('seekbackward', null);
+        bind('seekforward', null);
+    }
+
     function unlockDecks() {
         resumeAnalyser();
+        const activeEl = getAudio(activeDeck);
+        // Никогда не трогаем деки, если они уже разблокированы или сейчас идёт воспроизведение!
+        if ((deckUnlocked[0] && deckUnlocked[1]) || (activeEl && !activeEl.paused)) {
+            if (activeEl && !activeEl.paused) {
+                deckUnlocked[activeDeck] = true;
+            }
+            return;
+        }
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
             if (!el) return;
@@ -569,11 +642,19 @@ window.__spDeck = window.__spDeck || (function() {
                 const pr = el.play();
                 if (pr && typeof pr.then === 'function') {
                     pr.then(() => {
-                        try { el.pause(); } catch (_) {}
+                        try {
+                            if ((el.getAttribute('src') || '').startsWith('data:audio/wav')) {
+                                el.pause();
+                            }
+                        } catch (_) {}
                         deckUnlocked[idx] = true;
                     }).catch(() => {});
                 } else {
-                    try { el.pause(); } catch (_) {}
+                    try {
+                        if ((el.getAttribute('src') || '').startsWith('data:audio/wav')) {
+                            el.pause();
+                        }
+                    } catch (_) {}
                     deckUnlocked[idx] = true;
                 }
             } catch (_) {}
@@ -757,8 +838,9 @@ window.__spDeck = window.__spDeck || (function() {
         const col = document.querySelector('.imm-lyrics-col');
         if (!col || col.dataset.spScrollBound) return;
         col.dataset.spScrollBound = '1';
-        const pauseAuto = () => { userScrollPauseUntil = Date.now() + 5000; };
+        const pauseAuto = () => { userScrollPauseUntil = Date.now() + 3000; };
         col.addEventListener('wheel', pauseAuto, { passive: true });
+        col.addEventListener('touchstart', pauseAuto, { passive: true });
         col.addEventListener('touchmove', pauseAuto, { passive: true });
     }
 
@@ -812,12 +894,14 @@ window.__spDeck = window.__spDeck || (function() {
         if (activeIdx >= 0 && Date.now() > userScrollPauseUntil) {
             try {
                 const node = nodes[activeIdx];
-                const col = node.closest('.imm-lyrics-col');
+                const col = node.closest('.imm-lyrics-col') || node.closest('.imm-body');
                 if (col) {
                     const colRect = col.getBoundingClientRect();
                     const nodeRect = node.getBoundingClientRect();
-                    const targetTop = col.scrollTop + (nodeRect.top - colRect.top) - (colRect.height * 0.45) + (nodeRect.height * 0.5);
+                    const targetTop = col.scrollTop + (nodeRect.top - colRect.top) - (col.clientHeight * 0.44) + (nodeRect.height * 0.5);
                     col.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+                } else if (typeof node.scrollIntoView === 'function') {
+                    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
             } catch (_) {}
         }
@@ -1126,6 +1210,26 @@ window.__spDeck = window.__spDeck || (function() {
         document.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
         document.addEventListener('click', onFirstGesture, { capture: true, passive: true });
 
+        // Восстановление воспроизведения, если iOS WebView приостановил <audio> при возврате из фона / тапе по Dynamic Island
+        const resumeIfNeededOnVisible = () => {
+            if (document.visibilityState !== 'visible' || !shouldBePlaying) return;
+            const checkAndResume = () => {
+                if (!shouldBePlaying || document.visibilityState !== 'visible') return;
+                const cur = getAudio(activeDeck);
+                const src = cur ? (cur.getAttribute('src') || '') : '';
+                if (cur && src && !src.startsWith('data:audio/wav') && cur.paused && !cur.ended) {
+                    safePlay(cur);
+                }
+            };
+            setTimeout(checkAndResume, 60);
+            setTimeout(checkAndResume, 260);
+        };
+        document.addEventListener('visibilitychange', resumeIfNeededOnVisible);
+        window.addEventListener('pageshow', resumeIfNeededOnVisible);
+        window.addEventListener('focus', resumeIfNeededOnVisible);
+
+        bindMediaSessionHandlersOnce();
+
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
             el.playsInline = true;
@@ -1134,19 +1238,45 @@ window.__spDeck = window.__spDeck || (function() {
             if (IS_IOS) {
                 try { el.removeAttribute('crossorigin'); } catch (_) {}
             }
+            el.addEventListener('loadedmetadata', () => {
+                if (idx !== activeDeck) return;
+                syncMediaSessionPosition(true);
+            });
+            el.addEventListener('seeked', () => {
+                if (idx !== activeDeck) return;
+                syncMediaSessionPosition(true);
+            });
+            el.addEventListener('play', () => {
+                if (idx !== activeDeck) return;
+                const src = el.getAttribute('src') || '';
+                if (src.startsWith('data:audio/wav')) return;
+                shouldBePlaying = true;
+                syncMediaSessionPlaybackState(true);
+                syncMediaSessionPosition(true);
+            });
             el.addEventListener('playing', () => {
                 if (idx !== activeDeck) return;
+                const src = el.getAttribute('src') || '';
+                if (src.startsWith('data:audio/wav')) return;
+                shouldBePlaying = true;
+                deckUnlocked[idx] = true;
                 resumeAnalyser();
                 applyRateToElement(el);
                 if (!fading) {
                     setDeckGain(idx, masterVol / 100, true);
                 }
                 startTransitionMonitor();
+                syncMediaSessionPlaybackState(true);
+                syncMediaSessionPosition(true);
                 triggerState(true);
             });
             el.addEventListener('pause', () => {
                 if (idx !== activeDeck || el.ended || fading) return;
+                const src = el.getAttribute('src') || '';
+                if (src.startsWith('data:audio/wav')) return;
                 stopTransitionMonitor();
+                syncMediaSessionPlaybackState(false);
+                syncMediaSessionPosition(true);
                 triggerState(false);
             });
             el.addEventListener('timeupdate', () => {
@@ -1167,6 +1297,7 @@ window.__spDeck = window.__spDeck || (function() {
                 checkLoopAB();
                 if (isFinite(dur) && dur > 0) {
                     updateProgressUi(cur, dur);
+                    syncMediaSessionPosition(false);
                     checkAutoTransition();
                 }
             });
@@ -1298,6 +1429,7 @@ window.__spDeck = window.__spDeck || (function() {
                 cur.addEventListener('loadedmetadata', onMeta, { once: true });
             }
             applyRateToElement(cur);
+            shouldBePlaying = true;
             safePlay(cur);
         },
         preloadNext(sourced, reqId) {
@@ -1312,17 +1444,22 @@ window.__spDeck = window.__spDeck || (function() {
             resumeAnalyser();
             applyRateToElement(cur);
             setDeckGain(activeDeck, masterVol / 100, true);
+            shouldBePlaying = true;
             safePlay(cur);
         },
         pause() {
             ensureAudioListeners();
+            shouldBePlaying = false;
             if (fading) finishAudioFadeNow();
             stopTransitionMonitor();
             const cur = getAudio(activeDeck);
             if (cur) { try { cur.pause(); } catch (_) {} }
+            syncMediaSessionPlaybackState(false);
+            syncMediaSessionPosition(true);
         },
         stopAndReset() {
             currentReqId++;
+            shouldBePlaying = false;
             if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
             if (oldDeckResetTimer) { clearTimeout(oldDeckResetTimer); oldDeckResetTimer = null; }
             stopTransitionMonitor();
@@ -1346,6 +1483,7 @@ window.__spDeck = window.__spDeck || (function() {
                     } catch (_) {}
                 }
             });
+            syncMediaSessionPlaybackState(false);
             updateImmersiveProgress(0, 0);
             syncClipVideo(0, false);
         },
@@ -1359,10 +1497,14 @@ window.__spDeck = window.__spDeck || (function() {
                 resumeAnalyser();
                 applyRateToElement(cur);
                 setDeckGain(activeDeck, masterVol / 100, true);
+                shouldBePlaying = true;
                 safePlay(cur);
             } else {
+                shouldBePlaying = false;
                 stopTransitionMonitor();
                 cur.pause();
+                syncMediaSessionPlaybackState(false);
+                syncMediaSessionPosition(true);
             }
         },
         seek(pct) {
@@ -1372,6 +1514,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (cur && isFinite(cur.duration) && cur.duration > 0) {
                 cur.currentTime = (p / 100) * cur.duration;
                 syncClipVideo(cur.currentTime, !cur.paused);
+                syncMediaSessionPosition(true);
                 checkAutoTransition();
             }
         },
@@ -1384,7 +1527,9 @@ window.__spDeck = window.__spDeck || (function() {
                 resumeAnalyser();
                 cur.currentTime = t;
                 syncClipVideo(t, true);
+                shouldBePlaying = true;
                 safePlay(cur);
+                syncMediaSessionPosition(true);
                 checkAutoTransition();
             }
         },
@@ -1492,27 +1637,7 @@ window.__spDeck = window.__spDeck || (function() {
         setMediaSession(title, artist, album, coverUrl, playing) {
             if (!('mediaSession' in navigator)) return;
             try {
-                if (!window.__spMsBound) {
-                    window.__spMsBound = true;
-                    const bind = (act, fn) => {
-                        try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
-                    };
-                    bind('play', () => window.__spDeck?.play());
-                    bind('pause', () => window.__spDeck?.pause());
-                    bind('previoustrack', () => {
-                        const b = document.getElementById('sp-ms-prev');
-                        if (b) b.click();
-                    });
-                    bind('nexttrack', () => {
-                        const b = document.getElementById('sp-ms-next');
-                        if (b) b.click();
-                    });
-                    bind('seekto', (details) => {
-                        if (details && isFinite(Number(details.seekTime))) {
-                            window.__spDeck?.seekToSec(Number(details.seekTime));
-                        }
-                    });
-                }
+                bindMediaSessionHandlersOnce();
                 if (title) {
                     const artwork = coverUrl ? [{ src: coverUrl, sizes: '512x512' }] : [];
                     navigator.mediaSession.metadata = new MediaMetadata({
@@ -1521,7 +1646,10 @@ window.__spDeck = window.__spDeck || (function() {
                         album: String(album || ''),
                         artwork
                     });
-                    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+                    const el = getAudio(activeDeck);
+                    const realPlaying = (el && el.getAttribute('src') && !el.paused) ? true : !!playing;
+                    navigator.mediaSession.playbackState = realPlaying ? 'playing' : 'paused';
+                    syncMediaSessionPosition(true);
                 } else {
                     navigator.mediaSession.metadata = null;
                     navigator.mediaSession.playbackState = 'none';
@@ -2285,6 +2413,10 @@ if (!window.__spEscFsBound) {
     };
 
     rsx! {
+        document::Meta {
+            name: "viewport",
+            content: "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover",
+        }
         style { "{STYLE}" }
         div {
             class: "{shell_class}",

@@ -230,42 +230,44 @@ pub fn MobileChrome() -> Element {
             }
         }
 
-        // Плавающий мини-плеер над нижней навигацией (56px, с оттенком обложки и 2px полосой прогресса)
-        if let Some(tr) = cur_track.clone() {
-            {
-                let liked = state.is_liked(&tr.id);
-                let tr_like = tr.clone();
-                let tint = accent_color_for(&tr.title);
-                rsx! {
-                    div {
-                        class: "mobile-mini-player",
-                        style: "background: linear-gradient(95deg, {tint} 0%, #242424 100%);",
-                        onclick: move |_| show_np.set(true),
-                        img { class: "mob-mini-cover", src: "{tr.cover_url}" }
-                        div { class: "mob-mini-meta",
-                            div { class: "mob-mini-title", "{tr.title}" }
-                            div { class: "mob-mini-sub", "{tr.artist}" }
-                        }
-                        button {
-                            class: if liked { "icon-btn on" } else { "icon-btn" },
-                            style: "flex-shrink:0;",
-                            onclick: move |ev| {
-                                ev.stop_propagation();
-                                state.toggle_like(tr_like.clone());
-                            },
-                            HeartIcon { size: 19, filled: liked }
-                        }
-                        button {
-                            class: "icon-btn",
-                            style: "color:#fff;flex-shrink:0;",
-                            onclick: move |ev| {
-                                ev.stop_propagation();
-                                state.toggle_play();
-                            },
-                            if is_playing { PauseIcon { size: 22 } } else { PlayIcon { size: 22 } }
-                        }
-                        div { class: "mobile-mini-bar",
-                            div { id: "mob-mini-fill", class: "mobile-mini-fill" }
+        // Плавающий мини-плеер над нижней навигацией (скрываем на экране «Плеер и текст», чтобы не было двух плееров)
+        if cur_page != Page::Lyrics {
+            if let Some(tr) = cur_track.clone() {
+                {
+                    let liked = state.is_liked(&tr.id);
+                    let tr_like = tr.clone();
+                    let tint = accent_color_for(&tr.title);
+                    rsx! {
+                        div {
+                            class: "mobile-mini-player",
+                            style: "background: linear-gradient(95deg, {tint} 0%, #242424 100%);",
+                            onclick: move |_| show_np.set(true),
+                            img { class: "mob-mini-cover", src: "{tr.cover_url}" }
+                            div { class: "mob-mini-meta",
+                                div { class: "mob-mini-title", "{tr.title}" }
+                                div { class: "mob-mini-sub", "{tr.artist}" }
+                            }
+                            button {
+                                class: if liked { "icon-btn on" } else { "icon-btn" },
+                                style: "flex-shrink:0;",
+                                onclick: move |ev| {
+                                    ev.stop_propagation();
+                                    state.toggle_like(tr_like.clone());
+                                },
+                                HeartIcon { size: 19, filled: liked }
+                            }
+                            button {
+                                class: "icon-btn",
+                                style: "color:#fff;flex-shrink:0;",
+                                onclick: move |ev| {
+                                    ev.stop_propagation();
+                                    state.toggle_play();
+                                },
+                                if is_playing { PauseIcon { size: 22 } } else { PlayIcon { size: 22 } }
+                            }
+                            div { class: "mobile-mini-bar",
+                                div { id: "mob-mini-fill", class: "mobile-mini-fill" }
+                            }
                         }
                     }
                 }
