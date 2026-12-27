@@ -196,7 +196,7 @@ jobs:
 
   build-ios:
     name: iOS ARM64 (.ipa)
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
