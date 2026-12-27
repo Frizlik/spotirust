@@ -5,6 +5,8 @@ Usage:
     python3 ios_patch/patch_ios_bundle.py <app_dir> <output_ipa> <version> <icon_png>
 """
 
+from __future__ import annotations
+
 import os
 import plistlib
 import shutil
