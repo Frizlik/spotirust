@@ -139,7 +139,17 @@ pub fn SearchView() -> Element {
                         }
                     }
                 } else if is_loading {
-                    div { style: "padding:32px 0;color:#b3b3b3;font-size:15px;", "Ищу «{q}»..." }
+                    div { class: "skel-rows", style: "padding-top:16px;",
+                        for idx_s in 0..7 {
+                            div { key: "sr-sk-{idx_s}", class: "skel-row",
+                                div { class: "skel skel-thumb" }
+                                div { class: "skel-row-lines",
+                                    div { class: "skel skel-line med" }
+                                    div { class: "skel skel-line short" }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // Фильтры-таблетки результатов
                     div { class: "home-pills", style: "margin-bottom:14px;",
@@ -305,9 +315,18 @@ pub fn SearchView() -> Element {
                                                     let coords = ev.client_coordinates();
                                                     state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                                 },
-                                                img { class: "cover", src: "{thumb_cover_url(&tr.cover_url, true)}", loading: "lazy", decoding: "async" }
+                                                if !tr.cover_url.is_empty() {
+                                                    img { class: "cover", src: "{thumb_cover_url(&tr.cover_url, true)}", loading: "lazy", decoding: "async" }
+                                                } else {
+                                                    div { class: "cover cover-fallback", MusicNoteIcon { size: 18 } }
+                                                }
                                                 div { class: "meta",
-                                                    div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                                    div { class: if is_cur { "title-row active" } else { "title-row" },
+                                                        if is_cur {
+                                                            EqualizerIcon { playing: *state.is_playing.read() }
+                                                        }
+                                                        div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                                    }
                                                     div { class: "sub",
                                                         span {
                                                             class: "artist-link",

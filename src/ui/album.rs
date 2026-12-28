@@ -27,7 +27,27 @@ pub fn AlbumView() -> Element {
                     div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;", "Выбери любой альбом, чтобы открыть треклист." }
                 },
                 LoadState::Loading => rsx! {
-                    div { class: "center-pad", style: "padding-top:42px;color:#b3b3b3;font-size:15px;", "Загружаю альбом..." }
+                    div { class: "skel-page",
+                        div { class: "skel-hero",
+                            div { class: "skel skel-hero-art" }
+                            div { class: "skel-hero-lines",
+                                div { class: "skel skel-line short" }
+                                div { class: "skel skel-line title" }
+                                div { class: "skel skel-line med" }
+                            }
+                        }
+                        div { class: "skel-rows",
+                            for idx_s in 0..8 {
+                                div { key: "alb-sk-{idx_s}", class: "skel-row",
+                                    div { class: "skel skel-thumb" }
+                                    div { class: "skel-row-lines",
+                                        div { class: "skel skel-line med" }
+                                        div { class: "skel skel-line short" }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 },
                 LoadState::Error(err_msg) => rsx! {
                     div { class: "center-pad", style: "padding-top:36px;",
@@ -216,7 +236,14 @@ pub fn AlbumView() -> Element {
                                                 span { class: "row-play-hover", PlayIcon { size: 14, color: "#FFFFFF" } }
                                             }
                                             div { class: "meta",
-                                                div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                                div { class: if is_cur { "title-row active" } else { "title-row" },
+                                                    if is_cur {
+                                                        span { class: "mob-inline-eq",
+                                                            EqualizerIcon { playing: is_playing }
+                                                        }
+                                                    }
+                                                    div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                                }
                                                 div { class: "sub",
                                                     span {
                                                         class: "artist-link",

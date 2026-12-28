@@ -577,7 +577,15 @@ pub fn EqualizerIcon(#[props(default = true)] playing: bool) -> Element {
             span {}
             span {}
             span {}
-            span {}
+        }
+    }
+}
+
+#[component]
+pub fn MusicNoteIcon(#[props(default = 20)] size: u32) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z" }
         }
     }
 }

@@ -612,6 +612,14 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
+    window.__spHaptic = function(style) {
+        const inp = document.getElementById('sp-haptic');
+        if (!inp) return;
+        const code = style === 'medium' ? '1' : (style === 'selection' ? '2' : '0');
+        inp.value = code + ':' + Date.now();
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
     function bindMobileMiniPlayerSwipeOnce() {
         if (window.__spMiniSwipeBound) return;
         window.__spMiniSwipeBound = true;
@@ -651,10 +659,10 @@ window.__spDeck = window.__spDeck || (function() {
             lastDx = dx;
             if (Math.abs(dx) > 15) swiped15 = true;
             if (trackEl) {
-                const shift = Math.max(-110, Math.min(110, dx * 0.85));
+                const shift = Math.max(-180, Math.min(180, dx));
                 trackEl.style.transition = 'none';
                 trackEl.style.transform = 'translateX(' + shift + 'px)';
-                trackEl.style.opacity = String(Math.max(0.35, 1 - Math.abs(shift) / 140));
+                trackEl.style.opacity = String(Math.max(0.25, 1 - Math.abs(shift) / 180));
             }
         }, { passive: false });
 
@@ -664,12 +672,7 @@ window.__spDeck = window.__spDeck || (function() {
             const dx = lastDx;
             const lockedX = axis === 'x';
             if (swiped15) {
-                window.__spMiniSwipeSuppressClickUntil = Date.now() + 450;
-            }
-            if (el) {
-                el.style.transition = 'transform 0.2s ease-out, opacity 0.2s ease-out';
-                el.style.transform = 'translateX(0px)';
-                el.style.opacity = '1';
+                window.__spMiniSwipeSuppressClickUntil = Date.now() + 480;
             }
             activeMini = null;
             trackEl = null;
@@ -677,14 +680,35 @@ window.__spDeck = window.__spDeck || (function() {
             lastDx = 0;
             swiped15 = false;
 
-            if (isEnd && lockedX) {
-                if (dx < -50) {
-                    const b = document.getElementById('sp-ms-next');
-                    if (b) b.click();
-                } else if (dx > 50) {
-                    const b = document.getElementById('sp-ms-prev');
-                    if (b) b.click();
+            if (isEnd && lockedX && Math.abs(dx) > 50) {
+                const outDir = dx < 0 ? -1 : 1;
+                window.__spHaptic?.('light');
+                if (el) {
+                    el.style.transition = 'transform 0.15s ease-out, opacity 0.15s ease-out';
+                    el.style.transform = 'translateX(' + (outDir * 100) + '%)';
+                    el.style.opacity = '0';
                 }
+                setTimeout(() => {
+                    const btn = document.getElementById(dx < -50 ? 'sp-ms-next' : 'sp-ms-prev');
+                    if (btn) btn.click();
+                    const fresh = document.querySelector('.mobile-mini-player .mob-mini-swipe-track') || el;
+                    if (fresh) {
+                        fresh.style.transition = 'none';
+                        fresh.style.transform = 'translateX(' + (-outDir * 100) + '%)';
+                        fresh.style.opacity = '0';
+                        void fresh.offsetWidth;
+                        fresh.style.transition = 'transform 0.22s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.2s ease-out';
+                        fresh.style.transform = 'translateX(0px)';
+                        fresh.style.opacity = '1';
+                    }
+                }, 150);
+                return;
+            }
+
+            if (el) {
+                el.style.transition = 'transform 0.2s ease-out, opacity 0.2s ease-out';
+                el.style.transform = 'translateX(0px)';
+                el.style.opacity = '1';
             }
         };
 
@@ -700,6 +724,115 @@ window.__spDeck = window.__spDeck || (function() {
             e.stopPropagation();
             e.preventDefault();
         }, true);
+    }
+
+    function bindMobileNowPlayingSwipeDownOnce() {
+        if (window.__spNpSwipeBound) return;
+        window.__spNpSwipeBound = true;
+        let npEl = null;
+        let startX = 0;
+        let startY = 0;
+        let lastDy = 0;
+        let dragging = false;
+
+        document.addEventListener('touchstart', (e) => {
+            if (!e.touches || e.touches.length !== 1) return;
+            const t = e.target;
+            if (!t || !t.closest) return;
+            const ov = t.closest('.mob-np-overlay');
+            if (!ov || ov.scrollTop > 4) return;
+            if (t.closest('input, button, .mob-np-lyrics-scroll')) return;
+            npEl = ov;
+            startX = e.touches[0].clientX;
+            startY = e.touches[0].clientY;
+            lastDy = 0;
+            dragging = false;
+        }, { passive: true });
+
+        document.addEventListener('touchmove', (e) => {
+            if (!npEl || !e.touches || e.touches.length !== 1) return;
+            const dy = e.touches[0].clientY - startY;
+            const dx = e.touches[0].clientX - startX;
+            if (!dragging) {
+                if (dy > 14 && dy > Math.abs(dx) * 1.2) {
+                    dragging = true;
+                } else if (Math.abs(dx) > 14 || dy < -10) {
+                    npEl = null;
+                    return;
+                } else {
+                    return;
+                }
+            }
+            if (dy <= 0) return;
+            e.preventDefault();
+            lastDy = dy;
+            npEl.style.transition = 'none';
+            npEl.style.transform = 'translateY(' + dy + 'px)';
+        }, { passive: false });
+
+        const finishNp = () => {
+            if (!npEl) return;
+            const el = npEl;
+            const dy = lastDy;
+            const wasDragging = dragging;
+            npEl = null;
+            dragging = false;
+            lastDy = 0;
+            if (!wasDragging) return;
+            if (dy > 90) {
+                window.__spHaptic?.('light');
+                el.style.transition = 'transform 0.24s cubic-bezier(0.32, 0.72, 0, 1)';
+                el.style.transform = 'translateY(100%)';
+                setTimeout(() => {
+                    const b = document.getElementById('sp-close-mob-np');
+                    if (b) b.click();
+                }, 220);
+            } else {
+                el.style.transition = 'transform 0.22s cubic-bezier(0.32, 0.72, 0, 1)';
+                el.style.transform = 'translateY(0px)';
+            }
+        };
+
+        document.addEventListener('touchend', finishNp, { passive: true });
+        document.addEventListener('touchcancel', finishNp, { passive: true });
+    }
+
+    function bindUiPolishOnce() {
+        if (window.__spUiPolishBound) return;
+        window.__spUiPolishBound = true;
+        // Haptic on scrubbing start
+        document.addEventListener('touchstart', (e) => {
+            const t = e.target;
+            if (t && t.closest && t.closest('input.sp-range')) {
+                window.__spHaptic?.('light');
+            }
+        }, { passive: true });
+
+        // Smooth cover fade-in on load
+        const markImg = (img) => {
+            if (!img || img.tagName !== 'IMG' || img.dataset.spFadeInit) return;
+            img.dataset.spFadeInit = '1';
+            if (img.complete && img.naturalWidth > 0) {
+                img.classList.add('sp-img-ready');
+            } else {
+                img.classList.add('sp-img-fade');
+                img.addEventListener('load', () => img.classList.add('sp-img-ready'), { once: true });
+                img.addEventListener('error', () => img.classList.add('sp-img-ready'), { once: true });
+            }
+        };
+        document.querySelectorAll('img').forEach(markImg);
+        try {
+            const mo = new MutationObserver((muts) => {
+                for (const m of muts) {
+                    for (const n of m.addedNodes) {
+                        if (n.nodeType !== 1) continue;
+                        if (n.tagName === 'IMG') markImg(n);
+                        else if (n.querySelectorAll) n.querySelectorAll('img').forEach(markImg);
+                    }
+                }
+            });
+            mo.observe(document.documentElement, { childList: true, subtree: true });
+        } catch (_) {}
     }
 
     function applyMediaSessionHandlers() {
@@ -1356,6 +1489,8 @@ window.__spDeck = window.__spDeck || (function() {
 
         bindMediaSessionHandlersOnce();
         bindMobileMiniPlayerSwipeOnce();
+        bindMobileNowPlayingSwipeDownOnce();
+        bindUiPolishOnce();
 
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
@@ -1381,6 +1516,11 @@ window.__spDeck = window.__spDeck || (function() {
                 pushNativeMediaSync(true);
             });
             el.addEventListener('play', () => {
+                // Жёсткая защита от наложения 2 треков: неактивная дека вне crossfade немедленно ставится на паузу!
+                if (idx !== activeDeck && !fading) {
+                    try { el.pause(); } catch (_) {}
+                    return;
+                }
                 if (idx !== activeDeck) return;
                 const src = el.getAttribute('src') || '';
                 if (src.startsWith('data:audio/wav')) return;
@@ -1391,6 +1531,10 @@ window.__spDeck = window.__spDeck || (function() {
                 pushNativeMediaSync(true);
             });
             el.addEventListener('playing', () => {
+                if (idx !== activeDeck && !fading) {
+                    try { el.pause(); } catch (_) {}
+                    return;
+                }
                 if (idx !== activeDeck) return;
                 const src = el.getAttribute('src') || '';
                 if (src.startsWith('data:audio/wav')) return;
@@ -1407,15 +1551,18 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true);
                 pushNativeMediaSync(true);
                 triggerState(true);
-                // Переприменяем команды и статус через 150 мс поверх WKWebView AVPlayer
-                setTimeout(() => {
-                    if (idx !== activeDeck) return;
-                    const s = el.getAttribute('src') || '';
-                    if (!s || s.startsWith('data:audio/wav')) return;
-                    applyMediaSessionHandlers();
-                    syncMediaSessionPosition(true);
-                    pushNativeMediaSync(true);
-                }, 150);
+                // Переприменяем команды и статус через 150 мс и 300 мс поверх WKWebView AVPlayer
+                [150, 300].forEach((ms) => {
+                    setTimeout(() => {
+                        if (idx !== activeDeck) return;
+                        const s = el.getAttribute('src') || '';
+                        if (!s || s.startsWith('data:audio/wav')) return;
+                        applyMediaSessionHandlers();
+                        syncMediaSessionPlaybackState(true);
+                        syncMediaSessionPosition(true);
+                        pushNativeMediaSync(true);
+                    }, ms);
+                });
             });
             el.addEventListener('pause', () => {
                 if (idx !== activeDeck || el.ended || fading) return;
@@ -1514,6 +1661,9 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     return {
+        get gen() {
+            return currentReqId;
+        },
         unlock() {
             ensureAudioListeners();
             unlockDecks();
@@ -1524,6 +1674,7 @@ window.__spDeck = window.__spDeck || (function() {
             const id = Number(reqId) || (currentReqId + 1);
             if (id < currentReqId) return;
             currentReqId = id;
+            shouldBePlaying = false;
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
@@ -1532,14 +1683,22 @@ window.__spDeck = window.__spDeck || (function() {
             pendingPreload = null;
             stopTransitionMonitor();
             nextAudioReady = false;
+            // Мгновенно ставим ОБЕ деки на паузу, чтобы исключить наложение треков
+            const d0 = getAudio(0);
+            const d1 = getAudio(1);
+            if (d0) { try { d0.pause(); } catch (_) {} }
+            if (d1) { try { d1.pause(); } catch (_) {} }
             resetAudioDeck(0, IS_IOS);
             resetAudioDeck(1, IS_IOS);
             resetProgressUi();
         },
+        playUrl(url, gen) {
+            this.playNow({ streamUrl: url, fallbackUrls: [] }, gen);
+        },
         playNow(sourced, reqId, resumeSec) {
             ensureAudioListeners();
             const id = reqId != null ? Number(reqId) : (currentReqId + 1);
-            if (id < currentReqId) return;
+            if (reqId != null && id !== currentReqId && id < currentReqId) return;
             currentReqId = id;
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
@@ -1554,7 +1713,18 @@ window.__spDeck = window.__spDeck || (function() {
                 resetProgressUi();
             }
 
-            resetAudioDeck(1 - activeDeck);
+            // Гарантированно останавливаем и очищаем неактивную деку до запуска новой!
+            const inactive = getAudio(1 - activeDeck);
+            deckFallbacks[1 - activeDeck] = [];
+            setDeckGain(1 - activeDeck, 0, true);
+            if (inactive) {
+                try {
+                    inactive.pause();
+                    inactive.currentTime = 0;
+                    inactive.removeAttribute('src');
+                    inactive.load();
+                } catch (_) {}
+            }
 
             if (!sourced || !sourced.streamUrl) {
                 resetAudioDeck(activeDeck);
@@ -2700,6 +2870,7 @@ if (!window.__spEscFsBound) {
                         div {
                             class: "ctx-menu",
                             style: "left:{left}px;top:{top}px;",
+                            div { class: "sheet-grabber" }
                             button {
                                 class: "menu-item",
                                 onclick: move |_| {
@@ -2797,6 +2968,7 @@ if (!window.__spEscFsBound) {
                             div {
                                 class: "source-modal",
                                 onclick: move |ev| ev.stop_propagation(),
+                                div { class: "sheet-grabber" }
                                 div { class: "source-modal-head",
                                     div {
                                         h3 { style: "margin:0;font-size:18px;font-weight:800;", "Выбрать другую версию" }
@@ -2900,6 +3072,19 @@ if (!window.__spEscFsBound) {
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(false);
+                }
+            }
+            input {
+                id: "sp-haptic",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let raw = ev.value();
+                    let style = raw
+                        .split(':')
+                        .next()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0);
+                    media_controls::trigger_haptic(style);
                 }
             }
             input {
@@ -3145,6 +3330,7 @@ if (!window.__spEscFsBound) {
             if *show_login_modal.read() {
                 div { class: "modal-bg",
                     div { class: "modal",
+                        div { class: "sheet-grabber" }
                         div { class: "login-modal-head",
                             h3 { class: "login-modal-title", "С возвращением!" }
                             button {
@@ -3302,6 +3488,7 @@ if (!window.__spEscFsBound) {
             if *show_update_modal.read() {
                 div { class: "modal-bg",
                     div { class: "modal",
+                        div { class: "sheet-grabber" }
                         h3 { "Обновления SpotiRust (v{updater::CURRENT_VERSION})" }
                         p { "Репозиторий GitHub Releases для автоматической загрузки новых версий:" }
                         input {

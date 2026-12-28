@@ -1,13 +1,13 @@
 //! Кроссплатформенный мост состояния виджетов (`widget_state.json` + `widget_cover.jpg`).
-//! - Общая логика сериализации и сохранения `widget_state.json` + обложек (`widget_cover.jpg`,
-//!   `widget_recent_{0..3}.jpg`) выполняется в Rust в `app_data_dir()/widget/`, чтобы один и тот же
-//!   формат использовался на iOS (WidgetKit) и Android (`AppWidgetProvider`).
-//! - На iOS дополнительно передаёт состояние в App Group `group.com.spotirust.shared` через FFI
-//!   (`spotirust_ios_update_widget`) и принимает команды Play/Pause/Next/Prev/Recent из виджетов.
+//! - Все файловые операции и загрузки обложек вынесены в фоновый `tokio::spawn` с задержкой `300ms`
+//!   и дедупликацией по поколению, чтобы не создавать микрофризы в начале воспроизведения трека.
+//! - Общая логика сохранения `widget_state.json` + обложек в `app_data_dir()/widget/`
+//!   подготовлена для Android (`AppWidgetProvider`) и iOS (`group.com.spotirust.shared`).
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,6 +31,8 @@ pub struct WidgetStatePayload {
     pub cover_file: Option<String>,
     pub recent: Vec<WidgetRecentItem>,
 }
+
+static WIDGET_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn cover_cache() -> &'static Mutex<HashMap<String, String>> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -67,14 +69,22 @@ fn should_fetch_cover(filename: &str, url: &str) -> bool {
     true
 }
 
-fn persist_shared_widget_files(json: &str, payload: &WidgetStatePayload, cover_url: &str) {
+async fn persist_shared_widget_files_async(
+    json: String,
+    payload: WidgetStatePayload,
+    cover_url: String,
+) {
     let dir = shared_widget_dir();
     let state_path = dir.join("widget_state.json");
-    write_atomic(&state_path, json.as_bytes());
+    let json_bytes = json.into_bytes();
+    let _ = tokio::task::spawn_blocking(move || {
+        write_atomic(&state_path, &json_bytes);
+    })
+    .await;
 
     let mut downloads: Vec<(PathBuf, String)> = Vec::new();
-    if should_fetch_cover("widget_cover.jpg", cover_url) {
-        downloads.push((dir.join("widget_cover.jpg"), cover_url.to_string()));
+    if should_fetch_cover("widget_cover.jpg", &cover_url) {
+        downloads.push((dir.join("widget_cover.jpg"), cover_url));
     }
     for item in &payload.recent {
         if let Some(ref fname) = item.cover_file {
@@ -88,23 +98,23 @@ fn persist_shared_widget_files(json: &str, payload: &WidgetStatePayload, cover_u
         return;
     }
 
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let client = crate::http_client::fast_search_client();
-            for (dest, url) in downloads {
-                if let Ok(Ok(resp)) =
-                    tokio::time::timeout(Duration::from_secs(6), client.get(&url).send()).await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if bytes.len() >= 256 {
-                                write_atomic(&dest, &bytes);
-                            }
-                        }
+    let client = crate::http_client::fast_search_client();
+    for (dest, url) in downloads {
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(6), client.get(&url).send()).await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() >= 256 {
+                        let raw = bytes.to_vec();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_atomic(&dest, &raw);
+                        })
+                        .await;
                     }
                 }
             }
-        });
+        }
     }
 }
 
@@ -160,8 +170,23 @@ pub fn sync_widget(payload: &WidgetStatePayload, cover_url: &str) {
     let Ok(json) = serde_json::to_string(payload) else {
         return;
     };
-    persist_shared_widget_files(&json, payload, cover_url);
-    imp::sync_widget_native(&json, cover_url);
+    let my_gen = WIDGET_SYNC_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let payload_owned = payload.clone();
+    let cover_owned = cover_url.to_string();
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            // Задержка 300ms: не мешаем старту буферизации аудио и схлопываем частые обновления
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if WIDGET_SYNC_GEN.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            imp::sync_widget_native(&json, &cover_owned);
+            persist_shared_widget_files_async(json, payload_owned, cover_owned).await;
+        });
+    } else {
+        imp::sync_widget_native(&json, &cover_owned);
+    }
 }
 
 pub fn poll_command() -> Option<String> {

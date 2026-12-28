@@ -40,15 +40,17 @@ const JIOSAAVN_ENDPOINTS: &[&str] = &[
 const PIPED_INSTANCES: &[&str] = &[
     "https://api.piped.private.coffee",
     "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
     "https://pipedapi.adminforge.de",
+    "https://pipedapi.drgns.space",
+    "https://pipedapi.leptons.xyz",
 ];
 
 const INVIDIOUS_INSTANCES: &[&str] = &[
     "https://inv.nadeko.net",
     "https://yewtu.be",
     "https://invidious.nerdvpn.de",
-    "https://yt.chocolatemoo53.com",
+    "https://inv.perditum.com",
+    "https://yt.artemislena.eu",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -365,6 +367,7 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
         loop {
             match listener.accept().await {
                 Ok((socket, _)) => {
+                    let _ = socket.set_nodelay(true);
                     tokio::spawn(handle_proxy_http(socket));
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -1073,10 +1076,29 @@ async fn stream_upstream_to_socket(
         return;
     }
 
+    // Потоковая отдача 64 КБ чанками: первый чанк уходит мгновенно (нулевой лаг старта),
+    // далее коалесцируем мелкие TCP-пакеты до 64 КБ для снижения числа системных вызовов.
+    let mut first_chunk = true;
+    let mut out_buf: Vec<u8> = Vec::with_capacity(65_536);
     while let Ok(Some(chunk)) = resp.chunk().await {
-        if socket.write_all(&chunk).await.is_err() {
-            break;
+        if first_chunk {
+            first_chunk = false;
+            if socket.write_all(&chunk).await.is_err() {
+                return;
+            }
+            let _ = socket.flush().await;
+            continue;
         }
+        out_buf.extend_from_slice(&chunk);
+        if out_buf.len() >= 65_536 {
+            if socket.write_all(&out_buf).await.is_err() {
+                return;
+            }
+            out_buf.clear();
+        }
+    }
+    if !out_buf.is_empty() {
+        let _ = socket.write_all(&out_buf).await;
     }
     let _ = socket.flush().await;
 }
@@ -1095,7 +1117,7 @@ pub(crate) async fn validate_stream_url(url: &str, ua: &str) -> bool {
 }
 
 /// Полная валидация аудиопотока: для `googlevideo.com` дополнительно проверяет смещение 1.5 МБ
-/// (`206` или `416` для коротких файлов = поток НЕ режется YouTube 403 на 0:56!).
+/// (и резервно 512 КБ, т.к. локальный прокси умеет отдавать ограниченные 1 МБ Range-чанки при 403).
 async fn validate_full_stream_url(url: &str, ua: &str) -> bool {
     if !validate_stream_url(url, ua).await {
         return false;
@@ -1106,7 +1128,22 @@ async fn validate_full_stream_url(url: &str, ua: &str) -> bool {
             .header(USER_AGENT, ua)
             .header(RANGE, "bytes=1500000-1500001")
             .send();
-        return match tokio::time::timeout(Duration::from_secs(2), req2).await {
+        let ok_mid = match tokio::time::timeout(Duration::from_secs(2), req2).await {
+            Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                code == 200 || code == 206 || code == 416
+            }
+            _ => false,
+        };
+        if ok_mid {
+            return true;
+        }
+        let req3 = stream_client()
+            .get(url)
+            .header(USER_AGENT, ua)
+            .header(RANGE, "bytes=524288-524289")
+            .send();
+        return match tokio::time::timeout(Duration::from_secs(2), req3).await {
             Ok(Ok(resp)) => {
                 let code = resp.status().as_u16();
                 code == 200 || code == 206 || code == 416
@@ -1223,17 +1260,24 @@ pub(crate) fn strip_query_noise(raw: &str) -> String {
 }
 
 /// Строит `(primary_query, fallback_query)` для поиска трека:
-/// - `primary_query`: `"{artist} {clean_title}"`
-/// - `fallback_query`: `Some("{artist} {stripped_title}")` без `(...)`, `[...]`, `feat.`, `ft.`, `prod.`, если отличается от первого.
+/// - `primary_query`: `"{artist} {clean_title}"` (или `"{first_artist} {clean_title}"` если артист один)
+/// - `fallback_query`: `Some("{first_artist} {stripped_title}")` — строго первый артист (если через `,`/`&`/`×`)
+///   и очищенное название без скобок `(...)`, `[...]`, `feat.`, `ft.`, `prod.`.
 fn build_search_queries(artist: &str, title: &str) -> (String, Option<String>) {
-    let primary_artist = crate::artist::primary_artist_name(artist);
+    let first_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
     let stripped_title = strip_query_noise(title);
-    let primary_q = format!("{primary_artist} {clean_title}")
+    let has_multi_artist = artist.contains(',') || artist.contains('&') || artist.contains('×');
+    let primary_artist_part = if has_multi_artist {
+        artist.replace(',', " ")
+    } else {
+        first_artist.clone()
+    };
+    let primary_q = format!("{primary_artist_part} {clean_title}")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let fallback_q = format!("{primary_artist} {stripped_title}")
+    let fallback_q = format!("{first_artist} {stripped_title}")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -1841,7 +1885,7 @@ async fn resolve_soundcloud_pass(
         if dur_sec > 0 && dur_sec < 45 {
             continue;
         }
-        if expected_duration_sec > 0 && dur_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 20 {
+        if expected_duration_sec > 0 && dur_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 35 {
             continue;
         }
         // На мобильных/без yt-dlp пропускаем DRM-треки (`cbc-encrypted-hls` / `ctr-encrypted-hls`),
@@ -2414,6 +2458,28 @@ async fn resolve_stream_from_innertube_diag(
             false,
             "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
         ),
+        "TVHTML5" => (
+            serde_json::json!({
+                "clientName": "TVHTML5",
+                "clientVersion": client_ver,
+                "hl": "en",
+                "gl": "US"
+            }),
+            "7",
+            false,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        ),
+        "WEB_EMBEDDED_PLAYER" => (
+            serde_json::json!({
+                "clientName": "WEB_EMBEDDED_PLAYER",
+                "clientVersion": client_ver,
+                "hl": "en",
+                "gl": "US"
+            }),
+            "56",
+            true,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        ),
         "TVHTML5_SIMPLY_EMBEDDED_PLAYER" => (
             serde_json::json!({
                 "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -2531,7 +2597,7 @@ async fn resolve_stream_from_innertube(
 }
 
 /// Кроссплатформенное извлечение прямого потока YouTube InnerTube БЕЗ `yt-dlp`:
-/// `VISIONOS` -> параллельная гонка `IOS` + `ANDROID_VR` + `TVHTML5_SIMPLY_EMBEDDED_PLAYER`.
+/// `VISIONOS` -> параллельная гонка `IOS` + `ANDROID_VR` + `TVHTML5` + `WEB_EMBEDDED_PLAYER` + `TVHTML5_SIMPLY_EMBEDDED_PLAYER`.
 async fn extract_yt_innertube_direct(vid: &str) -> Result<(String, String, AudioProvider), String> {
     if let Some(hit) = resolve_stream_from_visionos(vid).await {
         return Ok(hit);
@@ -2557,6 +2623,30 @@ async fn extract_yt_innertube_direct(vid: &str) -> Result<(String, String, Audio
                 "ANDROID_VR",
                 "1.71.26",
                 "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube_diag(
+                &v,
+                "TVHTML5",
+                "7.20250219.12.00",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube_diag(
+                &v,
+                "WEB_EMBEDDED_PLAYER",
+                "1.20250219.01.00",
+                WEB_UA,
             )
             .await
         });
@@ -2722,11 +2812,35 @@ async fn extract_yt_audio_stream_fallback(vid: &str) -> Option<(String, String, 
             set.spawn(async move { resolve_stream_from_invidious(&m, &v).await });
         }
     }
-    for &p in PIPED_INSTANCES.iter().take(2) {
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube(
+                &v,
+                "TVHTML5",
+                "7.20250219.12.00",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube(
+                &v,
+                "WEB_EMBEDDED_PLAYER",
+                "1.20250219.01.00",
+                WEB_UA,
+            )
+            .await
+        });
+    }
+    for &p in PIPED_INSTANCES.iter().take(4) {
         let v = vid.to_string();
         set.spawn(async move { resolve_stream_from_piped(p, &v).await });
     }
-    for &inv in INVIDIOUS_INSTANCES.iter().take(2) {
+    for &inv in INVIDIOUS_INSTANCES.iter().take(4) {
         let v = vid.to_string();
         set.spawn(async move { resolve_stream_from_invidious(inv, &v).await });
     }
@@ -5838,6 +5952,10 @@ mod tests {
         let (q1, q2) = build_search_queries("Брутто", "Ирландец (Freestyle)");
         assert_eq!(q1, "Брутто Ирландец (Freestyle)");
         assert_eq!(q2.as_deref(), Some("Брутто Ирландец"));
+
+        let (m1, m2) = build_search_queries("50 Cent, Yo Gotti", "Get Rich (Bonus)");
+        assert_eq!(m1, "50 Cent Yo Gotti Get Rich");
+        assert_eq!(m2.as_deref(), Some("50 Cent Get Rich"));
 
         let cand_clean = make_cand(
             "sc123",

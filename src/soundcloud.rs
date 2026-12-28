@@ -85,19 +85,30 @@ pub async fn get_client_id(force_refresh: bool) -> Option<String> {
         *sc_client_id_cache().write().await = None;
     }
 
-    let html = tokio::time::timeout(
-        Duration::from_secs(5),
+    let resp = match tokio::time::timeout(
+        Duration::from_secs(6),
         http()
             .get("https://soundcloud.com")
             .header(USER_AGENT, WEB_UA)
             .send(),
     )
     .await
-    .ok()?
-    .ok()?
-    .text()
-    .await
-    .ok()?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!("[SpotiRust][SoundCloud] homepage request error: {e}");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("[SpotiRust][SoundCloud] homepage request timeout");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        eprintln!("[SpotiRust][SoundCloud] homepage HTTP {}", resp.status().as_u16());
+        return None;
+    }
+    let html = resp.text().await.ok()?;
 
     static RE_JS: OnceLock<Regex> = OnceLock::new();
     static RE_CID: OnceLock<Regex> = OnceLock::new();
@@ -110,25 +121,36 @@ pub async fn get_client_id(force_refresh: bool) -> Option<String> {
 
     let mut urls: Vec<String> = re_js.find_iter(&html).map(|m| m.as_str().to_string()).collect();
     urls.dedup();
+    if urls.is_empty() {
+        eprintln!("[SpotiRust][SoundCloud] no a-v2.sndcdn.com JS bundles found in HTML");
+        return None;
+    }
 
     // Последние JS-бандлы SoundCloud содержат актуальный client_id
-    for js_url in urls.into_iter().rev().take(12) {
-        if let Ok(Ok(resp)) = tokio::time::timeout(
+    for js_url in urls.into_iter().rev().take(15) {
+        match tokio::time::timeout(
             Duration::from_secs(4),
             http().get(&js_url).header(USER_AGENT, WEB_UA).send(),
         )
         .await
         {
-            if let Ok(js) = resp.text().await {
-                if let Some(cap) = re_cid.captures(&js) {
-                    let cid = cap[1].to_string();
-                    *sc_client_id_cache().write().await = Some((cid.clone(), Instant::now()));
-                    eprintln!("[SpotiRust][SoundCloud] extracted client_id={cid}");
-                    return Some(cid);
+            Ok(Ok(r)) if r.status().is_success() => {
+                if let Ok(js) = r.text().await {
+                    if let Some(cap) = re_cid.captures(&js) {
+                        let cid = cap[1].to_string();
+                        *sc_client_id_cache().write().await = Some((cid.clone(), Instant::now()));
+                        eprintln!("[SpotiRust][SoundCloud] extracted client_id={cid}");
+                        return Some(cid);
+                    }
                 }
             }
+            Ok(Ok(r)) => {
+                eprintln!("[SpotiRust][SoundCloud] asset HTTP {} for {js_url}", r.status().as_u16());
+            }
+            _ => {}
         }
     }
+    eprintln!("[SpotiRust][SoundCloud] client_id not found in JS assets");
     None
 }
 

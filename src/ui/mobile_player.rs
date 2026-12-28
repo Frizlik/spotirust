@@ -167,6 +167,7 @@ pub fn MobileChrome() -> Element {
                 onclick: move |_| show_profile_menu.set(false),
             }
             div { class: "mob-profile-sheet",
+                div { class: "sheet-grabber" }
                 div { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px;",
                     div { style: "min-width:0;",
                         div { style: "font-size:18px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;", "{display_name}" }
@@ -244,33 +245,44 @@ pub fn MobileChrome() -> Element {
                         div {
                             class: "mobile-mini-player",
                             style: "background: linear-gradient(95deg, {tint} 0%, #242424 100%);",
-                            onclick: move |_| show_np.set(true),
-                            div { class: "mob-mini-swipe-track",
-                                img { class: "mob-mini-cover", src: "{thumb_cover_url(&tr.cover_url, true)}", decoding: "async" }
-                                div { class: "mob-mini-meta",
-                                    div { class: "mob-mini-title", "{tr.title}" }
-                                    div { class: "mob-mini-sub", "{tr.artist}" }
+                            onclick: move |_| {
+                                crate::media_controls::trigger_haptic(0);
+                                show_np.set(true);
+                            },
+                            div { class: "mob-mini-viewport",
+                                div { class: "mob-mini-swipe-track",
+                                    if !tr.cover_url.is_empty() {
+                                        img { class: "mob-mini-cover", src: "{thumb_cover_url(&tr.cover_url, true)}", decoding: "async" }
+                                    } else {
+                                        div { class: "mob-mini-cover cover-fallback", MusicNoteIcon { size: 18 } }
+                                    }
+                                    div { class: "mob-mini-meta",
+                                        div { class: "mob-mini-title", "{tr.title}" }
+                                        div { class: "mob-mini-sub", "{tr.artist}" }
+                                    }
                                 }
                             }
-                            button {
-                                class: if liked { "icon-btn on" } else { "icon-btn" },
-                                style: "flex-shrink:0;",
-                                "data-no-swipe": "1",
-                                onclick: move |ev| {
-                                    ev.stop_propagation();
-                                    state.toggle_like(tr_like.clone());
-                                },
-                                HeartIcon { size: 19, filled: liked }
-                            }
-                            button {
-                                class: "icon-btn",
-                                style: "color:#fff;flex-shrink:0;",
-                                "data-no-swipe": "1",
-                                onclick: move |ev| {
-                                    ev.stop_propagation();
-                                    state.toggle_play();
-                                },
-                                if is_playing { PauseIcon { size: 22 } } else { PlayIcon { size: 22 } }
+                            div { class: "mob-mini-actions", "data-no-swipe": "1",
+                                button {
+                                    class: if liked { "icon-btn on" } else { "icon-btn" },
+                                    style: "flex-shrink:0;",
+                                    "data-no-swipe": "1",
+                                    onclick: move |ev| {
+                                        ev.stop_propagation();
+                                        state.toggle_like(tr_like.clone());
+                                    },
+                                    HeartIcon { size: 19, filled: liked }
+                                }
+                                button {
+                                    class: "icon-btn",
+                                    style: "color:#fff;flex-shrink:0;",
+                                    "data-no-swipe": "1",
+                                    onclick: move |ev| {
+                                        ev.stop_propagation();
+                                        state.toggle_play();
+                                    },
+                                    if is_playing { PauseIcon { size: 22 } } else { PlayIcon { size: 22 } }
+                                }
                             }
                             div { class: "mobile-mini-bar",
                                 div { id: "mob-mini-fill", class: "mobile-mini-fill" }
@@ -285,22 +297,38 @@ pub fn MobileChrome() -> Element {
         div { class: "mobile-nav",
             button {
                 class: if cur_page == Page::Home { "nav-item active" } else { "nav-item" },
-                onclick: move |_| state.navigate(Page::Home),
+                onclick: move |_| {
+                    crate::media_controls::trigger_haptic(0);
+                    state.navigate(Page::Home);
+                },
                 HomeIcon { size: 22, filled: cur_page == Page::Home }
                 span { "Главная" }
             }
             button {
                 class: if cur_page == Page::Search { "nav-item active" } else { "nav-item" },
-                onclick: move |_| state.navigate(Page::Search),
+                onclick: move |_| {
+                    crate::media_controls::trigger_haptic(0);
+                    state.navigate(Page::Search);
+                },
                 SearchIcon { size: 22 }
                 span { "Поиск" }
             }
             button {
                 class: if cur_page == Page::Library || cur_page == Page::Playlist { "nav-item active" } else { "nav-item" },
-                onclick: move |_| state.navigate(Page::Library),
+                onclick: move |_| {
+                    crate::media_controls::trigger_haptic(0);
+                    state.navigate(Page::Library);
+                },
                 LibraryIcon { size: 22, filled: cur_page == Page::Library || cur_page == Page::Playlist }
                 span { "Моя медиатека" }
             }
+        }
+
+        // Скрытый триггер закрытия Now Playing после жеста свайпа вниз
+        button {
+            id: "sp-close-mob-np",
+            style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
+            onclick: move |_| show_np.set(false),
         }
 
         // Полноэкранный мобильный экран Now Playing
@@ -332,6 +360,7 @@ pub fn MobileChrome() -> Element {
                         div {
                             class: "mob-np-overlay",
                             style: "background: linear-gradient(180deg, {accent} 0%, #151515 58%, #121212 100%);",
+                            div { class: "sheet-grabber" }
                             div { class: "mob-np-top",
                                 button {
                                     class: "icon-btn",

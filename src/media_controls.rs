@@ -50,6 +50,11 @@ pub fn set_stopped() {
     imp::set_stopped();
 }
 
+/// Triggers native tactile haptic feedback on iOS (`0` = light, `1` = medium, `2` = selection).
+pub fn trigger_haptic(style: u8) {
+    imp::trigger_haptic(style);
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::VecDeque;
@@ -169,6 +174,8 @@ mod imp {
         init();
         enqueue_cmd(SmtcCmd::SetStopped);
     }
+
+    pub fn trigger_haptic(_style: u8) {}
 
     fn enqueue_cmd(cmd: SmtcCmd) {
         let hwnd_raw = {
@@ -439,6 +446,7 @@ mod imp {
         fn spotirust_ios_media_set_stopped();
         fn spotirust_ios_media_pop_event() -> *mut c_char;
         fn spotirust_ios_free_str(ptr: *mut c_char);
+        fn spotirust_ios_haptic(style: c_int);
     }
 
     pub fn init() {
@@ -534,6 +542,12 @@ mod imp {
     pub fn set_stopped() {
         unsafe {
             spotirust_ios_media_set_stopped();
+        }
+    }
+
+    pub fn trigger_haptic(style: u8) {
+        unsafe {
+            spotirust_ios_haptic(style as c_int);
         }
     }
 }
@@ -731,6 +745,8 @@ mod imp {
         s.active = false;
         s.seq = s.seq.wrapping_add(1);
     }
+
+    pub fn trigger_haptic(_style: u8) {}
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
@@ -763,4 +779,6 @@ mod imp {
     }
 
     pub fn set_stopped() {}
+
+    pub fn trigger_haptic(_style: u8) {}
 }

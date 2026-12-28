@@ -49,8 +49,26 @@ pub fn ArtistView() -> Element {
                     }
                 },
                 LoadState::Loading => rsx! {
-                    div { class: "center-pad", style: "padding-top:46px;color:#b3b3b3;font-size:15px;",
-                        "Загружаю профиль исполнителя..."
+                    div { class: "skel-page",
+                        div { class: "skel-hero",
+                            div { class: "skel skel-hero-art round" }
+                            div { class: "skel-hero-lines",
+                                div { class: "skel skel-line short" }
+                                div { class: "skel skel-line title" }
+                                div { class: "skel skel-line med" }
+                            }
+                        }
+                        div { class: "skel-rows",
+                            for idx_s in 0..6 {
+                                div { key: "art-sk-{idx_s}", class: "skel-row",
+                                    div { class: "skel skel-thumb" }
+                                    div { class: "skel-row-lines",
+                                        div { class: "skel skel-line med" }
+                                        div { class: "skel skel-line short" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 },
                 LoadState::Error(err_msg) => rsx! {
@@ -396,9 +414,20 @@ pub fn ArtistView() -> Element {
                                                 span { class: "row-play-hover", PlayIcon { size: 14, color: "#FFFFFF" } }
                                             }
                                             div { class: "track-main",
-                                                img { class: "cover", style: "width:40px;height:40px;", src: "{thumb_cover_url(&item.track.cover_url, true)}", loading: "lazy", decoding: "async" }
+                                                if !item.track.cover_url.is_empty() {
+                                                    img { class: "cover", style: "width:40px;height:40px;", src: "{thumb_cover_url(&item.track.cover_url, true)}", loading: "lazy", decoding: "async" }
+                                                } else {
+                                                    div { class: "cover cover-fallback", style: "width:40px;height:40px;", MusicNoteIcon { size: 18 } }
+                                                }
                                                 div { class: "meta",
-                                                    div { class: if is_cur { "title active" } else { "title" }, "{item.track.title}" }
+                                                    div { class: if is_cur { "title-row active" } else { "title-row" },
+                                                        if is_cur {
+                                                            span { class: "mob-inline-eq",
+                                                                EqualizerIcon { playing: is_playing }
+                                                            }
+                                                        }
+                                                        div { class: if is_cur { "title active" } else { "title" }, "{item.track.title}" }
+                                                    }
                                                     div { class: "sub",
                                                         if item.explicit {
                                                             span { class: "explicit-badge", "E" }

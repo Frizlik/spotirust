@@ -265,14 +265,25 @@ pub fn PlaylistView() -> Element {
                                 }
                             }
                             div { class: "track-main",
-                                img {
-                                    class: "cover",
-                                    src: "{thumb_cover_url(&tr.cover_url, true)}",
-                                    loading: "lazy",
-                                    decoding: "async",
+                                if !tr.cover_url.is_empty() {
+                                    img {
+                                        class: "cover",
+                                        src: "{thumb_cover_url(&tr.cover_url, true)}",
+                                        loading: "lazy",
+                                        decoding: "async",
+                                    }
+                                } else {
+                                    div { class: "cover cover-fallback", MusicNoteIcon { size: 18 } }
                                 }
                                 div { class: "meta",
-                                    div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                    div { class: if is_cur { "title-row active" } else { "title-row" },
+                                        if is_cur {
+                                            span { class: "mob-inline-eq",
+                                                EqualizerIcon { playing: is_playing }
+                                            }
+                                        }
+                                        div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
+                                    }
                                     div { class: "sub",
                                         span {
                                             class: "artist-link",

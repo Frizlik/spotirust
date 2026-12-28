@@ -413,6 +413,7 @@ void spotirust_ios_media_set_metadata(
         if (album.length > 0) gNowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album;
         else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyAlbumTitle];
         if (duration_sec > 0.0) gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
 
         if (coverUrl.length > 8 && [coverUrl isEqualToString:gNowPlayingCoverURL] && gNowPlayingArtworkImage) {
             UIImage *cachedImg = gNowPlayingArtworkImage;
@@ -470,6 +471,7 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
     dispatch_async(dispatch_get_main_queue(), ^{
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = is_playing ? @(1.0) : @(0.0);
         if (isfinite(duration_sec) && duration_sec > 0.0) {
             gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
@@ -483,10 +485,31 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main();
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main();
             });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(650 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_ios_apply_now_playing_main();
+                spotirust_ios_enforce_remote_commands_main();
+            });
+        }
+    });
+}
+
+void spotirust_ios_haptic(int style) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (style == 2) {
+            UISelectionFeedbackGenerator *sel = [[UISelectionFeedbackGenerator alloc] init];
+            [sel prepare];
+            [sel selectionChanged];
+        } else {
+            UIImpactFeedbackStyle impactStyle = (style == 1)
+                ? UIImpactFeedbackStyleMedium
+                : UIImpactFeedbackStyleLight;
+            UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:impactStyle];
+            [gen prepare];
+            [gen impactOccurred];
         }
     });
 }

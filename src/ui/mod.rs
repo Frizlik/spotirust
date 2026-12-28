@@ -510,16 +510,23 @@ impl AppState {
         };
         ids_sig.set(ids);
         cache_sig.set(list);
+        media_controls::trigger_haptic(1);
 
         // Сохраняем локальные лайки строго в подпапку активного провайдера (`spotify/` или `yandex/`)
-        let mut local = auth::load_provider_local_likes(prov);
-        if added {
-            local.retain(|t| t.id != track.id);
-            local.insert(0, track.clone());
-        } else {
-            local.retain(|t| t.id != track.id);
-        }
-        auth::save_provider_local_likes(prov, &local);
+        let track_for_save = track.clone();
+        spawn_forever(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut local = auth::load_provider_local_likes(prov);
+                if added {
+                    local.retain(|t| t.id != track_for_save.id);
+                    local.insert(0, track_for_save);
+                } else {
+                    local.retain(|t| t.id != track_for_save.id);
+                }
+                auth::save_provider_local_likes(prov, &local);
+            })
+            .await;
+        });
 
         // В режиме Яндекс Музыки синхронизируем лайк напрямую с аккаунтом Яндекса
         if prov == ActiveProvider::Yandex {
@@ -1251,7 +1258,14 @@ impl AppState {
     pub fn record_current_listen(&self, listened_secs: u64) {
         let cur_tr_opt = { self.current_track.read().clone() };
         if let Some(tr) = cur_tr_opt {
-            let _ = stats_api::record_listen(&tr, listened_secs.max(30));
+            let secs = listened_secs.max(30);
+            spawn_forever(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = stats_api::record_listen(&tr, secs);
+                })
+                .await;
+            });
         }
     }
 
@@ -2589,13 +2603,14 @@ impl AppState {
                 .cloned()
         };
 
-        // Отменяемая задача метаданных (текст + инфо об исполнителе) с debounce 170 мс
+        // Отменяемая задача метаданных (текст + инфо об исполнителе) с задержкой 350 мс,
+        // чтобы не конкурировать с началом буферизации аудиопотока
         let lyr_tid = track.id.clone();
         let lyr_art = track.artist.clone();
         let lyr_title = track.title.clone();
         let lyr_dur = track.duration_ms / 1000;
         let meta_task = spawn_forever(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
             if { *play_gen.read() } != gen {
                 return;
             }
@@ -3834,6 +3849,7 @@ impl AppState {
     }
 
     pub fn toggle_play(&self) {
+        media_controls::trigger_haptic(0);
         let _ = document::eval("window.__spDeck?.toggle()");
     }
 
