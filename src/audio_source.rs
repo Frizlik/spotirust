@@ -113,6 +113,8 @@ impl AudioProvider {
 /// содержит основной локальный Range-прокси URL и резервные URL кандидатов (siblings) на случай 403/ошибки `<audio>`.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourcedTrack {
+    #[serde(rename = "trackId", default)]
+    pub track_id: String,
     #[serde(rename = "streamUrl")]
     pub stream_url: String,
     #[serde(rename = "fallbackUrls")]
@@ -505,10 +507,48 @@ pub(crate) fn select_direct_or_proxy(
     }
 }
 
+fn make_proxy_key(prefix: char, seed_a: &str, seed_b: &str) -> String {
+    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(seed_a.as_bytes());
+    hasher.update(b"|");
+    hasher.update(seed_b.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{prefix}{id}_{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn append_tid_to_proxy_url(url: &str, clean_tid: &str) -> String {
+    if clean_tid.is_empty()
+        || !url.starts_with("http://127.0.0.1:")
+        || url.contains("&tid=")
+        || url.contains("?tid=")
+    {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}tid={}", urlencoding::encode(clean_tid))
+}
+
+pub(crate) fn attach_track_id_to_sourced(mut sourced: SourcedTrack, track_id: &str) -> SourcedTrack {
+    let clean_tid = track_id.trim();
+    if !clean_tid.is_empty() {
+        sourced.track_id = clean_tid.to_string();
+        sourced.stream_url = append_tid_to_proxy_url(&sourced.stream_url, clean_tid);
+        sourced.fallback_urls = sourced
+            .fallback_urls
+            .into_iter()
+            .map(|u| append_tid_to_proxy_url(&u, clean_tid))
+            .collect();
+    }
+    sourced
+}
+
 pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
     let port = ensure_proxy_server_port().await.ok()?;
-    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
-    let key = format!("s{id}");
+    let key = make_proxy_key('s', &url, &ua);
     {
         let mut map = proxy_stream_map().write().await;
         if map.len() > 250 {
@@ -560,8 +600,12 @@ pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) 
         return None;
     }
     let port = ensure_proxy_server_port().await.ok()?;
-    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
-    let key = format!("b{id}");
+    let head_sig = format!(
+        "{}:{:02x?}",
+        data.len(),
+        &data[..data.len().min(32)]
+    );
+    let key = make_proxy_key('b', content_type, &head_sig);
     {
         let mut map = proxy_stream_map().write().await;
         // Ограничиваем количество буферизованных аудиотреков в RAM (до ~24 треков ~70-90 МБ)
@@ -599,8 +643,7 @@ pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) 
 
 pub async fn register_file_stream(path: PathBuf, content_type: &str) -> Result<String, String> {
     let port = ensure_proxy_server_port().await?;
-    let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
-    let key = format!("f{id}");
+    let key = make_proxy_key('f', &path.to_string_lossy(), content_type);
     {
         let mut map = proxy_stream_map().write().await;
         if map.len() > 250 {
@@ -698,7 +741,7 @@ async fn serve_file_to_socket(
 
     let len = end - start + 1;
     let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
     );
     if let Some(cr) = content_range_hdr {
         header.push_str(&cr);
@@ -798,7 +841,7 @@ async fn serve_buffered_to_socket(
 
     let len = end - start + 1;
     let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
     );
     if let Some(cr) = content_range_hdr {
         header.push_str(&cr);
@@ -1212,7 +1255,7 @@ async fn stream_upstream_to_socket(
                         .unwrap_or(hc.prefix.len() as u64)
                         .max((eff_end as u64) + 1);
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         hc.content_type,
                         slice.len()
                     );
@@ -1244,7 +1287,7 @@ async fn stream_upstream_to_socket(
                     "HTTP/1.1 200 OK"
                 };
                 let mut header = format!(
-                    "{status_line}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {total}\r\n",
+                    "{status_line}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {total}\r\n",
                     hc.content_type
                 );
                 if is_range {
@@ -1526,7 +1569,7 @@ async fn stream_upstream_to_socket(
                     let eff_end = req_end_opt.unwrap_or(total - 1).min(total - 1);
                     let eff_len = eff_end - req_start + 1;
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
                     return;
@@ -1568,7 +1611,7 @@ async fn stream_upstream_to_socket(
                 let max_bytes_opt = eff_end_opt.map(|e| e.saturating_sub(req_start).saturating_add(1));
 
                 let mut header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
                 );
                 if let (Some(e), Some(total)) = (eff_end_opt, total_opt) {
                     header.push_str(&format!("Content-Range: bytes {req_start}-{e}/{total}\r\n"));
@@ -1625,7 +1668,7 @@ async fn stream_upstream_to_socket(
                     let eff_end = req_end.min(total - 1);
                     let eff_len = eff_end - req_start + 1;
                     let header = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
                     );
                     let _ = socket.write_all(header.as_bytes()).await;
                     return;
@@ -1656,7 +1699,7 @@ async fn stream_upstream_to_socket(
                     .map(|t| t.max(actual_end + 1).to_string())
                     .unwrap_or_else(|| "*".to_string());
                 let header = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{actual_end}/{total_str}\r\nContent-Length: {actual_len}\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{actual_end}/{total_str}\r\nContent-Length: {actual_len}\r\nConnection: close\r\n\r\n"
                 );
                 if socket.write_all(header.as_bytes()).await.is_ok() {
                     let _ = socket.write_all(&slice).await;
@@ -1720,7 +1763,7 @@ async fn stream_upstream_to_socket(
         "HTTP/1.1 200 OK"
     };
     let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
+        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
     );
     if let Some(cl) = expected_total_bytes {
         header.push_str(&format!("Content-Length: {cl}\r\n"));
@@ -3850,6 +3893,7 @@ async fn race_soundcloud_fast(
     );
     ParallelRaceOutcome::Ready(FastResolved {
         sourced: SourcedTrack {
+            track_id: String::new(),
             stream_url: sc.proxy_url,
             fallback_urls: sc.fallback_urls,
             provider: AudioProvider::SoundCloud.as_str().to_string(),
@@ -3925,6 +3969,7 @@ async fn race_jiosaavn_fast(
     );
     ParallelRaceOutcome::Ready(FastResolved {
         sourced: SourcedTrack {
+            track_id: String::new(),
             stream_url: main_url,
             fallback_urls: fallbacks,
             provider: AudioProvider::JioSaavn.as_str().to_string(),
@@ -4053,6 +4098,7 @@ async fn race_youtube_visionos_fast(
                     );
                     return ParallelRaceOutcome::Ready(FastResolved {
                         sourced: SourcedTrack {
+                            track_id: String::new(),
                             stream_url: proxy_url,
                             fallback_urls: Vec::new(),
                             provider: prov.as_str().to_string(),
@@ -4912,6 +4958,7 @@ async fn resolve_pinned_override(
                         register_proxy_stream(raw_url.clone(), WEB_UA.to_string()).await
                     {
                         return Some(SourcedTrack {
+                            track_id: ovr.track_id.clone(),
                             stream_url: proxy_url,
                             fallback_urls: Vec::new(),
                             provider: AudioProvider::JioSaavn.as_str().to_string(),
@@ -4950,6 +4997,7 @@ async fn resolve_pinned_override(
                         register_proxy_stream(raw_url, cand.user_agent).await
                     {
                         return Some(SourcedTrack {
+                            track_id: ovr.track_id.clone(),
                             stream_url: proxy_url,
                             fallback_urls: Vec::new(),
                             provider: AudioProvider::JioSaavn.as_str().to_string(),
@@ -4978,6 +5026,7 @@ async fn resolve_pinned_override(
             let (raw_url, ua, prov) = resolved?;
             let proxy_url = register_proxy_stream(raw_url, ua).await?;
             Some(SourcedTrack {
+                track_id: ovr.track_id.clone(),
                 stream_url: proxy_url,
                 fallback_urls: Vec::new(),
                 provider: prov.as_str().to_string(),
@@ -4993,6 +5042,7 @@ async fn resolve_pinned_override(
                 crate::soundcloud::resolve_by_id(&ovr.matched_id, artist, title).await
             {
                 return Some(SourcedTrack {
+                    track_id: ovr.track_id.clone(),
                     stream_url: proxy_url,
                     fallback_urls: Vec::new(),
                     provider: AudioProvider::SoundCloud.as_str().to_string(),
@@ -5011,6 +5061,7 @@ async fn resolve_pinned_override(
                     let proxy_opt = register_proxy_stream(ym_direct.clone(), WEB_UA.to_string()).await;
                     let (primary, fallbacks) = select_direct_or_proxy(ym_direct, proxy_opt);
                     return Some(SourcedTrack {
+                        track_id: ovr.track_id.clone(),
                         stream_url: primary,
                         fallback_urls: fallbacks,
                         provider: AudioProvider::Yandex.as_str().to_string(),
@@ -5325,16 +5376,20 @@ pub async fn resolve_override_candidate(
         cand.channel.clone()
     };
 
-    let sourced = SourcedTrack {
-        stream_url: proxy_url,
-        fallback_urls: Vec::new(),
-        provider: resolved_prov.as_str().to_string(),
-        matched_id: cand.id.clone(),
-        matched_title: cand.title.clone(),
-        matched_artist: matched_artist.clone(),
-        duration_sec: cand.duration_sec,
-        score: cand.score,
-    };
+    let sourced = attach_track_id_to_sourced(
+        SourcedTrack {
+            track_id: clean_id.to_string(),
+            stream_url: proxy_url,
+            fallback_urls: Vec::new(),
+            provider: resolved_prov.as_str().to_string(),
+            matched_id: cand.id.clone(),
+            matched_title: cand.title.clone(),
+            matched_artist: matched_artist.clone(),
+            duration_sec: cand.duration_sec,
+            score: cand.score,
+        },
+        clean_id,
+    );
 
     if !clean_id.is_empty() && cand.provider != AudioProvider::Cached {
         let ovr = TrackSourceOverride {
@@ -5347,7 +5402,7 @@ pub async fn resolve_override_candidate(
             duration_sec: cand.duration_sec,
         };
         set_track_override(ovr)?;
-        let cache_key = format!("track_id:{clean_id}");
+        let cache_key = format!("track_id:{}", provider_track_key(clean_id));
         memory_cache()
             .write()
             .await
@@ -5367,6 +5422,17 @@ pub async fn resolve_audio_url(
     title: &str,
     duration_ms: u64,
 ) -> Result<SourcedTrack, String> {
+    resolve_audio_url_inner(track_id, artist, title, duration_ms)
+        .await
+        .map(|s| attach_track_id_to_sourced(s, track_id))
+}
+
+async fn resolve_audio_url_inner(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+) -> Result<SourcedTrack, String> {
     let t_total = Instant::now();
     let expected_duration_sec = duration_ms / 1000;
 
@@ -5380,6 +5446,7 @@ pub async fn resolve_audio_url(
         };
         let stream_url = register_file_stream(path, mime).await?;
         return Ok(SourcedTrack {
+            track_id: clean_id.to_string(),
             stream_url,
             fallback_urls: Vec::new(),
             provider: "Local File".to_string(),
@@ -5403,6 +5470,7 @@ pub async fn resolve_audio_url(
             touch_file_mtime(&local_path);
             if let Ok(stream_url) = register_file_stream(local_path, "audio/mp4").await {
                 let sourced = SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url,
                     fallback_urls: Vec::new(),
                     provider: AudioProvider::Cached.as_str().to_string(),
@@ -5429,6 +5497,7 @@ pub async fn resolve_audio_url(
             crate::soundcloud::resolve_by_id(sc_id, artist, title).await
         {
             let sourced = SourcedTrack {
+                track_id: clean_id.to_string(),
                 stream_url: proxy_url,
                 fallback_urls: Vec::new(),
                 provider: AudioProvider::SoundCloud.as_str().to_string(),
@@ -5455,6 +5524,7 @@ pub async fn resolve_audio_url(
         if let Some((raw_url, ua, prov)) = resolved {
             if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                 let sourced = SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url: proxy_url,
                     fallback_urls: Vec::new(),
                     provider: prov.as_str().to_string(),
@@ -5563,6 +5633,7 @@ pub async fn resolve_audio_url(
                     let (primary_url, fallbacks) =
                         select_direct_or_proxy(entry.audio_url.clone(), proxy_opt);
                     let sourced = SourcedTrack {
+                        track_id: clean_id.to_string(),
                         stream_url: primary_url,
                         fallback_urls: fallbacks,
                         provider: entry.provider.as_str().to_string(),
@@ -5610,6 +5681,7 @@ pub async fn resolve_audio_url(
                 if let Some((fresh_url, ua, prov)) = refreshed {
                     if let Some(proxy_url) = register_proxy_stream(fresh_url.clone(), ua.clone()).await {
                         let sourced = SourcedTrack {
+                            track_id: clean_id.to_string(),
                             stream_url: proxy_url,
                             fallback_urls: Vec::new(),
                             provider: prov.as_str().to_string(),
@@ -5688,6 +5760,7 @@ pub async fn resolve_audio_url(
         match ym_try {
             Ok(Ok((primary_url, fallbacks))) => {
                 let sourced = SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url: primary_url,
                     fallback_urls: fallbacks,
                     provider: AudioProvider::Yandex.as_str().to_string(),
@@ -5837,6 +5910,7 @@ pub async fn resolve_audio_url(
     let t_fb = Instant::now();
     let mut fb_race = JoinSet::new();
     if !fallback_yt_cands.is_empty() {
+        let clean_id_fb = clean_id.to_string();
         fb_race.spawn(async move {
             tokio::time::timeout(Duration::from_secs(4), async move {
                 for (cand, sc) in fallback_yt_cands.into_iter().take(2) {
@@ -5844,6 +5918,7 @@ pub async fn resolve_audio_url(
                         if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
                             let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
                             let sourced = SourcedTrack {
+                                track_id: clean_id_fb.clone(),
                                 stream_url: proxy_url,
                                 fallback_urls: Vec::new(),
                                 provider: prov.as_str().to_string(),
@@ -5967,6 +6042,26 @@ pub async fn resolve_audio_url_retry(
     exclude_providers: &[String],
     exclude_matched_ids: &[String],
 ) -> Result<SourcedTrack, String> {
+    resolve_audio_url_retry_inner(
+        track_id,
+        artist,
+        title,
+        duration_ms,
+        exclude_providers,
+        exclude_matched_ids,
+    )
+    .await
+    .map(|s| attach_track_id_to_sourced(s, track_id))
+}
+
+async fn resolve_audio_url_retry_inner(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+    exclude_providers: &[String],
+    exclude_matched_ids: &[String],
+) -> Result<SourcedTrack, String> {
     let clean_id = track_id.trim();
     let expected_duration_sec = duration_ms / 1000;
     invalidate_track_cache(clean_id);
@@ -5991,6 +6086,7 @@ pub async fn resolve_audio_url_retry(
                 crate::soundcloud::resolve_by_id(sc_id, artist, title).await
             {
                 return Ok(SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url: proxy_url,
                     fallback_urls: Vec::new(),
                     provider: AudioProvider::SoundCloud.as_str().to_string(),
@@ -6006,6 +6102,7 @@ pub async fn resolve_audio_url_retry(
             crate::soundcloud::resolve_via_ytdlp_scsearch(artist, title).await
         {
             return Ok(SourcedTrack {
+                track_id: clean_id.to_string(),
                 stream_url: proxy_url,
                 fallback_urls: Vec::new(),
                 provider: AudioProvider::YtDlp.as_str().to_string(),
@@ -6021,6 +6118,7 @@ pub async fn resolve_audio_url_retry(
         if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(vid).await {
             if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                 return Ok(SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url: proxy_url,
                     fallback_urls: Vec::new(),
                     provider: prov.as_str().to_string(),
@@ -6051,6 +6149,7 @@ pub async fn resolve_audio_url_retry(
                                 register_proxy_stream(raw_url.clone(), cand.user_agent).await;
                             let (primary_url, fallbacks) = select_direct_or_proxy(raw_url, proxy_opt);
                             let sourced = SourcedTrack {
+                                track_id: clean_id.to_string(),
                                 stream_url: primary_url,
                                 fallback_urls: fallbacks,
                                 provider: AudioProvider::JioSaavn.as_str().to_string(),
@@ -6118,6 +6217,7 @@ pub async fn resolve_audio_url_retry(
                     Ok(_ct) => {
                         if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                             let sourced = SourcedTrack {
+                                track_id: clean_id.to_string(),
                                 stream_url: proxy_url,
                                 fallback_urls: Vec::new(),
                                 provider: prov.as_str().to_string(),
@@ -6129,7 +6229,7 @@ pub async fn resolve_audio_url_retry(
                             };
                             if !clean_id.is_empty() {
                                 memory_cache().write().await.insert(
-                                    format!("track_id:{clean_id}"),
+                                    format!("track_id:{}", provider_track_key(clean_id)),
                                     (sourced.clone(), Instant::now()),
                                 );
                             }
@@ -6153,6 +6253,7 @@ pub async fn resolve_audio_url_retry(
         match resolve_from_soundcloud_diag(artist, title, expected_duration_sec).await {
             Ok(sc) if !is_excluded_id(&sc.id) => {
                 let sourced = SourcedTrack {
+                    track_id: clean_id.to_string(),
                     stream_url: sc.proxy_url,
                     fallback_urls: sc.fallback_urls,
                     provider: AudioProvider::SoundCloud.as_str().to_string(),
@@ -6164,7 +6265,7 @@ pub async fn resolve_audio_url_retry(
                 };
                 if !clean_id.is_empty() {
                     memory_cache().write().await.insert(
-                        format!("track_id:{clean_id}"),
+                        format!("track_id:{}", provider_track_key(clean_id)),
                         (sourced.clone(), Instant::now()),
                     );
                 }
@@ -6181,6 +6282,7 @@ pub async fn resolve_audio_url_retry(
             if preflight_audio_url(&raw_url, &ua).await.is_ok() {
                 if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                     let sourced = SourcedTrack {
+                        track_id: clean_id.to_string(),
                         stream_url: proxy_url,
                         fallback_urls: Vec::new(),
                         provider: prov.as_str().to_string(),
@@ -6192,7 +6294,7 @@ pub async fn resolve_audio_url_retry(
                     };
                     if !clean_id.is_empty() {
                         memory_cache().write().await.insert(
-                            format!("track_id:{clean_id}"),
+                            format!("track_id:{}", provider_track_key(clean_id)),
                             (sourced.clone(), Instant::now()),
                         );
                     }
@@ -7303,6 +7405,133 @@ mod tests {
         let _ = up_task.await;
         assert_eq!(req_count.load(Ordering::SeqCst), 2);
         assert_eq!(saw_identity.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_cache_control_no_store_and_unique_keys() {
+        let u1 = super::register_buffered_stream(b"track-kizaru-bytes".to_vec(), "audio/mpeg")
+            .await
+            .expect("buf 1");
+        let u2 = super::register_buffered_stream(b"track-lilmaru-bytes".to_vec(), "audio/mp4")
+            .await
+            .expect("buf 2");
+        assert_ne!(u1, u2);
+        assert!(u1.contains("/stream?key=b"));
+        assert!(u2.contains("/stream?key=b"));
+
+        let s1 = super::attach_track_id_to_sourced(
+            super::SourcedTrack {
+                track_id: String::new(),
+                stream_url: u1.clone(),
+                fallback_urls: vec![u2.clone()],
+                provider: "SoundCloud".into(),
+                matched_id: "m1".into(),
+                matched_title: "Мне это не нужно".into(),
+                matched_artist: "kizaru".into(),
+                duration_sec: 150,
+                score: 200,
+            },
+            "ym:kizaru_1",
+        );
+        assert_eq!(s1.track_id, "ym:kizaru_1");
+        assert!(s1.stream_url.contains("&tid=ym%3Akizaru_1"));
+        assert!(s1.fallback_urls[0].contains("&tid=ym%3Akizaru_1"));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r1 = client.get(&s1.stream_url).send().await.unwrap();
+        assert_eq!(r1.status().as_u16(), 200);
+        let cc1 = r1
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(cc1.contains("no-store"), "buffered proxy missing Cache-Control: no-store, got: {cc1}");
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), b"track-kizaru-bytes");
+
+        // Local file proxy endpoint also emits Cache-Control: no-store
+        let tmp_file = std::env::temp_dir().join(format!(
+            "spotirust_test_nostore_{}.m4a",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"local-file-audio-payload").unwrap();
+        let fu = super::register_file_stream(tmp_file.clone(), "audio/mp4")
+            .await
+            .expect("file stream");
+        let rf = client.get(&fu).send().await.unwrap();
+        assert_eq!(rf.status().as_u16(), 200);
+        let ccf = rf
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ccf.contains("no-store"), "file proxy missing Cache-Control: no-store, got: {ccf}");
+        assert_eq!(rf.bytes().await.unwrap().as_ref(), b"local-file-audio-payload");
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[tokio::test]
+    #[ignore = "live rapid switch check for kizaru — Мне это не нужно and lil maru — Would You"]
+    async fn live_rapid_switch_kizaru_and_lil_maru() {
+        super::prewarm_audio_engines().await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
+            .build()
+            .unwrap();
+
+        let t1 = super::resolve_audio_url("test_kizaru_1", "kizaru", "Мне это не нужно", 0)
+            .await
+            .expect("resolve kizaru — Мне это не нужно");
+        let t2 = super::resolve_audio_url("test_lilmaru_2", "lil maru", "Would You", 0)
+            .await
+            .expect("resolve lil maru — Would You");
+
+        println!(
+            "KIZARU => tid={} prov={} matched=\"{} - {}\" url={}",
+            t1.track_id, t1.provider, t1.matched_artist, t1.matched_title, t1.stream_url
+        );
+        println!(
+            "LIL_MARU => tid={} prov={} matched=\"{} - {}\" url={}",
+            t2.track_id, t2.provider, t2.matched_artist, t2.matched_title, t2.stream_url
+        );
+
+        assert_eq!(t1.track_id, "test_kizaru_1");
+        assert_eq!(t2.track_id, "test_lilmaru_2");
+        assert_ne!(t1.stream_url, t2.stream_url);
+        assert_ne!(t1.matched_id, t2.matched_id);
+
+        for (label, tr) in [("kizaru", &t1), ("lil maru", &t2)] {
+            let resp = client
+                .get(&tr.stream_url)
+                .header("Range", "bytes=0-1")
+                .header("Accept-Encoding", "identity")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} probe failed: {e}"));
+            let st = resp.status().as_u16();
+            let cc = resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = resp.bytes().await.unwrap();
+            println!("  {label} probe => HTTP {st} ct={ct} cc={cc} len={}", bytes.len());
+            assert!(st == 200 || st == 206);
+            if tr.stream_url.starts_with("http://127.0.0.1:") {
+                assert!(cc.contains("no-store"), "{label} proxy missing no-store: {cc}");
+                assert!(tr.stream_url.contains("&tid="), "{label} proxy missing tid");
+            }
+            assert!(!bytes.is_empty());
+        }
     }
 
     #[tokio::test]

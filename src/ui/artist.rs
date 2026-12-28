@@ -350,7 +350,19 @@ pub fn ArtistView() -> Element {
                                     div { class: "section-title", "Популярные треки" }
                                 }
                             }
-                            for (i, item) in visible_top {
+                            for (i, row_key, item) in {
+                                let mut seen = std::collections::HashMap::new();
+                                visible_top
+                                    .into_iter()
+                                    .map(|(i, item)| {
+                                        let rk = crate::ui::unique_track_row_key(
+                                            &mut seen,
+                                            &item.track.id,
+                                        );
+                                        (i, rk, item)
+                                    })
+                                    .collect::<Vec<_>>()
+                            } {
                                 {
                                     let is_cur = cur_id.as_deref() == Some(item.track.id.as_str())
                                         || cur_title.as_deref() == Some(item.track.title.as_str());
@@ -374,6 +386,7 @@ pub fn ArtistView() -> Element {
                                     let all_top_row = top_tracks_all.clone();
                                     let pname_row = prof.name.clone();
                                     let pcov_row = prof.image_url.clone();
+                                    let tr_id_play = item.track.id.clone();
                                     let tr_dl = item.track.clone();
                                     let tr_like = item.track.clone();
                                     let tr_menu = item.track.clone();
@@ -391,13 +404,13 @@ pub fn ArtistView() -> Element {
                                     };
                                     rsx! {
                                         div {
-                                            key: "art-top-{item.track.id}-{i}",
+                                            key: "{row_key}",
                                             class: if is_cur { "track-row compact playing" } else { "track-row compact" },
                                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
-                                                state.play_list_at(
+                                                state.play_list_for_track(
                                                     all_top_row.clone(),
-                                                    i,
+                                                    &tr_id_play,
                                                     pname_row.clone(),
                                                     "ПОПУЛЯРНЫЕ ТРЕКИ".into(),
                                                     pcov_row.clone(),
@@ -562,7 +575,17 @@ pub fn ArtistView() -> Element {
                                                 let all_unrel = unrel_tracks.clone();
                                                 rsx! {
                                                     div { style: "display:flex;flex-direction:column;gap:2px;margin:0 -24px;",
-                                                        for (ui, utr) in unrel_tracks.into_iter().enumerate() {
+                                                        for (ui, row_key, utr) in {
+                                                            let mut seen = std::collections::HashMap::new();
+                                                            unrel_tracks
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(ui, utr)| {
+                                                                    let rk = crate::ui::unique_track_row_key(&mut seen, &utr.id);
+                                                                    (ui, rk, utr)
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                        } {
                                                             {
                                                                 let is_cur = cur_id.as_deref() == Some(utr.id.as_str());
                                                                 let liked = state.is_liked(&utr.id);
@@ -586,6 +609,7 @@ pub fn ArtistView() -> Element {
                                                                 let badge_lbl = if is_sc { "SC" } else { "YT" };
                                                                 let badge_cls = if is_sc { "unrel-badge sc" } else { "unrel-badge yt" };
                                                                 let all_u_click = all_unrel.clone();
+                                                                let utr_id_play = utr.id.clone();
                                                                 let q_name = format!("{} • Анрелизы", pname_unrel_q);
                                                                 let q_cov = if !utr.cover_url.is_empty() {
                                                                     utr.cover_url.clone()
@@ -603,12 +627,12 @@ pub fn ArtistView() -> Element {
                                                                 };
                                                                 rsx! {
                                                                     div {
-                                                                        key: "art-unrel-{utr.id}-{ui}",
+                                                                        key: "{row_key}",
                                                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
                                                                         onclick: move |_| {
-                                                                            state.play_list_at(
+                                                                            state.play_list_for_track(
                                                                                 all_u_click.clone(),
-                                                                                ui,
+                                                                                &utr_id_play,
                                                                                 q_name.clone(),
                                                                                 "АНРЕЛИЗЫ • SOUNDCLOUD / YOUTUBE".into(),
                                                                                 q_cov.clone(),

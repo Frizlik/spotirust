@@ -678,6 +678,10 @@ impl AppState {
             return;
         }
         let target_idx = idx.min(tracks.len().saturating_sub(1));
+        let target_id = tracks
+            .get(target_idx)
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         let mut q_sig = self.queue;
         let mut qt = self.queue_title;
         let mut qs = self.queue_subtitle;
@@ -685,9 +689,14 @@ impl AppState {
         let mut ql = self.queue_is_liked;
         let mut shuf_sig = self.shuffle_enabled;
         let mut orig_sig = self.original_queue;
+        let mut pre_id_sig = self.preloaded_next_track_id;
+        let mut pre_badge_sig = self.next_preloaded_badge;
 
         shuf_sig.set(false);
         orig_sig.set(Vec::new());
+        pre_id_sig.set(String::new());
+        pre_badge_sig.set(String::new());
+        let _ = document::eval("window.__spDeck?.clearPreload()");
         q_sig.set(tracks);
         qt.set(title);
         if !subtitle.is_empty() {
@@ -697,7 +706,60 @@ impl AppState {
             qc.set(cover);
         }
         ql.set(is_liked);
-        self.play_from_queue(target_idx);
+        self.play_from_queue_verified(
+            target_idx,
+            if target_id.is_empty() {
+                None
+            } else {
+                Some(target_id.as_str())
+            },
+        );
+    }
+
+    /// Положить список в очередь и запустить строго трек с указанным `target_track_id` (поиск по `track.id`, а не по `idx`)
+    pub fn play_list_for_track(
+        &self,
+        tracks: Vec<Track>,
+        target_track_id: &str,
+        title: String,
+        subtitle: String,
+        cover: String,
+        is_liked: bool,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let clean_tid = target_track_id.trim();
+        let target_idx = if !clean_tid.is_empty() {
+            tracks.iter().position(|t| t.id == clean_tid).unwrap_or(0)
+        } else {
+            0
+        };
+        self.play_list_at(tracks, target_idx, title, subtitle, cover, is_liked);
+    }
+
+    /// Запустить конкретный трек из текущей очереди строго по его `track.id` (никогда не полагаясь на stale `idx` из UI).
+    pub fn play_track_in_queue(&self, track: Track) {
+        let pos_opt = {
+            let q = self.queue.read();
+            find_track_index_by_id(&q, &track)
+        };
+        if let Some(pos) = pos_opt {
+            self.play_from_queue_verified(
+                pos,
+                if track.id.is_empty() {
+                    None
+                } else {
+                    Some(track.id.as_str())
+                },
+            );
+        } else {
+            let cover = track.cover_url.clone();
+            let title = track.title.clone();
+            let artist = track.artist.clone();
+            let tid = track.id.clone();
+            self.play_list_for_track(vec![track], &tid, title, artist, cover, false);
+        }
     }
 
     /// Безопасный переход на следующий трек без удержания Signal guard
@@ -772,7 +834,9 @@ impl AppState {
         let mut next_badge_sig = self.next_preloaded_badge;
         let mut preloaded_id_sig = self.preloaded_next_track_id;
         let mut preload_slot = self.preload_task;
+        next_badge_sig.set(String::new());
         preloaded_id_sig.set(String::new());
+        let _ = document::eval("window.__spDeck?.clearPreload()");
 
         if let Some(tr) = next_tr {
             let task = spawn_forever(async move {
@@ -1811,7 +1875,10 @@ impl AppState {
         modal.set(false);
         let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
-        let _ = document::eval(&format!("window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"));
+        let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
+        let _ = document::eval(&format!(
+            "window.__spDeck?.stopAll({gen}, {tid_json});window.__spDeck?.unlock()"
+        ));
         self.show_toast(format!("Переключаю на: {}...", cand.title), false);
 
         let task = spawn_forever(async move {
@@ -1826,7 +1893,7 @@ impl AppState {
                         current_audio_badge.set(badge.to_string());
                         current_audio_source.set(format!("{} • Выбрано вручную", sourced.provider));
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sjson}, {gen})"
+                            "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json})"
                         ));
                         is_playing.set(true);
                         state.show_toast(format!("Источник сохранён: {badge}"), false);
@@ -1979,6 +2046,17 @@ impl AppState {
                 self.show_toast("Аудиокэш очищен", false);
             }
             Err(e) => self.show_toast(format!("Ошибка очистки кэша: {e}"), true),
+        }
+    }
+
+    pub fn remove_from_queue_by_id(&self, track_id: &str) {
+        let clean = track_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let pos_opt = { self.queue.read().iter().position(|t| t.id == clean) };
+        if let Some(pos) = pos_opt {
+            self.remove_from_queue(pos);
         }
     }
 
@@ -2591,6 +2669,13 @@ impl AppState {
     }
 
     pub fn play_from_queue(&self, idx: usize) {
+        self.play_from_queue_verified(idx, None);
+    }
+
+    /// Внутренний запуск трека с опциональной жёсткой проверкой `expected_track_id`:
+    /// мгновенно останавливает обе деки (`window.__spDeck.stopAll`) и инкрементирует `play_gen`,
+    /// чтобы старый трек физически замолкал в 0 мс и никогда не мог продолжать играть.
+    pub fn play_from_queue_verified(&self, idx: usize, expected_track_id: Option<&str>) {
         let mut current_idx = self.current_idx;
         let mut current_track = self.current_track;
         let mut current_artist_summary = self.current_artist_summary;
@@ -2621,16 +2706,29 @@ impl AppState {
         let liked_sig = self.liked_cache;
         let state = *self;
 
-        // Читаем трек по безопасной ссылке .get(idx) и сразу освобождаем guard
-        let track_opt = { queue_sig.read().get(idx).cloned() };
-        let Some(track) = track_opt else {
+        // Читаем трек из очереди, при необходимости перепроверяя позицию по expected_track_id
+        let resolved_pair = {
+            let q = queue_sig.read();
+            if let Some(eid) = expected_track_id.filter(|s| !s.trim().is_empty()) {
+                if q.get(idx).map(|t| t.id.as_str()) == Some(eid) {
+                    q.get(idx).cloned().map(|t| (idx, t))
+                } else {
+                    q.iter()
+                        .position(|t| t.id == eid)
+                        .and_then(|p| q.get(p).cloned().map(|t| (p, t)))
+                }
+            } else {
+                q.get(idx).cloned().map(|t| (idx, t))
+            }
+        };
+        let Some((actual_idx, track)) = resolved_pair else {
             return;
         };
 
-        // Проверяем: если трек уже предзагружен в неактивной деке — мгновенный старт за 0 мс!
+        // Проверяем: если именно этот track.id предзагружен в неактивной деке — мгновенный старт за 0 мс!
         let preloaded_id_match = {
             let pid = preloaded_next_track_id.read().clone();
-            !pid.is_empty() && pid == track.id
+            !pid.is_empty() && !track.id.is_empty() && pid == track.id
         };
         let preloaded_badge_snap = { next_preloaded_badge.read().clone() };
 
@@ -2642,7 +2740,7 @@ impl AppState {
         self.clear_loop_ab();
 
         // Оптимистичный UI (0 мс): мгновенно обновляем обложку, название, артиста, активную строку и индикатор загрузки
-        current_idx.set(Some(idx));
+        current_idx.set(Some(actual_idx));
         current_track.set(Some(track.clone()));
         is_loading_track.set(true);
         current_lyrics.set(None);
@@ -2667,14 +2765,16 @@ impl AppState {
         is_err.set(false);
         status.set(String::new());
 
+        let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
         if preloaded_id_match {
-            let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
             let _ = document::eval(&format!(
-                "window.__spDeck?.unlock();if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.beginRequest({gen});}}"
+                "window.__spDeck?.unlock();if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
             ));
         } else {
+            // МГНОВЕННО глушим обе деки (`d0.pause(); d1.pause();` + очистка src), чтобы старый трек не играл пока грузится новый!
+            is_playing.set(false);
             let _ = document::eval(&format!(
-                "window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"
+                "window.__spDeck?.stopAll({gen}, {tid_json});window.__spDeck?.unlock()"
             ));
         }
 
@@ -2761,6 +2861,7 @@ impl AppState {
             let track_id_fb = track.id.clone();
             let track_artist_fb = track.artist.clone();
             let track_title_fb = track.title.clone();
+            let tid_json_wd = tid_json.clone();
             let wd_task = spawn_forever(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
@@ -2768,7 +2869,9 @@ impl AppState {
                 }
                 // Предзагруженная дека не стартанула за 4с -> подстраховываемся полноценным резолвом (таймаут 8с)
                 eprintln!("[AUDIO][watchdog] preloaded deck stalled 4s, re-resolving \"{track_artist_fb} - {track_title_fb}\"");
-                let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+                let _ = document::eval(&format!(
+                    "window.__spDeck?.stopAll({gen}, {tid_json_wd});window.__spDeck?.unlock()"
+                ));
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(8),
                     audio_source::resolve_audio_url(
@@ -2790,13 +2893,16 @@ impl AppState {
                             current_audio_source.set(format!("{} • Direct", sourced.provider));
                             current_matched_id.set(sourced.matched_id.clone());
                             let _ = document::eval(&format!(
-                                "window.__spDeck?.playNow({sjson}, {gen}, 0, 0)"
+                                "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json_wd})"
                             ));
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                         if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                             is_loading_track.set(false);
                             is_playing.set(false);
+                            let _ = document::eval(&format!(
+                                "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                            ));
                             state.show_toast("Таймаут запуска аудио (этап: audio.play).", true);
                         }
                     }
@@ -2806,6 +2912,9 @@ impl AppState {
                         }
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                        ));
                         state.show_toast(e, true);
                     }
                     Err(_) => {
@@ -2814,6 +2923,9 @@ impl AppState {
                         }
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                        ));
                         state.show_toast("Таймаут поиска аудиопотока (8с, этап: resolve).", true);
                     }
                 }
@@ -2823,6 +2935,35 @@ impl AppState {
         }
 
         // Мгновенный запуск резолва с жёстким таймаутом 8с + сторожевым таймером 8с на audio.play
+        self.spawn_resolve_for_track(track, gen, tid_json);
+    }
+
+    /// Если `swapPreloadedNow` в JS отклонил предзагруженную деку (несовпадение `track_id` или сброс iOS),
+    /// мгновенно отменяем 4с watchdog и резолвим текущий трек без задержки.
+    pub fn resolve_current_track_after_preload_miss(&self) {
+        let Some(track) = self.current_track.read().clone() else {
+            return;
+        };
+        let gen = { *self.play_gen.read() };
+        let mut is_playing = self.is_playing;
+        let mut is_loading_track = self.is_loading_track;
+        is_playing.set(false);
+        is_loading_track.set(true);
+        Self::cancel_task_slot(self.resolve_task);
+        let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
+        self.spawn_resolve_for_track(track, gen, tid_json);
+    }
+
+    fn spawn_resolve_for_track(&self, track: Track, gen: u64, tid_json: String) {
+        let mut current_audio_source = self.current_audio_source;
+        let mut current_audio_badge = self.current_audio_badge;
+        let mut current_matched_id = self.current_matched_id;
+        let mut is_playing = self.is_playing;
+        let mut is_loading_track = self.is_loading_track;
+        let mut resolve_slot = self.resolve_task;
+        let play_gen = self.play_gen;
+        let state = *self;
+
         let track_dur_ms = track.duration_ms;
         let track_id_for_src = track.id.clone();
         let track_artist_src = track.artist.clone();
@@ -2854,7 +2995,7 @@ impl AppState {
                         current_audio_source.set(format!("{} • Direct", sourced.provider));
                         current_matched_id.set(sourced.matched_id.clone());
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {gen}, 0, {resolve_ms})"
+                            "window.__spDeck?.playNow({sourced_json}, {gen}, 0, {resolve_ms}, {tid_json})"
                         ));
                         is_playing.set(true);
                         state.sync_external_presence(0.0);
@@ -2874,6 +3015,9 @@ impl AppState {
                     } else {
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({gen}, {tid_json})"
+                        ));
                         state.show_toast("Ошибка сериализации аудиопотока.", true);
                         return;
                     }
@@ -2886,6 +3030,9 @@ impl AppState {
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({gen}, {tid_json})"
+                        ));
                         state.show_toast(
                             "Таймаут запуска аудио (8с, этап: audio.play). Попробуй ещё раз.",
                             true,
@@ -2895,11 +3042,17 @@ impl AppState {
                 Ok(Err(e)) => {
                     is_playing.set(false);
                     is_loading_track.set(false);
+                    let _ = document::eval(&format!(
+                        "window.__spDeck?.stopAll({gen}, {tid_json})"
+                    ));
                     state.show_toast(e, true);
                 }
                 Err(_) => {
                     is_playing.set(false);
                     is_loading_track.set(false);
+                    let _ = document::eval(&format!(
+                        "window.__spDeck?.stopAll({gen}, {tid_json})"
+                    ));
                     state.show_toast(
                         "Таймаут загрузки трека (8с, этап: resolve). Источники не ответили.",
                         true,
@@ -2960,6 +3113,10 @@ impl AppState {
             is_playing.set(false);
             let mut loading_sig = self.is_loading_track;
             loading_sig.set(false);
+            let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
+            let _ = document::eval(&format!(
+                "window.__spDeck?.stopAll({cur_gen}, {tid_json})"
+            ));
             state.sync_external_presence(0.0);
             let diag = audio_source::get_last_track_diag(&track.id);
             eprintln!(
@@ -2991,6 +3148,7 @@ impl AppState {
         );
 
         let tid = track.id.clone();
+        let tid_json_retry = serde_json::to_string(&tid).unwrap_or_else(|_| "\"\"".into());
         let tart = track.artist.clone();
         let ttitle = track.title.clone();
         let tdur = track.duration_ms;
@@ -3022,7 +3180,7 @@ impl AppState {
                         current_audio_source.set(format!("{} • Direct", sourced.provider));
                         current_matched_id.set(sourced.matched_id.clone());
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1}, 0)"
+                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1}, 0, {tid_json_retry})"
                         ));
                         is_playing.set(true);
                         state.sync_external_presence(resume_sec);
@@ -3032,12 +3190,18 @@ impl AppState {
                     if { *play_gen.read() } == cur_gen && { *loading_sig.read() } {
                         loading_sig.set(false);
                         is_playing.set(false);
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({cur_gen}, {tid_json_retry})"
+                        ));
                         state.show_toast("Таймаут запуска аудио после смены источника (этап: audio.play).", true);
                     }
                 }
                 Ok(Err(e)) => {
                     is_playing.set(false);
                     loading_sig.set(false);
+                    let _ = document::eval(&format!(
+                        "window.__spDeck?.stopAll({cur_gen}, {tid_json_retry})"
+                    ));
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
                 }
@@ -3118,9 +3282,14 @@ impl AppState {
         let mut playlist_filter = self.playlist_filter;
         let mut shuf_sig = self.shuffle_enabled;
         let mut orig_sig = self.original_queue;
+        let mut pre_id_sig = self.preloaded_next_track_id;
+        let mut pre_badge_sig = self.next_preloaded_badge;
 
         shuf_sig.set(false);
         orig_sig.set(Vec::new());
+        pre_id_sig.set(String::new());
+        pre_badge_sig.set(String::new());
+        let _ = document::eval("window.__spDeck?.clearPreload()");
         queue.set(tracks);
         queue_title.set(title);
         queue_subtitle.set(subtitle);
@@ -4352,9 +4521,92 @@ impl AppState {
     }
 }
 
+/// Генерирует уникальный стабильный Dioxus `key` строго по `track.id` (никогда по `idx`!),
+/// с безопасным суффиксом `#N` только если в том же плейлисте встретился дубликат с тем же `id`.
+pub fn unique_track_row_key(seen: &mut HashMap<String, usize>, track_id: &str) -> String {
+    let base = track_id.trim();
+    let count = seen.entry(base.to_string()).or_insert(0);
+    let cur = *count;
+    *count += 1;
+    if cur == 0 {
+        base.to_string()
+    } else {
+        format!("{base}#{cur}")
+    }
+}
+
+/// Находит индекс трека в очереди строго по `track.id` (с фолбэком на `artist + title`, только если `id` пустой).
+pub fn find_track_index_by_id(queue: &[Track], target: &Track) -> Option<usize> {
+    let tid = target.id.trim();
+    if !tid.is_empty() {
+        queue.iter().position(|t| t.id == tid)
+    } else {
+        queue
+            .iter()
+            .position(|t| t.title == target.title && t.artist == target.artist)
+    }
+}
+
 #[cfg(test)]
 mod thumb_tests {
-    use super::thumb_cover_url;
+    use super::{find_track_index_by_id, thumb_cover_url, unique_track_row_key};
+    use crate::spotify::Track;
+    use std::collections::HashMap;
+
+    #[test]
+    fn track_id_lookup_and_unique_keys_survive_sort_filter_and_shuffle() {
+        let kizaru = Track {
+            id: "ym:1001".into(),
+            title: "Мне это не нужно".into(),
+            artist: "kizaru".into(),
+            artist_id: "ym_a:1".into(),
+            album_id: "ym_al:1".into(),
+            album_name: "Album 1".into(),
+            duration_ms: 160_000,
+            cover_url: String::new(),
+        };
+        let lil_maru = Track {
+            id: "ym:2002".into(),
+            title: "Would You".into(),
+            artist: "lil maru".into(),
+            artist_id: "ym_a:2".into(),
+            album_id: "ym_al:2".into(),
+            album_name: "Album 2".into(),
+            duration_ms: 145_000,
+            cover_url: String::new(),
+        };
+        let other = Track {
+            id: "ym:3003".into(),
+            title: "Another Track".into(),
+            artist: "Artist".into(),
+            artist_id: "ym_a:3".into(),
+            album_id: "ym_al:3".into(),
+            album_name: "Album 3".into(),
+            duration_ms: 180_000,
+            cover_url: String::new(),
+        };
+
+        // 1. Unique keys strictly equal track.id (no index suffix), and duplicates are disambiguated
+        let mut seen = HashMap::new();
+        assert_eq!(unique_track_row_key(&mut seen, &kizaru.id), "ym:1001");
+        assert_eq!(unique_track_row_key(&mut seen, &lil_maru.id), "ym:2002");
+        assert_eq!(unique_track_row_key(&mut seen, &kizaru.id), "ym:1001#1");
+
+        // 2. After filtering/sorting/shuffling, lookup by track.id ALWAYS resolves lil maru, never kizaru
+        let mut queue = vec![kizaru.clone(), other.clone(), lil_maru.clone()];
+        assert_eq!(find_track_index_by_id(&queue, &lil_maru), Some(2));
+
+        // Simulate sort/shuffle/insert above lil maru
+        queue.reverse();
+        assert_eq!(find_track_index_by_id(&queue, &lil_maru), Some(0));
+        assert_eq!(queue[find_track_index_by_id(&queue, &lil_maru).unwrap()].title, "Would You");
+
+        queue.insert(0, kizaru.clone());
+        let pos = find_track_index_by_id(&queue, &lil_maru).unwrap();
+        assert_eq!(pos, 1);
+        assert_eq!(queue[pos].id, "ym:2002");
+        assert_eq!(queue[pos].title, "Would You");
+    }
 
     #[test]
     fn test_thumb_cover_url_rewrites() {

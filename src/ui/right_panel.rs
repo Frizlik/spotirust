@@ -99,14 +99,25 @@ pub fn RightPanel() -> Element {
                 if upcoming.is_empty() {
                     div { style: "font-size:13px;color:var(--text-muted);padding:8px 4px;", "Очередь пуста." }
                 } else {
-                    for (idx_next, tr_next) in upcoming {
+                    for (row_key, tr_next) in {
+                        let mut seen = std::collections::HashMap::new();
+                        upcoming
+                            .into_iter()
+                            .map(|(_idx_next, tr_next)| {
+                                let rk = crate::ui::unique_track_row_key(&mut seen, &tr_next.id);
+                                (rk, tr_next)
+                            })
+                            .collect::<Vec<_>>()
+                    } {
                         {
+                            let tr_play = tr_next.clone();
+                            let tr_rm_id = tr_next.id.clone();
                             let tr_ctx = tr_next.clone();
                             rsx! {
                                 div {
-                                    key: "rp-up-{tr_next.id}-{idx_next}",
+                                    key: "{row_key}",
                                     class: "row",
-                                    onclick: move |_| state.play_from_queue(idx_next),
+                                    onclick: move |_| state.play_track_in_queue(tr_play.clone()),
                                     oncontextmenu: move |ev| {
                                         ev.prevent_default();
                                         let coords = ev.client_coordinates();
@@ -122,7 +133,7 @@ pub fn RightPanel() -> Element {
                                         title: "Удалить из очереди",
                                         onclick: move |ev| {
                                             ev.stop_propagation();
-                                            state.remove_from_queue(idx_next);
+                                            state.remove_from_queue_by_id(&tr_rm_id);
                                         },
                                         CloseIcon { size: 14 }
                                     }
@@ -273,8 +284,9 @@ pub fn RightPanel() -> Element {
                             }
 
                             // Карточка «Далее в очереди»
-                            if let Some((next_idx, next_tr)) = upcoming.first().cloned() {
+                            if let Some((_next_idx, next_tr)) = upcoming.first().cloned() {
                                 {
+                                    let next_play = next_tr.clone();
                                     let next_ctx = next_tr.clone();
                                     rsx! {
                                         div { class: "upnext-card",
@@ -289,7 +301,7 @@ pub fn RightPanel() -> Element {
                                             div {
                                                 class: "row",
                                                 style: "padding:4px 0;",
-                                                onclick: move |_| state.play_from_queue(next_idx),
+                                                onclick: move |_| state.play_track_in_queue(next_play.clone()),
                                                 oncontextmenu: move |ev| {
                                                     ev.prevent_default();
                                                     let coords = ev.client_coordinates();

@@ -180,7 +180,15 @@ pub fn AlbumView() -> Element {
                                 div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
                             }
 
-                            for (i, tr) in rows {
+                            for (i, row_key, tr) in {
+                                let mut seen = std::collections::HashMap::new();
+                                rows.into_iter()
+                                    .map(|(i, tr)| {
+                                        let rk = crate::ui::unique_track_row_key(&mut seen, &tr.id);
+                                        (i, rk, tr)
+                                    })
+                                    .collect::<Vec<_>>()
+                            } {
                                 {
                                     let is_cur = cur_id.as_deref() == Some(tr.id.as_str());
                                     let liked = state.is_liked(&tr.id);
@@ -204,6 +212,7 @@ pub fn AlbumView() -> Element {
                                     let alb_t = data.album.name.clone();
                                     let alb_rt = data.record_type.clone();
                                     let alb_c = data.album.cover_url.clone();
+                                    let tr_id_play = tr.id.clone();
                                     let tr_dl = tr.clone();
                                     let tr_like = tr.clone();
                                     let tr_menu = tr.clone();
@@ -213,13 +222,13 @@ pub fn AlbumView() -> Element {
                                     let art_id_c = Some(tr.artist_id.clone());
                                     rsx! {
                                         div {
-                                            key: "alb-row-{tr.id}-{i}",
+                                            key: "{row_key}",
                                             class: if is_cur { "track-row album-mode playing" } else { "track-row album-mode" },
                                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
-                                                state.play_list_at(
+                                                state.play_list_for_track(
                                                     all_tr.clone(),
-                                                    i,
+                                                    &tr_id_play,
                                                     alb_t.clone(),
                                                     alb_rt.clone(),
                                                     alb_c.clone(),

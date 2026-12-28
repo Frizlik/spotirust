@@ -266,10 +266,19 @@ pub fn SearchView() -> Element {
 
                             div {
                                 div { class: "section-title", style: "margin-bottom:12px;", "Треки" }
-                                for (i, tr, all_tr, is_cur) in tracks.iter().take(5).enumerate().map(|(i, t)| {
-                                    let c = cur_id.as_deref() == Some(t.id.as_str());
-                                    (i, t.clone(), tracks.clone(), c)
-                                }) {
+                                for (_i, row_key, tr, all_tr, is_cur) in {
+                                    let mut seen = std::collections::HashMap::new();
+                                    tracks
+                                        .iter()
+                                        .take(5)
+                                        .enumerate()
+                                        .map(|(i, t)| {
+                                            let c = cur_id.as_deref() == Some(t.id.as_str());
+                                            let rk = crate::ui::unique_track_row_key(&mut seen, &t.id);
+                                            (i, rk, t.clone(), tracks.clone(), c)
+                                        })
+                                        .collect::<Vec<_>>()
+                                } {
                                     {
                                         let liked = state.is_liked(&tr.id);
                                         let is_cached = state.is_track_cached(&tr.id);
@@ -288,6 +297,7 @@ pub fn SearchView() -> Element {
                                         } else {
                                             "Скачать для офлайн-прослушивания"
                                         };
+                                        let tr_id_play = tr.id.clone();
                                         let tr_like = tr.clone();
                                         let tr_dl = tr.clone();
                                         let tr_menu = tr.clone();
@@ -299,13 +309,13 @@ pub fn SearchView() -> Element {
                                         let tr_cov_play = tr.cover_url.clone();
                                         rsx! {
                                             div {
-                                                key: "sr-top-{tr.id}-{i}",
+                                                key: "{row_key}",
                                                 class: if is_cur { "row selected" } else { "row" },
                                                 onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                                 onclick: move |_| {
-                                                    state.play_list_at(
+                                                    state.play_list_for_track(
                                                         all_tr.clone(),
-                                                        i,
+                                                        &tr_id_play,
                                                         format!("Поиск: {q_lbl}"),
                                                         "ПОИСК".into(),
                                                         tr_cov_play.clone(),
@@ -383,10 +393,18 @@ pub fn SearchView() -> Element {
                             div { "Альбом" }
                             div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
                         }
-                        for (i, tr, all_tr, is_cur) in tracks.iter().enumerate().map(|(i, t)| {
-                            let c = cur_id.as_deref() == Some(t.id.as_str());
-                            (i, t.clone(), tracks.clone(), c)
-                        }) {
+                        for (i, row_key, tr, all_tr, is_cur) in {
+                            let mut seen = std::collections::HashMap::new();
+                            tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    let c = cur_id.as_deref() == Some(t.id.as_str());
+                                    let rk = crate::ui::unique_track_row_key(&mut seen, &t.id);
+                                    (i, rk, t.clone(), tracks.clone(), c)
+                                })
+                                .collect::<Vec<_>>()
+                        } {
                             {
                                 let liked = state.is_liked(&tr.id);
                                 let is_cached = state.is_track_cached(&tr.id);
@@ -405,6 +423,7 @@ pub fn SearchView() -> Element {
                                 } else {
                                     "Скачать для офлайн-прослушивания"
                                 };
+                                let tr_id_play = tr.id.clone();
                                 let tr_like = tr.clone();
                                 let tr_dl = tr.clone();
                                 let tr_menu = tr.clone();
@@ -415,12 +434,12 @@ pub fn SearchView() -> Element {
                                 let tr_cov_all = tr.cover_url.clone();
                                 rsx! {
                                     div {
-                                        key: "sr-all-{tr.id}-{i}",
+                                        key: "{row_key}",
                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
                                         onclick: move |_| {
-                                            state.play_list_at(
+                                            state.play_list_for_track(
                                                 all_tr.clone(),
-                                                i,
+                                                &tr_id_play,
                                                 format!("Поиск: {q_lbl}"),
                                                 "ПОИСК".into(),
                                                 tr_cov_all.clone(),
@@ -600,7 +619,19 @@ pub fn SearchView() -> Element {
                                 let all_unrel = unreleased_tracks.clone();
                                 rsx! {
                                     div { style: "display:flex;flex-direction:column;gap:2px;margin:0 -24px;",
-                                        for (ui, utr) in unreleased_tracks.iter().take(max_show).cloned().enumerate() {
+                                        for (ui, row_key, utr) in {
+                                            let mut seen = std::collections::HashMap::new();
+                                            unreleased_tracks
+                                                .iter()
+                                                .take(max_show)
+                                                .cloned()
+                                                .enumerate()
+                                                .map(|(ui, utr)| {
+                                                    let rk = crate::ui::unique_track_row_key(&mut seen, &utr.id);
+                                                    (ui, rk, utr)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        } {
                                             {
                                                 let is_cur = cur_id.as_deref() == Some(utr.id.as_str());
                                                 let liked = state.is_liked(&utr.id);
@@ -624,6 +655,7 @@ pub fn SearchView() -> Element {
                                                 let badge_lbl = if is_sc { "SC" } else { "YT" };
                                                 let badge_cls = if is_sc { "unrel-badge sc" } else { "unrel-badge yt" };
                                                 let all_u_click = all_unrel.clone();
+                                                let utr_id_play = utr.id.clone();
                                                 let q_lbl = q.clone();
                                                 let tr_cov = utr.cover_url.clone();
                                                 let tr_dl = utr.clone();
@@ -637,12 +669,12 @@ pub fn SearchView() -> Element {
                                                 };
                                                 rsx! {
                                                     div {
-                                                        key: "sr-unrel-{utr.id}-{ui}",
+                                                        key: "{row_key}",
                                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
                                                         onclick: move |_| {
-                                                            state.play_list_at(
+                                                            state.play_list_for_track(
                                                                 all_u_click.clone(),
-                                                                ui,
+                                                                &utr_id_play,
                                                                 format!("Анрелизы: {q_lbl}"),
                                                                 "SOUNDCLOUD / YOUTUBE • АНРЕЛИЗЫ".into(),
                                                                 tr_cov.clone(),

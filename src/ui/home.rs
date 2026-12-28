@@ -404,19 +404,16 @@ pub fn HomeView() -> Element {
                                         let tr_ctx = tr.clone();
                                         rsx! {
                                             div {
-                                                key: "rec-tr-{tr.id}-{idx_r}",
+                                                key: "rec-tr-{tr.id}",
                                                 class: "card",
                                                 onclick: move |_| {
                                                     let mut tracks = { state.recent_tracks.read().clone() };
-                                                    let idx = if let Some(pos) = tracks.iter().position(|t| t.id == tr_open.id) {
-                                                        pos
-                                                    } else {
+                                                    if !tracks.iter().any(|t| t.id == tr_open.id) {
                                                         tracks.insert(0, tr_open.clone());
-                                                        0
-                                                    };
-                                                    state.play_list_at(
+                                                    }
+                                                    state.play_list_for_track(
                                                         tracks,
-                                                        idx,
+                                                        &tr_open.id,
                                                         "Недавние".into(),
                                                         "НЕДАВНИЕ".into(),
                                                         tr_open.cover_url.clone(),
@@ -435,15 +432,12 @@ pub fn HomeView() -> Element {
                                                         onclick: move |ev| {
                                                             ev.stop_propagation();
                                                             let mut tracks = { state.recent_tracks.read().clone() };
-                                                            let idx = if let Some(pos) = tracks.iter().position(|t| t.id == tr_play.id) {
-                                                                pos
-                                                            } else {
+                                                            if !tracks.iter().any(|t| t.id == tr_play.id) {
                                                                 tracks.insert(0, tr_play.clone());
-                                                                0
-                                                            };
-                                                            state.play_list_at(
+                                                            }
+                                                            state.play_list_for_track(
                                                                 tracks,
-                                                                idx,
+                                                                &tr_play.id,
                                                                 "Недавние".into(),
                                                                 "НЕДАВНИЕ".into(),
                                                                 tr_play.cover_url.clone(),

@@ -370,6 +370,8 @@ window.__spDeck = window.__spDeck || (function() {
     let lastNativeSyncMs = 0;
     let lyricsOffsetSec = 0;
     let pendingSeekSec = null;
+    let activeTrackId = '';
+    let deckTrackIds = ['', ''];
     let preloadedTrackId = '';
     let preloadedNextSourced = null;
     let perfStartMs = 0;
@@ -1325,8 +1327,9 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
-    function resetAudioDeck(idx, keepIosUnlock) {
+    function resetAudioDeck(idx, _keepIosUnlock) {
         deckFallbacks[idx] = [];
+        deckTrackIds[idx] = '';
         setDeckGain(idx, 0, true);
         const a = getAudio(idx);
         if (!a) return;
@@ -1335,8 +1338,9 @@ window.__spDeck = window.__spDeck || (function() {
         notePauseReason('resetAudioDeck_' + idx);
         try {
             a.pause();
+            try { a.currentTime = 0; } catch (_) {}
             if (!IS_IOS && !wiredDecks[idx]) a.volume = 0;
-            if (IS_IOS && keepIosUnlock) return;
+            // Всегда очищаем src и на iOS тоже, чтобы прошлый трек никогда не мог доиграть или возобновиться
             a.removeAttribute('src');
             a.load();
         } catch (_) {
@@ -1406,10 +1410,13 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function loadPreloadIntoInactiveDeck(sourced, reqId, trackId) {
-        if (reqId != null && Number(reqId) !== currentReqId) return;
+        if (reqId == null || Number(reqId) !== currentReqId) return;
         if (!sourced || !sourced.streamUrl) return;
+        const tid = String(trackId || sourced.trackId || '');
+        if (!tid) return;
+        if (activeTrackId && tid === activeTrackId) return;
         if (fading) {
-            pendingPreload = { sourced, reqId, trackId: trackId || '' };
+            pendingPreload = { sourced, reqId, trackId: tid };
             return;
         }
         // На iOS WKWebView загрузка второго <audio> (preload="auto") во время игры активного
@@ -1418,7 +1425,7 @@ window.__spDeck = window.__spDeck || (function() {
         // не трогая второй <audio> до момента реального переключения!
         if (IS_IOS) {
             preloadedNextSourced = sourced;
-            preloadedTrackId = trackId || '';
+            preloadedTrackId = tid;
             nextAudioReady = true;
             return;
         }
@@ -1426,22 +1433,33 @@ window.__spDeck = window.__spDeck || (function() {
         const othIdx = 1 - activeDeck;
         const oth = getAudio(othIdx);
         if (!oth) return;
-        resetAudioDeck(othIdx);
+        resetAudioDeck(othIdx, false);
         deckFallbacks[othIdx] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
         setDeckGain(othIdx, 0, true);
         oth.preload = 'auto';
         oth.src = sourced.streamUrl;
         oth.load();
         applyRateToElement(oth);
+        deckTrackIds[othIdx] = tid;
         preloadedNextSourced = sourced;
-        preloadedTrackId = trackId || '';
+        preloadedTrackId = tid;
         nextAudioReady = true;
     }
 
+    function notifyCrossfadeAdvance(swappedTid) {
+        const adv = document.getElementById('sp-crossfade-advance');
+        if (adv) {
+            adv.value = String(swappedTid || '');
+            adv.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    }
+
     function startGaplessSwap() {
-        if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return false;
+        if (fading || !nextAudioReady || !preloadedTrackId || suppressAutoAdvance || hasActiveLoopAB()) return false;
+        const swappedTid = preloadedTrackId;
         if (IS_IOS) {
             if (!preloadedNextSourced || !preloadedNextSourced.streamUrl) return false;
+            if (preloadedNextSourced.trackId && preloadedNextSourced.trackId !== swappedTid) return false;
             const nextSrcObj = preloadedNextSourced;
             preloadedNextSourced = null;
             preloadedTrackId = '';
@@ -1450,6 +1468,8 @@ window.__spDeck = window.__spDeck || (function() {
             pendingPreload = null;
             const cur = getAudio(activeDeck);
             if (!cur) return false;
+            activeTrackId = swappedTid;
+            deckTrackIds[activeDeck] = swappedTid;
             deckFallbacks[activeDeck] = Array.isArray(nextSrcObj.fallbackUrls) ? nextSrcObj.fallbackUrls.slice() : [];
             cur.src = nextSrcObj.streamUrl;
             cur.load();
@@ -1462,14 +1482,13 @@ window.__spDeck = window.__spDeck || (function() {
             shouldBePlaying = true;
             armStallWatchdog(cur, currentReqId);
             safePlay(cur, currentReqId);
-            const adv = document.getElementById('sp-crossfade-advance');
-            if (adv) adv.click();
+            notifyCrossfadeAdvance(swappedTid);
             return true;
         }
         const oldIdx = activeDeck;
         const nxtIdx = 1 - activeDeck;
         const nxt = getAudio(nxtIdx);
-        if (!nxt || !nxt.getAttribute('src')) return false;
+        if (!nxt || !nxt.getAttribute('src') || deckTrackIds[nxtIdx] !== swappedTid) return false;
 
         clearOldDeckResetTimer();
         pendingPreload = null;
@@ -1477,6 +1496,8 @@ window.__spDeck = window.__spDeck || (function() {
         preloadedTrackId = '';
         nextAudioReady = false;
         activeDeck = nxtIdx;
+        activeTrackId = swappedTid;
+        deckTrackIds[activeDeck] = swappedTid;
         initAudioGraphOnce();
         resumeAnalyser();
         applyRateToElement(nxt);
@@ -1493,21 +1514,24 @@ window.__spDeck = window.__spDeck || (function() {
         listenLastTime = 0;
         listenTrackEpoch++;
         preloadAskedEpoch = -1;
-        const adv = document.getElementById('sp-crossfade-advance');
-        if (adv) adv.click();
+        notifyCrossfadeAdvance(swappedTid);
         return true;
     }
 
     function startAudioCrossfade() {
-        if (fading || !nextAudioReady || suppressAutoAdvance || hasActiveLoopAB()) return;
+        if (fading || !nextAudioReady || !preloadedTrackId || suppressAutoAdvance || hasActiveLoopAB()) return;
         const curIdx = activeDeck;
         const nxtIdx = 1 - activeDeck;
         const cur = getAudio(curIdx);
         const nxt = getAudio(nxtIdx);
-        if (!cur || !nxt || !nxt.getAttribute('src')) return;
+        const swappedTid = preloadedTrackId;
+        if (!cur || !nxt || !nxt.getAttribute('src') || deckTrackIds[nxtIdx] !== swappedTid) return;
 
         fading = true;
         nextAudioReady = false;
+        preloadedTrackId = '';
+        preloadedNextSourced = null;
+        activeTrackId = swappedTid;
         initAudioGraphOnce();
         resumeAnalyser();
         applyRateToElement(nxt);
@@ -1521,8 +1545,7 @@ window.__spDeck = window.__spDeck || (function() {
         listenLastTime = 0;
         listenTrackEpoch++;
         preloadAskedEpoch = -1;
-        const adv = document.getElementById('sp-crossfade-advance');
-        if (adv) adv.click();
+        notifyCrossfadeAdvance(swappedTid);
 
         fadeTimer = setInterval(() => {
             step++;
@@ -1607,6 +1630,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!shouldBePlaying || document.visibilityState !== 'visible') return;
                 const cur = getAudio(activeDeck);
                 const src = cur ? (cur.getAttribute('src') || '') : '';
+                if (activeTrackId && deckTrackIds[activeDeck] && deckTrackIds[activeDeck] !== activeTrackId) return;
                 if (cur && src && !src.startsWith('data:audio/wav') && cur.paused && !cur.ended) {
                     safePlay(cur);
                 }
@@ -1877,12 +1901,21 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             unlockDecks();
         },
-        beginRequest(reqId) {
+        clearPreload() {
+            preloadedTrackId = '';
+            preloadedNextSourced = null;
+            nextAudioReady = false;
+            pendingPreload = null;
+            if (!fading) {
+                resetAudioDeck(1 - activeDeck, false);
+            }
+        },
+        stopAll(reqId, expectedTrackId) {
             ensureAudioListeners();
-            unlockDecks();
-            const id = Number(reqId) || (currentReqId + 1);
-            if (id < currentReqId) return;
+            const id = reqId != null ? Number(reqId) : (currentReqId + 1);
+            if (reqId != null && id < currentReqId) return;
             currentReqId = id;
+            activeTrackId = String(expectedTrackId || '');
             clearStallWatchdog();
             loadingNotifiedReqId = -1;
             perfStartMs = performance.now();
@@ -1900,42 +1933,65 @@ window.__spDeck = window.__spDeck || (function() {
             pendingPreload = null;
             stopTransitionMonitor();
             nextAudioReady = false;
-            // Мгновенно ставим ОБЕ деки на паузу без отправки ложного pause в Rust/NowPlaying
+            deckTrackIds = ['', ''];
+            deckFallbacks = [[], []];
+            // Мгновенно ставим ОБЕ деки на паузу и очищаем src, чтобы прошлый трек никогда не мог доигрывать
             suppressPauseNotify = true;
-            notePauseReason('beginRequest');
+            notePauseReason('stopAll');
             try {
                 const d0 = getAudio(0);
                 const d1 = getAudio(1);
-                if (d0) { try { d0.pause(); } catch (_) {} }
-                if (d1) { try { d1.pause(); } catch (_) {} }
-                resetAudioDeck(0, IS_IOS);
-                resetAudioDeck(1, IS_IOS);
+                if (d0) {
+                    try { d0.pause(); d0.currentTime = 0; d0.removeAttribute('src'); d0.load(); } catch (_) {}
+                }
+                if (d1) {
+                    try { d1.pause(); d1.currentTime = 0; d1.removeAttribute('src'); d1.load(); } catch (_) {}
+                }
+                setDeckGain(0, 0, true);
+                setDeckGain(1, 0, true);
             } finally {
                 suppressPauseNotify = false;
             }
             resetProgressUi();
         },
-        swapPreloadedNow(reqId, trackId) {
+        beginRequest(reqId, expectedTrackId) {
+            this.stopAll(reqId, expectedTrackId);
+            unlockDecks();
+        },
+        swapPreloadedNow(reqId, requestedTrackId) {
             ensureAudioListeners();
             const id = Number(reqId) || (currentReqId + 1);
-            if (!nextAudioReady) return false;
-            if (trackId && preloadedTrackId && trackId !== preloadedTrackId) return false;
+            const reqTid = String(requestedTrackId || '');
+            // Жёсткая проверка: переключаться на предзагруженную деку можно ТОЛЬКО при точном совпадении trackId!
+            if (!nextAudioReady || !reqTid || !preloadedTrackId || preloadedTrackId !== reqTid) {
+                this.stopAll(id, reqTid);
+                return false;
+            }
             if (IS_IOS) {
-                if (!preloadedNextSourced || !preloadedNextSourced.streamUrl) return false;
+                if (
+                    !preloadedNextSourced
+                    || !preloadedNextSourced.streamUrl
+                    || (preloadedNextSourced.trackId && preloadedNextSourced.trackId !== reqTid)
+                ) {
+                    this.stopAll(id, reqTid);
+                    return false;
+                }
                 const srcObj = preloadedNextSourced;
-                preloadedNextSourced = null;
-                preloadedTrackId = '';
-                nextAudioReady = false;
-                this.playNow(srcObj, id, 0, 0);
+                this.stopAll(id, reqTid);
+                this.playNow(srcObj, id, 0, 0, reqTid);
                 return true;
             }
             const oldIdx = activeDeck;
             const nxtIdx = 1 - activeDeck;
             const nxt = getAudio(nxtIdx);
             const nxtSrc = nxt ? (nxt.getAttribute('src') || '') : '';
-            if (!nxt || !nxtSrc || nxtSrc.startsWith('data:audio/wav')) return false;
+            if (!nxt || !nxtSrc || nxtSrc.startsWith('data:audio/wav') || deckTrackIds[nxtIdx] !== reqTid) {
+                this.stopAll(id, reqTid);
+                return false;
+            }
 
             currentReqId = id;
+            activeTrackId = reqTid;
             clearStallWatchdog();
             loadingNotifiedReqId = -1;
             perfStartMs = performance.now();
@@ -1953,9 +2009,11 @@ window.__spDeck = window.__spDeck || (function() {
 
             const old = getAudio(oldIdx);
             deckFallbacks[oldIdx] = [];
+            deckTrackIds[oldIdx] = '';
             setDeckGain(oldIdx, 0, true);
             // Переключаем activeDeck СТРОГО ДО old.pause(), чтобы событие pause от old отфильтровалось!
             activeDeck = nxtIdx;
+            deckTrackIds[activeDeck] = reqTid;
             if (old) {
                 try {
                     old.pause();
@@ -1977,14 +2035,17 @@ window.__spDeck = window.__spDeck || (function() {
             safePlay(nxt, currentReqId);
             return true;
         },
-        playUrl(url, gen) {
-            this.playNow({ streamUrl: url, fallbackUrls: [] }, gen, 0, 0);
+        playUrl(url, gen, trackId) {
+            this.playNow({ streamUrl: url, fallbackUrls: [], trackId: trackId || '' }, gen, 0, 0, trackId);
         },
-        playNow(sourced, reqId, resumeSec, resolveMs) {
+        playNow(sourced, reqId, resumeSec, resolveMs, requestedTrackId) {
             ensureAudioListeners();
             const id = reqId != null ? Number(reqId) : (currentReqId + 1);
-            if (reqId != null && id !== currentReqId && id < currentReqId) return;
+            if (reqId != null && id !== currentReqId) return;
+            const tid = String(requestedTrackId || (sourced && sourced.trackId) || '');
+            if (activeTrackId && tid && tid !== activeTrackId) return;
             currentReqId = id;
+            if (tid) activeTrackId = tid;
             if (perfStartMs <= 0) perfStartMs = performance.now();
             perfResolveMs = resolveMs != null ? Math.max(0, Math.round(Number(resolveMs) || 0)) : Math.max(0, Math.round(performance.now() - perfStartMs));
             perfFirstByteMs = null;
@@ -2007,6 +2068,7 @@ window.__spDeck = window.__spDeck || (function() {
             // Гарантированно останавливаем и очищаем неактивную деку до запуска новой!
             const inactive = getAudio(1 - activeDeck);
             deckFallbacks[1 - activeDeck] = [];
+            deckTrackIds[1 - activeDeck] = '';
             setDeckGain(1 - activeDeck, 0, true);
             if (inactive) {
                 try {
@@ -2018,7 +2080,7 @@ window.__spDeck = window.__spDeck || (function() {
             }
 
             if (!sourced || !sourced.streamUrl) {
-                resetAudioDeck(activeDeck);
+                resetAudioDeck(activeDeck, false);
                 triggerError('Нет доступного аудиопотока для этого трека.');
                 return;
             }
@@ -2031,6 +2093,7 @@ window.__spDeck = window.__spDeck || (function() {
             try { cur.pause(); } catch (_) {}
             finally { suppressPauseNotify = false; }
             deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
+            deckTrackIds[activeDeck] = activeTrackId;
             setDeckGain(activeDeck, masterVol / 100, true);
             cur.src = sourced.streamUrl;
             cur.load();
@@ -2056,7 +2119,9 @@ window.__spDeck = window.__spDeck || (function() {
         play() {
             ensureAudioListeners();
             const cur = getAudio(activeDeck);
-            if (!cur || !cur.getAttribute('src')) return;
+            const src = cur ? (cur.getAttribute('src') || '') : '';
+            if (!cur || !src || src.startsWith('data:audio/wav')) return;
+            if (activeTrackId && deckTrackIds[activeDeck] && deckTrackIds[activeDeck] !== activeTrackId) return;
             initAudioGraphOnce();
             resumeAnalyser();
             applyRateToElement(cur);
@@ -2080,6 +2145,8 @@ window.__spDeck = window.__spDeck || (function() {
         },
         stopAndReset() {
             currentReqId++;
+            activeTrackId = '';
+            deckTrackIds = ['', ''];
             shouldBePlaying = false;
             notePauseReason('stopAndReset');
             clearStallWatchdog();
@@ -2104,6 +2171,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (el) {
                     try {
                         el.pause();
+                        el.currentTime = 0;
                         el.removeAttribute('src');
                         el.load();
                     } catch (_) {}
@@ -2117,7 +2185,9 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             if (fading) finishAudioFadeNow();
             const cur = getAudio(activeDeck);
-            if (!cur || !cur.getAttribute('src')) return;
+            const src = cur ? (cur.getAttribute('src') || '') : '';
+            if (!cur || !src || src.startsWith('data:audio/wav')) return;
+            if (activeTrackId && deckTrackIds[activeDeck] && deckTrackIds[activeDeck] !== activeTrackId) return;
             if (cur.paused) {
                 initAudioGraphOnce();
                 resumeAnalyser();
@@ -3501,9 +3571,17 @@ if (!window.__spEscFsBound) {
                 }
             }
             button {
-                id: "sp-crossfade-advance",
+                id: "sp-preload-miss-trigger",
                 style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
+                    state.resolve_current_track_after_preload_miss();
+                }
+            }
+            input {
+                id: "sp-crossfade-advance",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let swapped_tid = ev.value().trim().to_string();
                     let mut current_idx = state.current_idx;
                     let mut current_track = state.current_track;
                     let mut current_artist_summary = state.current_artist_summary;
@@ -3514,6 +3592,7 @@ if (!window.__spEscFsBound) {
                     let mut recent_tracks = state.recent_tracks;
                     let mut badge_sig = state.current_audio_badge;
                     let mut next_badge_sig = state.next_preloaded_badge;
+                    let mut preloaded_id_sig = state.preloaded_next_track_id;
                     let mut retry_cnt = state.audio_retry_count;
                     let mut failed_provs = state.audio_failed_providers;
                     let mut failed_ids = state.audio_failed_ids;
@@ -3522,12 +3601,29 @@ if (!window.__spEscFsBound) {
 
                     // Сначала читаем все значения в локальные переменные и освобождаем read-guards!
                     let cur_opt = { *current_idx.read() };
-                    let Some(idx) = cur_opt else {
-                        return;
-                    };
                     let gen = { *state.play_gen.read() };
-                    let next_tr_opt = { queue.read().get(idx + 1).cloned() };
-                    let Some(next_tr) = next_tr_opt else {
+                    let target_opt = {
+                        let q = queue.read();
+                        if !swapped_tid.is_empty() {
+                            if let Some(idx) = cur_opt {
+                                if q.get(idx + 1).map(|t| t.id.as_str()) == Some(swapped_tid.as_str()) {
+                                    q.get(idx + 1).cloned().map(|t| (idx + 1, t))
+                                } else {
+                                    q.iter()
+                                        .position(|t| t.id == swapped_tid)
+                                        .and_then(|p| q.get(p).cloned().map(|t| (p, t)))
+                                }
+                            } else {
+                                q.iter()
+                                    .position(|t| t.id == swapped_tid)
+                                    .and_then(|p| q.get(p).cloned().map(|t| (p, t)))
+                            }
+                        } else {
+                            cur_opt.and_then(|idx| q.get(idx + 1).cloned().map(|t| (idx + 1, t)))
+                        }
+                    };
+                    let Some((next_idx, next_tr)) = target_opt else {
+                        preloaded_id_sig.set(String::new());
                         return;
                     };
                     let preloaded_badge = { next_badge_sig.read().clone() };
@@ -3536,7 +3632,8 @@ if (!window.__spEscFsBound) {
                     retry_cnt.set(0);
                     failed_provs.set(Vec::new());
                     failed_ids.set(Vec::new());
-                    current_idx.set(Some(idx + 1));
+                    preloaded_id_sig.set(String::new());
+                    current_idx.set(Some(next_idx));
                     current_track.set(Some(next_tr.clone()));
                     current_lyrics.set(None);
                     lyrics_loading.set(true);

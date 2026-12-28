@@ -1,6 +1,9 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, format_total_duration, thumb_cover_url, AppState};
+use crate::ui::{
+    accent_color_for, format_total_duration, thumb_cover_url, unique_track_row_key, AppState,
+};
 use dioxus::prelude::*;
+use std::collections::HashMap;
 
 const PLAYLIST_PAGE_SIZE: usize = 50;
 
@@ -84,6 +87,17 @@ pub fn PlaylistView() -> Element {
     let total_rows = rows.len();
     let vis_n = (*visible_count.read()).min(total_rows);
     let remaining_rows = total_rows.saturating_sub(vis_n);
+    let first_visible_track = rows.first().map(|(_, t)| t.clone());
+    let mut seen_row_keys: HashMap<String, usize> = HashMap::new();
+    let visible_rows: Vec<(usize, String, crate::spotify::Track)> = rows
+        .into_iter()
+        .take(vis_n)
+        .enumerate()
+        .map(|(disp_idx, (_orig_idx, tr))| {
+            let row_key = unique_track_row_key(&mut seen_row_keys, &tr.id);
+            (disp_idx, row_key, tr)
+        })
+        .collect();
 
     rsx! {
         div {
@@ -129,8 +143,9 @@ pub fn PlaylistView() -> Element {
                     class: "big-play-btn",
                     title: "Воспроизвести",
                     onclick: move |_| {
-                        let has_tracks = { !state.queue.read().is_empty() };
-                        if has_tracks {
+                        if let Some(tr0) = first_visible_track.clone() {
+                            state.play_track_in_queue(tr0);
+                        } else if !state.queue.read().is_empty() {
                             state.play_from_queue(0);
                         }
                     },
@@ -214,7 +229,7 @@ pub fn PlaylistView() -> Element {
                 div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
             }
 
-            for (orig_idx, tr) in rows.into_iter().take(vis_n) {
+            for (disp_idx, row_key, tr) in visible_rows {
                 {
                     let is_cur = cur_id.as_deref() == Some(tr.id.as_str());
                     let liked = state.is_liked(&tr.id);
@@ -234,6 +249,7 @@ pub fn PlaylistView() -> Element {
                     } else {
                         "Скачать офлайн"
                     };
+                    let tr_play = tr.clone();
                     let tr_dl = tr.clone();
                     let tr_like = tr.clone();
                     let tr_menu = tr.clone();
@@ -242,13 +258,13 @@ pub fn PlaylistView() -> Element {
                     let tr_album_click = tr.clone();
                     let art_click = tr.artist.clone();
                     let art_id_click = Some(tr.artist_id.clone());
-                    let row_num = orig_idx + 1;
+                    let row_num = disp_idx + 1;
                     rsx! {
                         div {
-                            key: "pl-row-{tr.id}-{orig_idx}",
+                            key: "{row_key}",
                             class: if is_cur { "track-row playing" } else { "track-row" },
                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
-                            onclick: move |_| state.play_from_queue(orig_idx),
+                            onclick: move |_| state.play_track_in_queue(tr_play.clone()),
                             oncontextmenu: move |ev| {
                                 ev.prevent_default();
                                 let coords = ev.client_coordinates();

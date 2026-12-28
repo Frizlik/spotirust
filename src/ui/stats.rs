@@ -148,11 +148,26 @@ pub fn StatsView() -> Element {
                                 span { "Топ-10 треков" }
                                 span { style: "font-size:12px;font-weight:600;color:var(--text-subdued);", "{summary.top_tracks.len()} из {summary.unique_tracks}" }
                             }
-                            for (idx, item) in summary.top_tracks.iter().enumerate() {
+                            for (idx, row_key, item) in {
+                                let mut seen = std::collections::HashMap::new();
+                                summary
+                                    .top_tracks
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, item)| {
+                                        let rk = crate::ui::unique_track_row_key(
+                                            &mut seen,
+                                            &item.track.id,
+                                        );
+                                        (idx, rk, item)
+                                    })
+                                    .collect::<Vec<_>>()
+                            } {
                                 {
                                     let rank = idx + 1;
                                     let bar_pct = ((item.play_count.saturating_mul(100)) / max_track_plays).clamp(6, 100);
                                     let tracks_play = all_top_tracks.clone();
+                                    let tr_id_play = item.track.id.clone();
                                     let tr_ctx = item.track.clone();
                                     let cov = item.track.cover_url.clone();
                                     let cov_play = cov.clone();
@@ -161,12 +176,12 @@ pub fn StatsView() -> Element {
                                     let plays = item.play_count;
                                     rsx! {
                                         div {
-                                            key: "st-tr-{item.track.id}-{idx}",
+                                            key: "{row_key}",
                                             class: "stats-rank-row",
                                             onclick: move |_| {
-                                                state.play_list_at(
+                                                state.play_list_for_track(
                                                     tracks_play.clone(),
-                                                    idx,
+                                                    &tr_id_play,
                                                     "Статистика • Топ треков".to_string(),
                                                     "СТАТИСТИКА".into(),
                                                     cov_play.clone(),

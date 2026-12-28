@@ -185,19 +185,29 @@ pub fn Topbar() -> Element {
                                 }
                                 if !dd_tracks.is_empty() {
                                     div { class: "search-dd-head", "Треки" }
-                                    for (idx, tr, all_dd) in dd_tracks.iter().enumerate().map(|(i, t)| (i, t.clone(), dd_tracks.clone())) {
+                                    for (row_key, tr, all_dd) in {
+                                        let mut seen = std::collections::HashMap::new();
+                                        dd_tracks
+                                            .iter()
+                                            .map(|t| {
+                                                let rk = crate::ui::unique_track_row_key(&mut seen, &t.id);
+                                                (rk, t.clone(), dd_tracks.clone())
+                                            })
+                                            .collect::<Vec<_>>()
+                                    } {
                                         {
                                             let q_dd = q_now.clone();
+                                            let tr_id_dd = tr.id.clone();
                                             let tr_cov_dd = tr.cover_url.clone();
                                             rsx! {
                                                 button {
-                                                    key: "dd-tr-{tr.id}-{idx}",
+                                                    key: "{row_key}",
                                                     class: "search-dd-row",
                                                     onclick: move |_| {
                                                         show_search_dropdown.set(false);
-                                                        state.play_list_at(
+                                                        state.play_list_for_track(
                                                             all_dd.clone(),
-                                                            idx,
+                                                            &tr_id_dd,
                                                             format!("Поиск: {q_dd}"),
                                                             "ПОИСК".into(),
                                                             tr_cov_dd.clone(),
