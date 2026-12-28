@@ -37,6 +37,7 @@ pub fn PlayerBar() -> Element {
 
     let cur_track = state.current_track.read().clone();
     let is_playing = *state.is_playing.read();
+    let is_loading_track = *state.is_loading_track.read();
     let shuffle_on = *state.shuffle_enabled.read();
     let repeat_mode = *state.repeat_mode.read();
     let vol = *state.volume_pct.read();
@@ -98,6 +99,13 @@ pub fn PlayerBar() -> Element {
         RepeatMode::Off => "Включить повтор очереди",
         RepeatMode::All => "Включить повтор одного трека",
         RepeatMode::One => "Выключить повтор",
+    };
+    let play_title = if is_loading_track {
+        "Загрузка трека..."
+    } else if is_playing {
+        "Пауза"
+    } else {
+        "Воспроизвести"
     };
 
     let rate_pct = ((playback_rate - 0.5) / 1.0 * 100.0).clamp(0.0, 100.0);
@@ -419,9 +427,11 @@ pub fn PlayerBar() -> Element {
                     }
                     button {
                         class: "pb-play",
-                        title: if is_playing { "Пауза" } else { "Воспроизвести" },
+                        title: "{play_title}",
                         onclick: move |_| state.toggle_play(),
-                        if is_playing {
+                        if is_loading_track {
+                            span { class: "sp-btn-spinner dark" }
+                        } else if is_playing {
                             PauseIcon { size: 16, color: "#000000" }
                         } else {
                             PlayIcon { size: 16, color: "#000000" }

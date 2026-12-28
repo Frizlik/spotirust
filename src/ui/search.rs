@@ -292,6 +292,7 @@ pub fn SearchView() -> Element {
                                         let tr_dl = tr.clone();
                                         let tr_menu = tr.clone();
                                         let tr_ctx = tr.clone();
+                                        let tr_hover = tr.clone();
                                         let tr_art = tr.artist.clone();
                                         let tr_aid = Some(tr.artist_id.clone());
                                         let q_lbl = q.clone();
@@ -300,6 +301,7 @@ pub fn SearchView() -> Element {
                                             div {
                                                 key: "sr-top-{tr.id}-{i}",
                                                 class: if is_cur { "row selected" } else { "row" },
+                                                onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                                 onclick: move |_| {
                                                     state.play_list_at(
                                                         all_tr.clone(),

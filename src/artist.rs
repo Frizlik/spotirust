@@ -1386,6 +1386,281 @@ pub async fn find_and_fetch_deezer_album(
     ))
 }
 
+/// Нормализованный ключ названия альбома или трека для дедупликации каталога Яндекс vs Deezer.
+pub fn normalize_catalog_title(title: &str) -> String {
+    let cleaned = crate::lyrics::clean_track_title(title);
+    let folded = cleaned.replace("и\u{0306}", "й").replace("И\u{0306}", "й");
+    folded
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeezerArtistCatalog {
+    pub name: String,
+    pub image_url: String,
+    pub fans_count: u64,
+    pub top_tracks: Vec<ArtistTrack>,
+    /// `(ArtistAlbum, release_date_iso)` — полная дата `YYYY-MM-DD` для точной сортировки от новых к старым.
+    pub discography: Vec<(ArtistAlbum, String)>,
+}
+
+/// Загружает каталог исполнителя из бесплатного Deezer API:
+/// `/search/artist?q=...` -> параллельно `/artist/{id}/albums?limit=50` и `/artist/{id}/top?limit=15`.
+pub async fn fetch_deezer_artist_catalog(artist_name: &str) -> Option<DeezerArtistCatalog> {
+    let q = primary_artist_name(artist_name);
+    if q.is_empty() {
+        return None;
+    }
+    let search_url = format!(
+        "https://api.deezer.com/search/artist?q={}&limit=8",
+        urlencoding::encode(&q)
+    );
+    let search_json = tokio::time::timeout(Duration::from_millis(3500), get_json(&search_url))
+        .await
+        .ok()??;
+    let items = search_json["data"].as_array()?;
+    let best = pick_best_deezer_artist(items, &q)?;
+    let dz_id = best["id"].as_u64()?;
+    let dz_name = best["name"].as_str().unwrap_or(&q).trim().to_string();
+    let dz_image = best["picture_xl"]
+        .as_str()
+        .or_else(|| best["picture_big"].as_str())
+        .or_else(|| best["picture_medium"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let dz_fans = best["nb_fan"].as_u64().unwrap_or(0);
+
+    let albums_url = format!("https://api.deezer.com/artist/{dz_id}/albums?limit=50");
+    let top_url = format!("https://api.deezer.com/artist/{dz_id}/top?limit=15");
+    let (albums_res, top_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(3500), get_json(&albums_url)),
+        tokio::time::timeout(Duration::from_millis(3500), get_json(&top_url)),
+    );
+
+    let mut discography: Vec<(ArtistAlbum, String)> = Vec::new();
+    let mut seen_alb = std::collections::HashSet::new();
+    if let Ok(Some(al_json)) = albums_res {
+        if let Some(arr) = al_json["data"].as_array() {
+            for a in arr {
+                let Some(aid) = a["id"].as_u64() else {
+                    continue;
+                };
+                let title = a["title"].as_str().unwrap_or("Альбом").trim().to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let norm = normalize_catalog_title(&title);
+                if !norm.is_empty() && !seen_alb.insert(norm) {
+                    continue;
+                }
+                let release_date = a["release_date"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let release_year = release_date
+                    .split('-')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let record_type = match a["record_type"].as_str().unwrap_or("album") {
+                    "single" => "Сингл",
+                    "ep" => "EP",
+                    "compile" => "Сборник",
+                    _ => "Альбом",
+                }
+                .to_string();
+                let cover_url = a["cover_xl"]
+                    .as_str()
+                    .or_else(|| a["cover_big"].as_str())
+                    .or_else(|| a["cover_medium"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                discography.push((
+                    ArtistAlbum {
+                        album: Album {
+                            id: format!("dz:{aid}"),
+                            name: title,
+                            artist: dz_name.clone(),
+                            cover_url,
+                        },
+                        release_year,
+                        record_type,
+                    },
+                    release_date,
+                ));
+            }
+        }
+    }
+    discography.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut top_tracks: Vec<ArtistTrack> = Vec::new();
+    let mut seen_tr = std::collections::HashSet::new();
+    if let Ok(Some(top_json)) = top_res {
+        if let Some(arr) = top_json["data"].as_array() {
+            for t in arr.iter().take(15) {
+                let Some(tid) = t["id"].as_u64() else {
+                    continue;
+                };
+                let title = t["title"].as_str().unwrap_or_default().trim().to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let norm = normalize_catalog_title(&title);
+                if !norm.is_empty() && !seen_tr.insert(norm) {
+                    continue;
+                }
+                let artist = t["artist"]["name"]
+                    .as_str()
+                    .unwrap_or(&dz_name)
+                    .to_string();
+                let album_id = t["album"]["id"]
+                    .as_u64()
+                    .map(|n| format!("dz:{n}"))
+                    .unwrap_or_default();
+                let album_name = t["album"]["title"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let cover_url = t["album"]["cover_xl"]
+                    .as_str()
+                    .or_else(|| t["album"]["cover_big"].as_str())
+                    .or_else(|| t["album"]["cover_medium"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                top_tracks.push(ArtistTrack {
+                    track: Track {
+                        id: format!("dz:{tid}"),
+                        title,
+                        artist,
+                        artist_id: format!("dz:{dz_id}"),
+                        album_id,
+                        album_name,
+                        cover_url,
+                        duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
+                    },
+                    play_count: 0,
+                    explicit: t["explicit_lyrics"].as_bool().unwrap_or(false),
+                });
+            }
+        }
+    }
+
+    Some(DeezerArtistCatalog {
+        name: dz_name,
+        image_url: dz_image,
+        fans_count: dz_fans,
+        top_tracks,
+        discography,
+    })
+}
+
+/// Быстрое дополнение поиска в режиме Яндекс Музыки через `https://api.deezer.com/search?q={query}&limit=15` (таймаут 3с).
+pub async fn search_deezer_yandex_supplement(query: &str) -> PublicSearchCatalog {
+    let q = query.trim();
+    if q.is_empty() {
+        return PublicSearchCatalog::default();
+    }
+    let url = format!(
+        "https://api.deezer.com/search?q={}&limit=15",
+        urlencoding::encode(q)
+    );
+    let Ok(Some(json)) = tokio::time::timeout(Duration::from_secs(3), get_json(&url)).await else {
+        return PublicSearchCatalog::default();
+    };
+    let Some(items) = json["data"].as_array() else {
+        return PublicSearchCatalog::default();
+    };
+
+    let mut tracks = Vec::new();
+    let mut albums = Vec::new();
+    let mut artists = Vec::new();
+    let mut seen_alb_ids = std::collections::HashSet::new();
+    let mut seen_art_names = std::collections::HashSet::new();
+
+    for t in items {
+        let Some(tid) = t["id"].as_u64() else {
+            continue;
+        };
+        let title = t["title"].as_str().unwrap_or("Unknown").trim().to_string();
+        let art_name = t["artist"]["name"]
+            .as_str()
+            .unwrap_or("Unknown")
+            .trim()
+            .to_string();
+        let art_id = t["artist"]["id"]
+            .as_u64()
+            .map(|n| format!("dz:{n}"))
+            .unwrap_or_default();
+        let alb_num = t["album"]["id"].as_u64();
+        let alb_id = alb_num.map(|n| format!("dz:{n}")).unwrap_or_default();
+        let alb_title = t["album"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cover_url = t["album"]["cover_xl"]
+            .as_str()
+            .or_else(|| t["album"]["cover_big"].as_str())
+            .or_else(|| t["album"]["cover_medium"].as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        tracks.push(Track {
+            id: format!("dz:{tid}"),
+            title,
+            artist: art_name.clone(),
+            artist_id: art_id,
+            album_id: alb_id.clone(),
+            album_name: alb_title.clone(),
+            cover_url: cover_url.clone(),
+            duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
+        });
+
+        if let Some(aid) = alb_num {
+            if !alb_title.is_empty() && seen_alb_ids.insert(aid) {
+                albums.push(ArtistAlbum {
+                    album: Album {
+                        id: format!("dz:{aid}"),
+                        name: alb_title,
+                        artist: art_name.clone(),
+                        cover_url,
+                    },
+                    release_year: String::new(),
+                    record_type: "Релиз".to_string(),
+                });
+            }
+        }
+
+        let art_key = normalize_artist_key(&art_name);
+        if !art_key.is_empty() && seen_art_names.insert(art_key) {
+            let pic = t["artist"]["picture_xl"]
+                .as_str()
+                .or_else(|| t["artist"]["picture_big"].as_str())
+                .or_else(|| t["artist"]["picture_medium"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            artists.push(RelatedArtist {
+                name: art_name,
+                spotify_id: None,
+                image_url: pic,
+                fans_count: 0,
+            });
+        }
+    }
+
+    PublicSearchCatalog {
+        tracks,
+        artists,
+        albums,
+        playlists: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

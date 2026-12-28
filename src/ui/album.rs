@@ -208,12 +208,14 @@ pub fn AlbumView() -> Element {
                                     let tr_like = tr.clone();
                                     let tr_menu = tr.clone();
                                     let tr_ctx = tr.clone();
+                                    let tr_hover = tr.clone();
                                     let art_c = tr.artist.clone();
                                     let art_id_c = Some(tr.artist_id.clone());
                                     rsx! {
                                         div {
                                             key: "alb-row-{tr.id}-{i}",
                                             class: if is_cur { "track-row album-mode playing" } else { "track-row album-mode" },
+                                            onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
                                                 state.play_list_at(
                                                     all_tr.clone(),

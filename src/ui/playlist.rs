@@ -238,6 +238,7 @@ pub fn PlaylistView() -> Element {
                     let tr_like = tr.clone();
                     let tr_menu = tr.clone();
                     let tr_ctx = tr.clone();
+                    let tr_hover = tr.clone();
                     let tr_album_click = tr.clone();
                     let art_click = tr.artist.clone();
                     let art_id_click = Some(tr.artist_id.clone());
@@ -246,6 +247,7 @@ pub fn PlaylistView() -> Element {
                         div {
                             key: "pl-row-{tr.id}-{orig_idx}",
                             class: if is_cur { "track-row playing" } else { "track-row" },
+                            onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                             onclick: move |_| state.play_from_queue(orig_idx),
                             oncontextmenu: move |ev| {
                                 ev.prevent_default();

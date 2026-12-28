@@ -8,6 +8,7 @@
 //!    для прямого двухдекового HTML5 `<audio>` (`#sp-audio-0` / `#sp-audio-1`) — полностью без YouTube `<iframe>`.
 
 use crate::auth::WEB_UA;
+use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::header::{CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-const MEMORY_CACHE_TTL: Duration = Duration::from_secs(25 * 60);
+const MEMORY_CACHE_TTL: Duration = Duration::from_secs(45 * 60);
+const PROXY_HEAD_CACHE_BYTES: usize = 65_536;
 const DISK_URL_TTL_SECS: u64 = 90 * 60;
 const DISK_CACHE_SCHEMA_VER: u32 = 3;
 const MIN_CACHED_AUDIO_BYTES: u64 = 16_384;
@@ -55,6 +57,7 @@ const INVIDIOUS_INSTANCES: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioProvider {
+    Yandex,
     JioSaavn,
     SoundCloud,
     YtDlp,
@@ -67,6 +70,7 @@ pub enum AudioProvider {
 impl AudioProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
+            AudioProvider::Yandex => "Yandex Music",
             AudioProvider::JioSaavn => "JioSaavn",
             AudioProvider::SoundCloud => "SoundCloud",
             AudioProvider::YtDlp => "yt-dlp",
@@ -79,6 +83,7 @@ impl AudioProvider {
 
     pub fn badge_label(&self) -> &'static str {
         match self {
+            AudioProvider::Yandex => "Яндекс",
             AudioProvider::JioSaavn => "JioSaavn",
             AudioProvider::SoundCloud => "SoundCloud",
             AudioProvider::Cached => "Офлайн",
@@ -91,6 +96,7 @@ impl AudioProvider {
 
     pub fn badge_label_from_str(provider: &str) -> &'static str {
         match provider.trim() {
+            "Yandex Music" | "Яндекс" => "Яндекс",
             "JioSaavn" => "JioSaavn",
             "SoundCloud" => "SoundCloud",
             "Local File" | "Локально" => "Локально",
@@ -137,10 +143,18 @@ struct DiskMatchEntry {
 }
 
 #[derive(Clone, Debug)]
+struct UpstreamHeadCache {
+    content_type: String,
+    total_len: Option<u64>,
+    prefix: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 enum ProxyStreamTarget {
     Upstream {
         url: String,
         ua: String,
+        head_cache: Arc<RwLock<Option<UpstreamHeadCache>>>,
         created: Instant,
     },
     Buffered {
@@ -379,6 +393,38 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
     Ok(port)
 }
 
+pub(crate) fn is_clean_direct_https_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    if !u.starts_with("https://") {
+        return false;
+    }
+    if u.contains("googlevideo.com") || u.contains(".m3u8") {
+        return false;
+    }
+    u.contains("saavncdn.com")
+        || u.contains("sndcdn.com")
+        || u.contains("storage.yandex.net")
+        || u.contains("strm.yandex.net")
+        || u.contains(".mp3")
+        || u.contains(".m4a")
+        || u.contains(".mp4")
+}
+
+/// Для чистых прямых HTTPS-потоков (`m4a`/`mp3`: JioSaavn, progressive SoundCloud, Яндекс)
+/// отдаём URL в `<audio>` напрямую, минуя `127.0.0.1/stream`, а локальный прокси кладём в fallback.
+pub(crate) fn select_direct_or_proxy(
+    direct_url: String,
+    proxy_opt: Option<String>,
+) -> (String, Vec<String>) {
+    if is_clean_direct_https_url(&direct_url) {
+        (direct_url, proxy_opt.into_iter().collect())
+    } else if let Some(p) = proxy_opt {
+        (p, Vec::new())
+    } else {
+        (direct_url, Vec::new())
+    }
+}
+
 pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
     let port = ensure_proxy_server_port().await.ok()?;
     let id = NEXT_PROXY_KEY.fetch_add(1, Ordering::Relaxed);
@@ -394,11 +440,39 @@ pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<Str
             ProxyStreamTarget::Upstream {
                 url,
                 ua,
+                head_cache: Arc::new(RwLock::new(None)),
                 created: Instant::now(),
             },
         );
     }
     Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+/// Тихий фоновый прогрев первых `64 KB` + `Content-Length` для прокси-потока `127.0.0.1/stream?key=...`,
+/// чтобы первый запрос `<audio>` и probe `Range: bytes=0-1` отдавались за 0 мс из RAM.
+pub async fn warm_proxy_head(stream_url: &str) {
+    let Some(key) = stream_url
+        .split("key=")
+        .nth(1)
+        .map(|s| s.split('&').next().unwrap_or(s))
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let target = proxy_stream_map().read().await.get(key).cloned();
+    let Some(ProxyStreamTarget::Upstream {
+        url,
+        ua,
+        head_cache,
+        ..
+    }) = target
+    else {
+        return;
+    };
+    if head_cache.read().await.is_some() {
+        return;
+    }
+    let _ = fetch_and_cache_upstream_head(&url, &ua, &head_cache).await;
 }
 
 pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
@@ -709,8 +783,13 @@ async fn handle_proxy_http(mut socket: TcpStream) {
     };
 
     match t {
-        ProxyStreamTarget::Upstream { url, ua, .. } => {
-            stream_upstream_to_socket(socket, &url, &ua, range_hdr, head_only).await;
+        ProxyStreamTarget::Upstream {
+            url,
+            ua,
+            head_cache,
+            ..
+        } => {
+            stream_upstream_to_socket(socket, &url, &ua, &head_cache, range_hdr, head_only).await;
         }
         ProxyStreamTarget::Buffered {
             data, content_type, ..
@@ -725,19 +804,99 @@ async fn handle_proxy_http(mut socket: TcpStream) {
     }
 }
 
+fn is_invalid_upstream_content_type(raw: Option<&str>) -> bool {
+    let Some(ct) = raw else {
+        return false;
+    };
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    base.starts_with("text/")
+        || base.contains("html")
+        || base.contains("json")
+        || base.contains("xml")
+        || base.starts_with("image/")
+        || base.contains("mpegurl")
+}
+
+fn is_ios_incompatible_audio(mime: &str, url: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    let u = url.to_ascii_lowercase();
+    m.contains("webm")
+        || m.contains("opus")
+        || m.contains("ogg")
+        || m.contains("vorbis")
+        || u.contains(".webm")
+        || u.contains("mime=audio%2fwebm")
+        || u.contains("mime=audio/webm")
+        || u.contains(".ogg")
+        || u.contains(".opus")
+}
+
+fn is_allowed_audio_mime_for_platform(mime: &str, url: &str) -> bool {
+    let m = mime.to_ascii_lowercase();
+    if is_invalid_upstream_content_type(Some(&m)) {
+        return false;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if is_ios_incompatible_audio(&m, url) {
+            return false;
+        }
+        m.starts_with("audio/mp4")
+            || m.starts_with("audio/m4a")
+            || m.starts_with("audio/aac")
+            || m.starts_with("audio/mpeg")
+            || m.starts_with("audio/mp3")
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = url;
+        m.starts_with("audio/")
+    }
+}
+
+fn looks_like_html_or_json(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(32)
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let s = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    s.starts_with("<!doctype")
+        || s.starts_with("<html")
+        || s.starts_with("<?xml")
+        || s.starts_with("{\"error")
+}
+
 fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
     if let Some(ct) = raw {
         let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base == "audio/mp4" || base == "audio/m4a" || base == "audio/aac" || base == "audio/x-m4a" {
+            return "audio/mp4".to_string();
+        }
+        if base == "audio/mpeg" || base == "audio/mp3" {
+            return "audio/mpeg".to_string();
+        }
         if base.starts_with("audio/") && !base.contains("mpegurl") {
-            return base;
+            #[cfg(not(target_os = "ios"))]
+            {
+                return base;
+            }
         }
     }
     let u = url.to_ascii_lowercase();
-    if u.contains(".mp3") || u.contains("mpeg") || u.contains("sndcdn.com") {
+    if u.contains(".mp3")
+        || u.contains("get-mp3")
+        || u.contains("mpeg")
+        || u.contains("sndcdn.com")
+    {
         "audio/mpeg".to_string()
-    } else if u.contains(".webm") || u.contains("mime=audio%2fwebm") {
+    } else if !cfg!(target_os = "ios") && (u.contains(".webm") || u.contains("mime=audio%2fwebm")) {
         "audio/webm".to_string()
-    } else if u.contains(".ogg") || u.contains(".opus") {
+    } else if !cfg!(target_os = "ios") && (u.contains(".ogg") || u.contains(".opus")) {
         "audio/ogg".to_string()
     } else {
         "audio/mp4".to_string()
@@ -765,19 +924,241 @@ fn parse_requested_byte_range(range_hdr: &str) -> Option<(u64, Option<u64>)> {
     Some((s, e))
 }
 
+async fn fetch_and_cache_upstream_head(
+    audio_url: &str,
+    ua: &str,
+    head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
+) -> Option<UpstreamHeadCache> {
+    if let Some(existing) = head_cache.read().await.clone() {
+        return Some(existing);
+    }
+    let range_req = format!("bytes=0-{}", PROXY_HEAD_CACHE_BYTES - 1);
+    let resp = tokio::time::timeout(
+        Duration::from_secs(8),
+        stream_client()
+            .get(audio_url)
+            .header(USER_AGENT, ua)
+            .header(RANGE, &range_req)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return None;
+    }
+    let raw_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    if is_invalid_upstream_content_type(raw_ct.as_deref()) {
+        return None;
+    }
+    #[cfg(target_os = "ios")]
+    if is_ios_incompatible_audio(raw_ct.as_deref().unwrap_or(""), audio_url) {
+        return None;
+    }
+    let content_type = normalize_audio_content_type(raw_ct.as_deref(), audio_url);
+    let total_len = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total)
+        .or_else(|| {
+            if status == 200 {
+                resp.headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            } else {
+                None
+            }
+        });
+
+    let mut prefix = Vec::with_capacity(PROXY_HEAD_CACHE_BYTES);
+    let mut body_stream = resp.bytes_stream();
+    while prefix.len() < PROXY_HEAD_CACHE_BYTES {
+        match tokio::time::timeout(Duration::from_secs(6), body_stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let need = PROXY_HEAD_CACHE_BYTES - prefix.len();
+                let take = need.min(chunk.len());
+                prefix.extend_from_slice(&chunk[..take]);
+                if prefix.len() >= PROXY_HEAD_CACHE_BYTES {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if prefix.is_empty() || looks_like_html_or_json(&prefix) {
+        return None;
+    }
+    let total_final = total_len.or_else(|| {
+        if prefix.len() < PROXY_HEAD_CACHE_BYTES {
+            Some(prefix.len() as u64)
+        } else {
+            None
+        }
+    });
+    let cached = UpstreamHeadCache {
+        content_type,
+        total_len: total_final,
+        prefix,
+    };
+    *head_cache.write().await = Some(cached.clone());
+    Some(cached)
+}
+
 /// Проксирует поток с поддержкой `Range` (перемотка) и CORS.
-/// Корректно нормализует `Content-Type` (`audio/mp4` / `audio/mpeg`), отдаёт строгий `206 Partial Content`
-/// для `Range: bytes=0-1` (обязательный probe iOS AVPlayer) и всех диапазонов,
-/// `Accept-Ranges: bytes`, `Content-Length`, `Content-Range`, повторяет транзиентные обрывы 5xx/сети и
-/// автоматически переключается на ограниченный 1 МБ чанк при `403` на открытом `Range`.
+/// - Кэширует `Content-Length` + первые `64 KB` трека для мгновенного `206 Partial Content`
+///   на пробный запрос iOS `Range: bytes=0-1` и старта за 0 мс.
+/// - Никогда не отдаёт `application/octet-stream`, HTML или 4xx/5xx в `<audio>`.
+/// - Стримит байты напрямую через `bytes_stream()` сразу по мере получения.
 async fn stream_upstream_to_socket(
     mut socket: TcpStream,
     audio_url: &str,
     ua: &str,
+    head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
     range_hdr: Option<String>,
     head_only: bool,
 ) {
     let parsed_range = range_hdr.as_deref().and_then(parse_requested_byte_range);
+
+    // 1. Быстрая обработка пробного запроса iOS `Range: bytes=0-1` и любых мелких диапазонов в первых 64 KB
+    if let Some((req_start, Some(req_end))) = parsed_range {
+        if !head_only && req_end < PROXY_HEAD_CACHE_BYTES as u64 {
+            let cached_opt = {
+                let existing = head_cache.read().await.clone();
+                if existing.is_some() {
+                    existing
+                } else {
+                    fetch_and_cache_upstream_head(audio_url, ua, head_cache).await
+                }
+            };
+            if let Some(hc) = cached_opt {
+                if (req_start as usize) < hc.prefix.len() {
+                    let eff_end = (req_end as usize).min(hc.prefix.len() - 1);
+                    let slice = &hc.prefix[(req_start as usize)..=eff_end];
+                    let total = hc
+                        .total_len
+                        .unwrap_or(hc.prefix.len() as u64)
+                        .max((eff_end as u64) + 1);
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        hc.content_type,
+                        slice.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(slice).await;
+                        let _ = socket.flush().await;
+                    }
+                    return;
+                }
+            } else {
+                // Апстрим вернул 403/404/5xx или HTML — немедленно отдаём 502, чтобы сработал fallback!
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+        }
+    }
+
+    // 2. Если первые 64 KB уже в кэше и клиент просит начало файла (`bytes=0-` или без Range) —
+    //    мгновенно отдаём заголовок + 64 KB из RAM, а хвост стримим через `bytes_stream()`!
+    if !head_only && matches!(parsed_range, None | Some((0, None))) {
+        if let Some(hc) = head_cache.read().await.clone() {
+            if let Some(total) = hc.total_len.filter(|&t| t >= hc.prefix.len() as u64) {
+                let is_range = parsed_range.is_some();
+                let status_line = if is_range {
+                    "HTTP/1.1 206 Partial Content"
+                } else {
+                    "HTTP/1.1 200 OK"
+                };
+                let mut header = format!(
+                    "{status_line}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {total}\r\n",
+                    hc.content_type
+                );
+                if is_range {
+                    header.push_str(&format!(
+                        "Content-Range: bytes 0-{}/{total}\r\n",
+                        total.saturating_sub(1)
+                    ));
+                }
+                header.push_str("Connection: close\r\n\r\n");
+                if socket.write_all(header.as_bytes()).await.is_err()
+                    || socket.write_all(&hc.prefix).await.is_err()
+                {
+                    return;
+                }
+                let _ = socket.flush().await;
+
+                let mut offset = hc.prefix.len() as u64;
+                while offset < total {
+                    let tail_range = format!("bytes={offset}-");
+                    let tail_req = stream_client()
+                        .get(audio_url)
+                        .header(USER_AGENT, ua)
+                        .header(RANGE, &tail_range)
+                        .send();
+                    let mut resp = match tokio::time::timeout(Duration::from_secs(12), tail_req).await {
+                        Ok(Ok(r)) => r,
+                        _ => return,
+                    };
+                    if resp.status().as_u16() == 403 {
+                        let bounded = format!("bytes={offset}-{}", (offset + 1_048_575).min(total - 1));
+                        match tokio::time::timeout(
+                            Duration::from_secs(12),
+                            stream_client()
+                                .get(audio_url)
+                                .header(USER_AGENT, ua)
+                                .header(RANGE, &bounded)
+                                .send(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(r2)) if r2.status().is_success() || r2.status().as_u16() == 206 => {
+                                resp = r2;
+                            }
+                            _ => return,
+                        }
+                    }
+                    if resp.status().as_u16() >= 400 {
+                        return;
+                    }
+                    let mut stream = resp.bytes_stream();
+                    let mut progressed = false;
+                    while let Some(item) = stream.next().await {
+                        let Ok(chunk) = item else {
+                            return;
+                        };
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        progressed = true;
+                        let rem = (total - offset) as usize;
+                        let take = rem.min(chunk.len());
+                        if socket.write_all(&chunk[..take]).await.is_err() {
+                            return;
+                        }
+                        offset += take as u64;
+                        if offset >= total {
+                            break;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+                let _ = socket.flush().await;
+                return;
+            }
+        }
+    }
+
     let send_once = |range_opt: Option<String>| async move {
         let mut req = if head_only {
             stream_client().head(audio_url).header(USER_AGENT, ua)
@@ -793,7 +1174,6 @@ async fn stream_upstream_to_socket(
     let mut resp = match send_once(range_hdr.clone()).await {
         Ok(Ok(r)) => r,
         _ => {
-            // Однократный быстрый ретрай при транзиентном обрыве TCP/TLS (например при перемотке)
             tokio::time::sleep(Duration::from_millis(120)).await;
             match send_once(range_hdr.clone()).await {
                 Ok(Ok(r2)) => r2,
@@ -814,8 +1194,6 @@ async fn stream_upstream_to_socket(
         }
     }
 
-    // Если CDN (в т.ч. googlevideo) вернул 403 на открытый Range (`bytes=0-` или без Range) —
-    // пробуем ограниченный чанк 1 МБ (`206 Partial Content`), а для начала трека — чистый запрос без Range.
     if resp.status().as_u16() == 403 && !head_only {
         let start_byte: u64 = parsed_range.map(|(s, _)| s).unwrap_or(0);
         let bounded = format!("bytes={start_byte}-{}", start_byte + 1_048_575);
@@ -830,7 +1208,6 @@ async fn stream_upstream_to_socket(
         }
     }
 
-    // 416 Range Not Satisfiable при перемотке -> корректно отдаём 416 или пробуем без Range если start == 0
     if resp.status().as_u16() == 416 {
         let is_zero = parsed_range.map(|(s, _)| s == 0).unwrap_or(false);
         if is_zero {
@@ -852,17 +1229,23 @@ async fn stream_upstream_to_socket(
     }
 
     let status_code = resp.status().as_u16();
-    if status_code >= 400 {
+    let raw_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    if status_code >= 400
+        || is_invalid_upstream_content_type(raw_ct.as_deref())
+        || (cfg!(target_os = "ios")
+            && is_ios_incompatible_audio(raw_ct.as_deref().unwrap_or(""), audio_url))
+    {
         let _ = socket
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         return;
     }
 
-    let content_type = normalize_audio_content_type(
-        resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
-        audio_url,
-    );
+    let content_type = normalize_audio_content_type(raw_ct.as_deref(), audio_url);
     let upstream_cl: Option<u64> = resp
         .headers()
         .get("content-length")
@@ -1072,46 +1455,110 @@ async fn stream_upstream_to_socket(
     }
     header.push_str("Connection: close\r\n\r\n");
 
-    if socket.write_all(header.as_bytes()).await.is_err() || head_only {
+    if head_only {
+        let _ = socket.write_all(header.as_bytes()).await;
         return;
     }
 
-    // Потоковая отдача 64 КБ чанками: первый чанк уходит мгновенно (нулевой лаг старта),
-    // далее коалесцируем мелкие TCP-пакеты до 64 КБ для снижения числа системных вызовов.
-    let mut first_chunk = true;
-    let mut out_buf: Vec<u8> = Vec::with_capacity(65_536);
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if first_chunk {
-            first_chunk = false;
-            if socket.write_all(&chunk).await.is_err() {
-                return;
-            }
-            let _ = socket.flush().await;
+    // Потоковая отдача через `bytes_stream()` сразу без накопления буфера + попутное заполнение 64 KB head-кэша!
+    // Проверяем первый чанк на HTML/JSON-ошибку до отправки HTTP-заголовков клиенту.
+    let mut body_stream = resp.bytes_stream();
+    let Some(Ok(first_chunk)) = body_stream.next().await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    if looks_like_html_or_json(&first_chunk) {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    if socket.write_all(header.as_bytes()).await.is_err()
+        || socket.write_all(&first_chunk).await.is_err()
+    {
+        return;
+    }
+    let _ = socket.flush().await;
+
+    let should_record_head =
+        matches!(parsed_range, None | Some((0, _))) && head_cache.read().await.is_none();
+    let total_known = upstream_cr
+        .as_deref()
+        .and_then(parse_content_range_total)
+        .or_else(|| if status_code == 200 { upstream_cl } else { None });
+    let mut recorded_prefix: Vec<u8> = if should_record_head {
+        let mut v = Vec::with_capacity(PROXY_HEAD_CACHE_BYTES);
+        let take = PROXY_HEAD_CACHE_BYTES.min(first_chunk.len());
+        v.extend_from_slice(&first_chunk[..take]);
+        v
+    } else {
+        Vec::new()
+    };
+
+    while let Some(item) = body_stream.next().await {
+        let Ok(chunk) = item else {
+            break;
+        };
+        if chunk.is_empty() {
             continue;
         }
-        out_buf.extend_from_slice(&chunk);
-        if out_buf.len() >= 65_536 {
-            if socket.write_all(&out_buf).await.is_err() {
-                return;
+        if should_record_head && recorded_prefix.len() < PROXY_HEAD_CACHE_BYTES {
+            let need = PROXY_HEAD_CACHE_BYTES - recorded_prefix.len();
+            let take = need.min(chunk.len());
+            recorded_prefix.extend_from_slice(&chunk[..take]);
+            if recorded_prefix.len() >= PROXY_HEAD_CACHE_BYTES {
+                *head_cache.write().await = Some(UpstreamHeadCache {
+                    content_type: content_type.clone(),
+                    total_len: total_known,
+                    prefix: std::mem::take(&mut recorded_prefix),
+                });
             }
-            out_buf.clear();
+        }
+        if socket.write_all(&chunk).await.is_err() {
+            return;
         }
     }
-    if !out_buf.is_empty() {
-        let _ = socket.write_all(&out_buf).await;
+    if should_record_head && !recorded_prefix.is_empty() && head_cache.read().await.is_none() {
+        *head_cache.write().await = Some(UpstreamHeadCache {
+            content_type,
+            total_len: total_known.or(Some(recorded_prefix.len() as u64)),
+            prefix: recorded_prefix,
+        });
     }
     let _ = socket.flush().await;
 }
 
-/// Быстрая валидация прямой ссылки: `Range: bytes=0-1` (таймаут 2с), отбрасывает 403/404/5xx.
+/// Быстрая валидация прямой ссылки: `Range: bytes=0-1` (таймаут 2с), отбрасывает 403/404/5xx, HTML и неподдерживаемые кодеки iOS.
 pub(crate) async fn validate_stream_url(url: &str, ua: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    if is_ios_incompatible_audio("", url) {
+        return false;
+    }
     let req = stream_client()
         .get(url)
         .header(USER_AGENT, ua)
         .header(RANGE, "bytes=0-1")
         .send();
     match tokio::time::timeout(Duration::from_secs(2), req).await {
-        Ok(Ok(resp)) => resp.status().is_success() || resp.status().as_u16() == 206,
+        Ok(Ok(resp)) => {
+            if !(resp.status().is_success() || resp.status().as_u16() == 206) {
+                return false;
+            }
+            let raw_ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok());
+            if is_invalid_upstream_content_type(raw_ct) {
+                return false;
+            }
+            #[cfg(target_os = "ios")]
+            if is_ios_incompatible_audio(raw_ct.unwrap_or(""), url) {
+                return false;
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -1858,6 +2305,7 @@ async fn resolve_from_jiosaavn(
 #[derive(Clone, Debug)]
 struct ScResolved {
     proxy_url: String,
+    fallback_urls: Vec<String>,
     id: String,
     title: String,
     artist: String,
@@ -1926,10 +2374,11 @@ async fn resolve_soundcloud_pass(
         let Some(sc_track) = by_id.get(&cand.id) else {
             continue;
         };
-        match crate::soundcloud::resolve_track_proxy_url_with_status(sc_track).await {
-            Ok(proxy_url) => {
+        match crate::soundcloud::resolve_track_stream_urls_with_status(sc_track).await {
+            Ok((primary_url, fallback_urls)) => {
                 return Ok(ScResolved {
-                    proxy_url,
+                    proxy_url: primary_url,
+                    fallback_urls,
                     id: cand.id,
                     title: cand.title,
                     artist: cand.artist_or_channel,
@@ -1978,6 +2427,7 @@ async fn resolve_from_soundcloud_diag(
     {
         return Ok(ScResolved {
             proxy_url,
+            fallback_urls: Vec::new(),
             id: format!("scsearch:{primary_artist}:{stripped_title}"),
             title: stripped_title,
             artist: primary_artist,
@@ -2382,27 +2832,7 @@ async fn resolve_stream_from_visionos(vid: &str) -> Option<(String, String, Audi
             return None;
         };
         if let Some(formats) = json["streamingData"]["adaptiveFormats"].as_array() {
-            let best = formats
-                .iter()
-                .filter(|f| {
-                    f["mimeType"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .starts_with("audio/mp4")
-                        && f["url"].as_str().is_some()
-                })
-                .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
-                .or_else(|| {
-                    formats.iter().find(|f| {
-                        f["mimeType"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_lowercase()
-                            .starts_with("audio/")
-                            && f["url"].as_str().is_some()
-                    })
-                });
+            let best = pick_best_yt_audio_format(formats, "mimeType");
             if let Some(audio_url) = best.and_then(|f| f["url"].as_str()) {
                 return Some((
                     audio_url.to_string(),
@@ -2554,27 +2984,7 @@ async fn resolve_stream_from_innertube_diag(
             other => other.to_lowercase(),
         });
     };
-    let best = formats
-        .iter()
-        .filter(|f| {
-            f["mimeType"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase()
-                .starts_with("audio/mp4")
-                && f["url"].as_str().is_some()
-        })
-        .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
-        .or_else(|| {
-            formats.iter().find(|f| {
-                f["mimeType"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .starts_with("audio/")
-                    && f["url"].as_str().is_some()
-            })
-        });
+    let best = pick_best_yt_audio_format(formats, "mimeType");
     let Some(audio_url) = best.and_then(|f| f["url"].as_str()).map(ToString::to_string) else {
         return Err("no_url".to_string());
     };
@@ -2688,6 +3098,65 @@ async fn extract_yt_innertube_direct(vid: &str) -> Result<(String, String, Audio
     Err(last_err)
 }
 
+/// Строгий отбор лучшего аудиопотока YouTube/Invidious/Piped:
+/// - На iOS жёстко отбрасывает любые `webm`/`opus`/`ogg` и берёт ТОЛЬКО `audio/mp4` (`mp4a` / itag 140, 139) или `audio/mpeg`.
+/// - На всех платформах отдаёт приоритет `audio/mp4` (`mp4a.40.2` / itag 140 -> 139 -> max bitrate) и `audio/mpeg`.
+fn pick_best_yt_audio_format<'a>(
+    formats: &'a [serde_json::Value],
+    mime_key: &str,
+) -> Option<&'a serde_json::Value> {
+    let mp4_or_mpeg = formats
+        .iter()
+        .filter(|f| {
+            let Some(u) = f["url"].as_str() else {
+                return false;
+            };
+            if u.is_empty() || is_ios_incompatible_audio(f[mime_key].as_str().unwrap_or(""), u) {
+                return false;
+            }
+            let mt = f[mime_key].as_str().unwrap_or_default().to_ascii_lowercase();
+            let itag = f["itag"].as_u64().unwrap_or(0);
+            mt.starts_with("audio/mp4")
+                || mt.starts_with("audio/mpeg")
+                || mt.starts_with("audio/aac")
+                || matches!(itag, 140 | 139 | 141 | 256 | 258)
+        })
+        .max_by_key(|f| {
+            let mt = f[mime_key].as_str().unwrap_or_default().to_ascii_lowercase();
+            let itag = f["itag"].as_u64().unwrap_or(0);
+            let br = f["bitrate"].as_u64().unwrap_or(0);
+            let aac_bonus = if itag == 140 || mt.contains("mp4a.40.2") {
+                10_000_000
+            } else if itag == 139 || mt.starts_with("audio/mp4") {
+                5_000_000
+            } else {
+                1_000_000
+            };
+            aac_bonus + br
+        });
+    if mp4_or_mpeg.is_some() {
+        return mp4_or_mpeg;
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        formats
+            .iter()
+            .filter(|f| {
+                let Some(u) = f["url"].as_str() else {
+                    return false;
+                };
+                let mt = f[mime_key].as_str().unwrap_or_default().to_ascii_lowercase();
+                !u.is_empty() && is_allowed_audio_mime_for_platform(&mt, u)
+            })
+            .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
+    }
+}
+
 async fn resolve_stream_from_piped(base: &str, vid: &str) -> Option<(String, String, AudioProvider)> {
     let url = format!("{base}/streams/{vid}");
     let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send())
@@ -2699,16 +3168,7 @@ async fn resolve_stream_from_piped(base: &str, vid: &str) -> Option<(String, Str
     }
     let json: serde_json::Value = resp.json().await.ok()?;
     let streams = json["audioStreams"].as_array()?;
-    let audio_url = streams
-        .iter()
-        .find(|s| {
-            s["mimeType"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase()
-                .starts_with("audio/mp4")
-        })
-        .or_else(|| streams.first())
+    let audio_url = pick_best_yt_audio_format(streams, "mimeType")
         .and_then(|s| s["url"].as_str())?
         .to_string();
     if validate_stream_url(&audio_url, WEB_UA).await {
@@ -2733,26 +3193,7 @@ async fn resolve_stream_from_invidious(
     }
     let json: serde_json::Value = resp.json().await.ok()?;
     let formats = json["adaptiveFormats"].as_array()?;
-    let audio_url = formats
-        .iter()
-        .find(|f| {
-            f["type"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase()
-                .starts_with("audio/mp4")
-                && f["url"].as_str().is_some()
-        })
-        .or_else(|| {
-            formats.iter().find(|f| {
-                f["type"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .starts_with("audio/")
-                    && f["url"].as_str().is_some()
-            })
-        })
+    let audio_url = pick_best_yt_audio_format(formats, "type")
         .and_then(|f| f["url"].as_str())?
         .to_string();
     if validate_stream_url(&audio_url, WEB_UA).await {
@@ -2910,7 +3351,7 @@ async fn race_soundcloud_fast(
     ParallelRaceOutcome::Ready(FastResolved {
         sourced: SourcedTrack {
             stream_url: sc.proxy_url,
-            fallback_urls: Vec::new(),
+            fallback_urls: sc.fallback_urls,
             provider: AudioProvider::SoundCloud.as_str().to_string(),
             matched_id: sc.id,
             matched_title: sc.title,
@@ -2941,23 +3382,26 @@ async fn race_jiosaavn_fast(
         }
     };
 
-    // БЕЗ лишнего HEAD-запроса перед стартом: регистрируем сразу топ-1 и топ-2 (sibling fallback для <audio onerror>)
-    let mut registered: Vec<(MatchCandidate, i32, String)> = Vec::new();
+    // Чистый HTTPS m4a/mp4 от JioSaavn отдаём напрямую (минуя 127.0.0.1/stream),
+    // а локальный прокси и sibling-кандидат кладём в fallback_urls на случай сетевой/CORS-ошибки.
+    let mut registered: Vec<(MatchCandidate, i32, String, Vec<String>)> = Vec::new();
     for (cand, sc) in jio_ranked.into_iter().take(2) {
         if let Some(ref raw_url) = cand.direct_url {
-            if let Some(proxy_url) =
-                register_proxy_stream(raw_url.clone(), cand.user_agent.clone()).await
-            {
-                registered.push((cand, sc, proxy_url));
-            }
+            let proxy_opt =
+                register_proxy_stream(raw_url.clone(), cand.user_agent.clone()).await;
+            let (primary, fbs) = select_direct_or_proxy(raw_url.clone(), proxy_opt);
+            registered.push((cand, sc, primary, fbs));
         }
     }
     if registered.is_empty() {
         return ParallelRaceOutcome::Miss("JS", "proxy".to_string());
     }
 
-    let (win, win_score, main_proxy) = registered.remove(0);
-    let fallbacks: Vec<String> = registered.into_iter().map(|(_, _, u)| u).collect();
+    let (win, win_score, main_url, mut fallbacks) = registered.remove(0);
+    for (_, _, sib_primary, sib_fbs) in registered {
+        fallbacks.push(sib_primary);
+        fallbacks.extend(sib_fbs);
+    }
     let raw_url = win.direct_url.clone().unwrap_or_default();
     let dur = win.duration_sec.unwrap_or(expected_duration_sec);
     eprintln!(
@@ -2969,7 +3413,7 @@ async fn race_jiosaavn_fast(
     );
     ParallelRaceOutcome::Ready(FastResolved {
         sourced: SourcedTrack {
-            stream_url: main_proxy,
+            stream_url: main_url,
             fallback_urls: fallbacks,
             provider: AudioProvider::JioSaavn.as_str().to_string(),
             matched_id: win.id,
@@ -4039,6 +4483,25 @@ async fn resolve_pinned_override(
             }
             None
         }
+        AudioProvider::Yandex => {
+            if let Some((ym_direct, _)) = crate::yandex::resolve_direct_audio_url(&ovr.matched_id).await {
+                if validate_stream_url(&ym_direct, WEB_UA).await {
+                    let proxy_opt = register_proxy_stream(ym_direct.clone(), WEB_UA.to_string()).await;
+                    let (primary, fallbacks) = select_direct_or_proxy(ym_direct, proxy_opt);
+                    return Some(SourcedTrack {
+                        stream_url: primary,
+                        fallback_urls: fallbacks,
+                        provider: AudioProvider::Yandex.as_str().to_string(),
+                        matched_id: ovr.matched_id.clone(),
+                        matched_title: title.to_string(),
+                        matched_artist: artist.to_string(),
+                        duration_sec: dur,
+                        score: 999,
+                    });
+                }
+            }
+            None
+        }
         AudioProvider::Cached => None,
     }
 }
@@ -4312,6 +4775,14 @@ pub async fn resolve_override_candidate(
                     .ok_or_else(|| "Не удалось получить аудиопоток SoundCloud".to_string())?;
             (proxy, AudioProvider::SoundCloud, cand.stream_url_hint.clone())
         }
+        AudioProvider::Yandex => {
+            let (ym_direct, _) = crate::yandex::resolve_direct_audio_url(&cand.id)
+                .await
+                .ok_or_else(|| "Не удалось получить прямой аудиопоток Яндекс Музыки".to_string())?;
+            let proxy_opt = register_proxy_stream(ym_direct.clone(), WEB_UA.to_string()).await;
+            let (primary, _) = select_direct_or_proxy(ym_direct.clone(), proxy_opt);
+            (primary, AudioProvider::Yandex, Some(ym_direct))
+        }
         AudioProvider::Cached => {
             let path = cached_audio_path(if clean_id.is_empty() {
                 &cand.id
@@ -4543,33 +5014,33 @@ pub async fn resolve_audio_url(
         if let Some(entry) = disk.get(clean_id).cloned() {
             let age = now_unix_secs().saturating_sub(entry.cached_at_unix);
             if entry.schema_ver == DISK_CACHE_SCHEMA_VER && age < DISK_URL_TTL_SECS {
-                if let Some(proxy_url) =
-                    register_proxy_stream(entry.audio_url.clone(), entry.user_agent.clone()).await
-                {
-                    let sourced = SourcedTrack {
-                        stream_url: proxy_url,
-                        fallback_urls: Vec::new(),
-                        provider: entry.provider.as_str().to_string(),
-                        matched_id: entry.matched_id.clone(),
-                        matched_title: entry.matched_title.clone(),
-                        matched_artist: entry.matched_artist.clone(),
-                        duration_sec: entry.duration_sec,
-                        score: entry.score,
-                    };
-                    eprintln!(
-                        "[AUDIO] resolved in {} ms via {} (disk_cache) | \"{artist} - {title}\" -> id={}",
-                        t_total.elapsed().as_millis(),
-                        sourced.provider,
-                        sourced.matched_id
-                    );
-                    if let Some(ref key) = cache_key {
-                        memory_cache()
-                            .write()
-                            .await
-                            .insert(key.clone(), (sourced.clone(), Instant::now()));
-                    }
-                    return Ok(sourced);
+                let proxy_opt =
+                    register_proxy_stream(entry.audio_url.clone(), entry.user_agent.clone()).await;
+                let (primary_url, fallbacks) =
+                    select_direct_or_proxy(entry.audio_url.clone(), proxy_opt);
+                let sourced = SourcedTrack {
+                    stream_url: primary_url,
+                    fallback_urls: fallbacks,
+                    provider: entry.provider.as_str().to_string(),
+                    matched_id: entry.matched_id.clone(),
+                    matched_title: entry.matched_title.clone(),
+                    matched_artist: entry.matched_artist.clone(),
+                    duration_sec: entry.duration_sec,
+                    score: entry.score,
+                };
+                eprintln!(
+                    "[AUDIO] resolved in {} ms via {} (disk_cache) | \"{artist} - {title}\" -> id={}",
+                    t_total.elapsed().as_millis(),
+                    sourced.provider,
+                    sourced.matched_id
+                );
+                if let Some(ref key) = cache_key {
+                    memory_cache()
+                        .write()
+                        .await
+                        .insert(key.clone(), (sourced.clone(), Instant::now()));
                 }
+                return Ok(sourced);
             } else if entry.schema_ver >= 2
                 && matches!(
                     entry.provider,
@@ -4637,6 +5108,39 @@ pub async fn resolve_audio_url(
     eprintln!(
         "[AUDIO] start track_id=\"{clean_id}\" | \"{artist} - {title}\" ({duration_ms}ms)"
     );
+
+    // 2.5. В режиме ActiveProvider::Yandex для треков `ym:` сначала пробуем прямой аудиопоток Яндекса
+    // (чистый HTTPS MP3/AAC напрямую, минуя прокси), при неудаче — мгновенно идём во внешний резолвер.
+    if clean_id.starts_with("ym:") {
+        if let Some((ym_direct_url, _mime)) = crate::yandex::resolve_direct_audio_url(clean_id).await {
+            if validate_stream_url(&ym_direct_url, WEB_UA).await {
+                let proxy_opt =
+                    register_proxy_stream(ym_direct_url.clone(), WEB_UA.to_string()).await;
+                let (primary_url, fallbacks) = select_direct_or_proxy(ym_direct_url, proxy_opt);
+                let sourced = SourcedTrack {
+                    stream_url: primary_url,
+                    fallback_urls: fallbacks,
+                    provider: AudioProvider::Yandex.as_str().to_string(),
+                    matched_id: clean_id.to_string(),
+                    matched_title: title.to_string(),
+                    matched_artist: artist.to_string(),
+                    duration_sec: expected_duration_sec,
+                    score: 1000,
+                };
+                eprintln!(
+                    "[AUDIO] resolved in {} ms via Yandex Direct | \"{artist} - {title}\" -> id={clean_id}",
+                    t_total.elapsed().as_millis()
+                );
+                if let Some(ref key) = cache_key {
+                    memory_cache()
+                        .write()
+                        .await
+                        .insert(key.clone(), (sourced.clone(), Instant::now()));
+                }
+                return Ok(sourced);
+            }
+        }
+    }
 
     // ------------------------------------------------------------------------
     // 3-СТОРОННЯЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn vs SoundCloud vs YouTube InnerTube
@@ -4820,6 +5324,26 @@ pub async fn resolve_audio_url(
     ))
 }
 
+/// Тихий фоновый предпоиск и кэширование трека (TTL 45 минут) + прогрев первых `64 KB`
+/// для локального прокси, чтобы последующий клик / скип стартовал за 0 мс.
+pub async fn pre_resolve_track(
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration_ms: u64,
+) -> Option<SourcedTrack> {
+    let sourced = resolve_audio_url(track_id, artist, title, duration_ms)
+        .await
+        .ok()?;
+    if sourced.stream_url.contains("127.0.0.1") {
+        let u = sourced.stream_url.clone();
+        tokio::spawn(async move {
+            warm_proxy_head(&u).await;
+        });
+    }
+    Some(sourced)
+}
+
 /// Автоматический ретрай и переключение на следующий источник/кандидат после ошибки HTML5 код 2 / 4:
 /// 1. Инвалидирует все кэши (память, match_cache.json, повреждённый локальный .m4a) для `track_id`.
 /// 2. Проходит цепочку `JioSaavn` -> `YouTube InnerTube` -> `SoundCloud` -> `yt-dlp / Piped / Invidious`,
@@ -4908,27 +5432,26 @@ pub async fn resolve_audio_url_retry(
                 }
                 if let Some(raw_url) = cand.direct_url {
                     if validate_stream_url(&raw_url, &cand.user_agent).await {
-                        if let Some(proxy_url) =
-                            register_proxy_stream(raw_url, cand.user_agent).await
-                        {
-                            let sourced = SourcedTrack {
-                                stream_url: proxy_url,
-                                fallback_urls: Vec::new(),
-                                provider: AudioProvider::JioSaavn.as_str().to_string(),
-                                matched_id: cand.id,
-                                matched_title: cand.title,
-                                matched_artist: cand.artist_or_channel,
-                                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                                score: sc,
-                            };
-                            if !clean_id.is_empty() {
-                                memory_cache().write().await.insert(
-                                    format!("track_id:{clean_id}"),
-                                    (sourced.clone(), Instant::now()),
-                                );
-                            }
-                            return Ok(sourced);
+                        let proxy_opt =
+                            register_proxy_stream(raw_url.clone(), cand.user_agent).await;
+                        let (primary_url, fallbacks) = select_direct_or_proxy(raw_url, proxy_opt);
+                        let sourced = SourcedTrack {
+                            stream_url: primary_url,
+                            fallback_urls: fallbacks,
+                            provider: AudioProvider::JioSaavn.as_str().to_string(),
+                            matched_id: cand.id,
+                            matched_title: cand.title,
+                            matched_artist: cand.artist_or_channel,
+                            duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                            score: sc,
+                        };
+                        if !clean_id.is_empty() {
+                            memory_cache().write().await.insert(
+                                format!("track_id:{}", provider_track_key(clean_id)),
+                                (sourced.clone(), Instant::now()),
+                            );
                         }
+                        return Ok(sourced);
                     }
                 }
             }
@@ -4997,7 +5520,7 @@ pub async fn resolve_audio_url_retry(
             if !is_excluded_id(&sc.id) {
                 let sourced = SourcedTrack {
                     stream_url: sc.proxy_url,
-                    fallback_urls: Vec::new(),
+                    fallback_urls: sc.fallback_urls,
                     provider: AudioProvider::SoundCloud.as_str().to_string(),
                     matched_id: sc.id,
                     matched_title: sc.title,

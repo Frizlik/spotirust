@@ -378,6 +378,7 @@ pub fn ArtistView() -> Element {
                                     let tr_like = item.track.clone();
                                     let tr_menu = item.track.clone();
                                     let tr_ctx = item.track.clone();
+                                    let tr_hover = item.track.clone();
                                     let dur_label = if item.track.duration_ms > 0 {
                                         item.track.duration_str()
                                     } else {
@@ -392,6 +393,7 @@ pub fn ArtistView() -> Element {
                                         div {
                                             key: "art-top-{item.track.id}-{i}",
                                             class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                            onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
                                                 state.play_list_at(
                                                     all_top_row.clone(),

@@ -205,6 +205,7 @@ fn App() -> Element {
         current_idx: use_signal(|| Option::<usize>::None),
         play_gen: use_signal(|| 0u64),
         is_playing: use_signal(|| false),
+        is_loading_track: use_signal(|| false),
         autoplay_wave: use_signal(move || cfg_wave),
         shuffle_enabled: use_signal(|| false),
         original_queue: use_signal(Vec::<Track>::new),
@@ -260,9 +261,11 @@ fn App() -> Element {
         toast_gen: use_signal(|| 0u64),
         resolve_task: use_signal(|| Option::<Task>::None),
         preload_task: use_signal(|| Option::<Task>::None),
+        hover_preload_task: use_signal(|| Option::<Task>::None),
         metadata_task: use_signal(|| Option::<Task>::None),
         sync_task: use_signal(|| Option::<Task>::None),
         next_preloaded_badge: use_signal(String::new),
+        preloaded_next_track_id: use_signal(String::new),
         audio_retry_count: use_signal(|| 0u8),
         audio_failed_providers: use_signal(Vec::<String>::new),
         audio_failed_ids: use_signal(Vec::<String>::new),
@@ -367,6 +370,11 @@ window.__spDeck = window.__spDeck || (function() {
     let lastNativeSyncMs = 0;
     let lyricsOffsetSec = 0;
     let pendingSeekSec = null;
+    let preloadedTrackId = '';
+    let perfStartMs = 0;
+    let perfResolveMs = 0;
+    let perfFirstByteMs = null;
+    let perfReported = false;
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -624,7 +632,6 @@ window.__spDeck = window.__spDeck || (function() {
         if (window.__spMiniSwipeBound) return;
         window.__spMiniSwipeBound = true;
         let activeMini = null;
-        let trackEl = null;
         let startX = 0;
         let startY = 0;
         let lastDx = 0;
@@ -637,9 +644,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (!target || !target.closest) return;
             const mini = target.closest('.mobile-mini-player');
             if (!mini) return;
-            if (target.closest('button, [data-no-swipe]')) return;
             activeMini = mini;
-            trackEl = mini.querySelector('.mob-mini-swipe-track');
             startX = e.touches[0].clientX;
             startY = e.touches[0].clientY;
             lastDx = 0;
@@ -658,24 +663,22 @@ window.__spDeck = window.__spDeck || (function() {
             e.preventDefault();
             lastDx = dx;
             if (Math.abs(dx) > 15) swiped15 = true;
-            if (trackEl) {
-                const shift = Math.max(-180, Math.min(180, dx));
-                trackEl.style.transition = 'none';
-                trackEl.style.transform = 'translateX(' + shift + 'px)';
-                trackEl.style.opacity = String(Math.max(0.25, 1 - Math.abs(shift) / 180));
-            }
+            const width = activeMini.offsetWidth || 320;
+            const shift = Math.max(-width, Math.min(width, dx));
+            activeMini.style.transition = 'none';
+            activeMini.style.transform = 'translateX(' + shift + 'px)';
+            activeMini.style.opacity = String(Math.max(0.2, 1 - Math.abs(shift) / (width * 1.15)));
         }, { passive: false });
 
         const finishSwipe = (isEnd) => {
             if (!activeMini) return;
-            const el = trackEl;
+            const el = activeMini;
             const dx = lastDx;
             const lockedX = axis === 'x';
             if (swiped15) {
-                window.__spMiniSwipeSuppressClickUntil = Date.now() + 480;
+                window.__spMiniSwipeSuppressClickUntil = Date.now() + 520;
             }
             activeMini = null;
-            trackEl = null;
             axis = null;
             lastDx = 0;
             swiped15 = false;
@@ -683,33 +686,29 @@ window.__spDeck = window.__spDeck || (function() {
             if (isEnd && lockedX && Math.abs(dx) > 50) {
                 const outDir = dx < 0 ? -1 : 1;
                 window.__spHaptic?.('light');
-                if (el) {
-                    el.style.transition = 'transform 0.15s ease-out, opacity 0.15s ease-out';
-                    el.style.transform = 'translateX(' + (outDir * 100) + '%)';
-                    el.style.opacity = '0';
-                }
+                el.style.transition = 'transform 0.16s ease-out, opacity 0.16s ease-out';
+                el.style.transform = 'translateX(' + (outDir * 110) + '%)';
+                el.style.opacity = '0';
                 setTimeout(() => {
                     const btn = document.getElementById(dx < -50 ? 'sp-ms-next' : 'sp-ms-prev');
                     if (btn) btn.click();
-                    const fresh = document.querySelector('.mobile-mini-player .mob-mini-swipe-track') || el;
+                    const fresh = document.querySelector('.mobile-mini-player') || el;
                     if (fresh) {
                         fresh.style.transition = 'none';
-                        fresh.style.transform = 'translateX(' + (-outDir * 100) + '%)';
+                        fresh.style.transform = 'translateX(' + (-outDir * 110) + '%)';
                         fresh.style.opacity = '0';
                         void fresh.offsetWidth;
-                        fresh.style.transition = 'transform 0.22s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.2s ease-out';
+                        fresh.style.transition = 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease-out';
                         fresh.style.transform = 'translateX(0px)';
                         fresh.style.opacity = '1';
                     }
-                }, 150);
+                }, 160);
                 return;
             }
 
-            if (el) {
-                el.style.transition = 'transform 0.2s ease-out, opacity 0.2s ease-out';
-                el.style.transform = 'translateX(0px)';
-                el.style.opacity = '1';
-            }
+            el.style.transition = 'transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease-out';
+            el.style.transform = 'translateX(0px)';
+            el.style.opacity = '1';
         };
 
         document.addEventListener('touchend', () => finishSwipe(true), { passive: true });
@@ -720,7 +719,6 @@ window.__spDeck = window.__spDeck || (function() {
             const target = e.target;
             if (!target || !target.closest) return;
             if (!target.closest('.mobile-mini-player')) return;
-            if (target.closest('button, [data-no-swipe]')) return;
             e.stopPropagation();
             e.preventDefault();
         }, true);
@@ -1305,16 +1303,16 @@ window.__spDeck = window.__spDeck || (function() {
             const p = pendingPreload;
             pendingPreload = null;
             if (p.reqId == null || Number(p.reqId) === currentReqId) {
-                loadPreloadIntoInactiveDeck(p.sourced, p.reqId);
+                loadPreloadIntoInactiveDeck(p.sourced, p.reqId, p.trackId);
             }
         }
     }
 
-    function loadPreloadIntoInactiveDeck(sourced, reqId) {
+    function loadPreloadIntoInactiveDeck(sourced, reqId, trackId) {
         if (reqId != null && Number(reqId) !== currentReqId) return;
         if (!sourced || !sourced.streamUrl) return;
         if (fading) {
-            pendingPreload = { sourced, reqId };
+            pendingPreload = { sourced, reqId, trackId: trackId || '' };
             return;
         }
         clearOldDeckResetTimer();
@@ -1324,9 +1322,11 @@ window.__spDeck = window.__spDeck || (function() {
         resetAudioDeck(othIdx);
         deckFallbacks[othIdx] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
         setDeckGain(othIdx, 0, true);
+        oth.preload = 'auto';
         oth.src = sourced.streamUrl;
         oth.load();
         applyRateToElement(oth);
+        preloadedTrackId = trackId || '';
         nextAudioReady = true;
     }
 
@@ -1502,6 +1502,9 @@ window.__spDeck = window.__spDeck || (function() {
             }
             el.addEventListener('loadedmetadata', () => {
                 if (idx !== activeDeck) return;
+                if (perfFirstByteMs === null && perfStartMs > 0) {
+                    perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
+                }
                 if (pendingSeekSec != null && isFinite(pendingSeekSec) && isFinite(el.duration) && el.duration > 0) {
                     const target = Math.min(Math.max(0, el.duration - 0.1), Math.max(0, pendingSeekSec));
                     pendingSeekSec = null;
@@ -1509,6 +1512,12 @@ window.__spDeck = window.__spDeck || (function() {
                 }
                 syncMediaSessionPosition(true);
                 pushNativeMediaSync(true);
+            });
+            el.addEventListener('loadeddata', () => {
+                if (idx !== activeDeck) return;
+                if (perfFirstByteMs === null && perfStartMs > 0) {
+                    perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
+                }
             });
             el.addEventListener('seeked', () => {
                 if (idx !== activeDeck) return;
@@ -1551,6 +1560,18 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true);
                 pushNativeMediaSync(true);
                 triggerState(true);
+                if (!perfReported && perfStartMs > 0) {
+                    perfReported = true;
+                    const playingMs = Math.max(0, Math.round(performance.now() - perfStartMs));
+                    const fbMs = perfFirstByteMs != null ? perfFirstByteMs : playingMs;
+                    const line = '[Perf] resolve: ' + perfResolveMs + 'ms | first_byte: ' + fbMs + 'ms | playing: ' + playingMs + 'ms';
+                    try { console.log(line); } catch (_) {}
+                    const pinp = document.getElementById('sp-perf-log');
+                    if (pinp) {
+                        pinp.value = line;
+                        pinp.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                }
                 // Переприменяем команды и статус через 150 мс и 300 мс поверх WKWebView AVPlayer
                 [150, 300].forEach((ms) => {
                     setTimeout(() => {
@@ -1674,6 +1695,11 @@ window.__spDeck = window.__spDeck || (function() {
             const id = Number(reqId) || (currentReqId + 1);
             if (id < currentReqId) return;
             currentReqId = id;
+            perfStartMs = performance.now();
+            perfResolveMs = 0;
+            perfFirstByteMs = null;
+            perfReported = false;
+            preloadedTrackId = '';
             shouldBePlaying = false;
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
@@ -1692,14 +1718,67 @@ window.__spDeck = window.__spDeck || (function() {
             resetAudioDeck(1, IS_IOS);
             resetProgressUi();
         },
-        playUrl(url, gen) {
-            this.playNow({ streamUrl: url, fallbackUrls: [] }, gen);
+        swapPreloadedNow(reqId, trackId) {
+            ensureAudioListeners();
+            const id = Number(reqId) || (currentReqId + 1);
+            if (!nextAudioReady) return false;
+            if (trackId && preloadedTrackId && trackId !== preloadedTrackId) return false;
+            const oldIdx = activeDeck;
+            const nxtIdx = 1 - activeDeck;
+            const nxt = getAudio(nxtIdx);
+            const nxtSrc = nxt ? (nxt.getAttribute('src') || '') : '';
+            if (!nxt || !nxtSrc || nxtSrc.startsWith('data:audio/wav')) return false;
+
+            currentReqId = id;
+            perfStartMs = performance.now();
+            perfResolveMs = 0;
+            perfFirstByteMs = nxt.readyState >= 2 ? 0 : null;
+            perfReported = false;
+            preloadedTrackId = '';
+            clearFade();
+            clearOldDeckResetTimer();
+            pendingPreload = null;
+            stopTransitionMonitor();
+            nextAudioReady = false;
+            resetProgressUi();
+
+            const old = getAudio(oldIdx);
+            deckFallbacks[oldIdx] = [];
+            setDeckGain(oldIdx, 0, true);
+            if (old) {
+                try {
+                    old.pause();
+                    old.currentTime = 0;
+                    old.removeAttribute('src');
+                    old.load();
+                } catch (_) {}
+            }
+
+            activeDeck = nxtIdx;
+            initAudioGraphOnce();
+            resumeAnalyser();
+            applyRateToElement(nxt);
+            setDeckGain(activeDeck, masterVol / 100, true);
+            lastActiveLyricIdx = -1;
+            listenTrackEpoch++;
+            preloadAskedEpoch = -1;
+            shouldBePlaying = true;
+            safePlay(nxt);
+            return true;
         },
-        playNow(sourced, reqId, resumeSec) {
+        playUrl(url, gen) {
+            this.playNow({ streamUrl: url, fallbackUrls: [] }, gen, 0, 0);
+        },
+        playNow(sourced, reqId, resumeSec, resolveMs) {
             ensureAudioListeners();
             const id = reqId != null ? Number(reqId) : (currentReqId + 1);
             if (reqId != null && id !== currentReqId && id < currentReqId) return;
             currentReqId = id;
+            if (perfStartMs <= 0) perfStartMs = performance.now();
+            perfResolveMs = resolveMs != null ? Math.max(0, Math.round(Number(resolveMs) || 0)) : Math.max(0, Math.round(performance.now() - perfStartMs));
+            perfFirstByteMs = null;
+            perfReported = false;
+            preloadedTrackId = '';
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
@@ -1754,9 +1833,9 @@ window.__spDeck = window.__spDeck || (function() {
             shouldBePlaying = true;
             safePlay(cur);
         },
-        preloadNext(sourced, reqId) {
+        preloadNext(sourced, reqId, trackId) {
             ensureAudioListeners();
-            loadPreloadIntoInactiveDeck(sourced, reqId);
+            loadPreloadIntoInactiveDeck(sourced, reqId, trackId);
         },
         play() {
             ensureAudioListeners();
@@ -3063,7 +3142,9 @@ if (!window.__spEscFsBound) {
                 style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
                     let mut p = state.is_playing;
+                    let mut l = state.is_loading_track;
                     p.set(true);
+                    l.set(false);
                 }
             }
             button {
@@ -3072,6 +3153,16 @@ if (!window.__spEscFsBound) {
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(false);
+                }
+            }
+            input {
+                id: "sp-perf-log",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let line = ev.value();
+                    if !line.trim().is_empty() {
+                        eprintln!("{line}");
+                    }
                 }
             }
             input {
@@ -3278,9 +3369,11 @@ if (!window.__spEscFsBound) {
                 style: "{HIDDEN_ENGINE_STYLE}",
                 oninput: move |ev| {
                     let mut p = state.is_playing;
+                    let mut l = state.is_loading_track;
                     let mut e = state.is_err;
                     let mut s = state.status;
                     p.set(false);
+                    l.set(false);
                     e.set(true);
                     let msg = ev.value();
                     s.set(if msg.trim().is_empty() {

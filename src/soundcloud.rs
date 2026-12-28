@@ -220,11 +220,26 @@ fn parse_sc_item(item: &serde_json::Value) -> Option<ScTrack> {
 
     let (transcode_url, is_progressive, preset) =
         if let Some(transcodings) = item["media"]["transcodings"].as_array() {
+            let is_ios_safe_tc = |tc: &serde_json::Value| -> bool {
+                let mt = tc["format"]["mime_type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let pre = tc["preset"].as_str().unwrap_or_default().to_ascii_lowercase();
+                if mt.contains("ogg") || mt.contains("opus") || mt.contains("webm") || pre.contains("opus") {
+                    return false;
+                }
+                mt.starts_with("audio/mpeg")
+                    || mt.starts_with("audio/mp4")
+                    || mt.starts_with("audio/aac")
+                    || mt.is_empty()
+            };
             let chosen = transcodings
                 .iter()
                 .find(|tc| {
                     tc["format"]["protocol"].as_str() == Some("progressive")
                         && tc["snipped"].as_bool() != Some(true)
+                        && is_ios_safe_tc(tc)
                 })
                 .or_else(|| {
                     transcodings.iter().find(|tc| {
@@ -232,6 +247,7 @@ fn parse_sc_item(item: &serde_json::Value) -> Option<ScTrack> {
                             && tc["format"]["mime_type"]
                                 .as_str()
                                 .unwrap_or_default()
+                                .to_ascii_lowercase()
                                 .starts_with("audio/mp4")
                             && tc["snipped"].as_bool() != Some(true)
                     })
@@ -239,8 +255,26 @@ fn parse_sc_item(item: &serde_json::Value) -> Option<ScTrack> {
                 .or_else(|| {
                     transcodings.iter().find(|tc| {
                         tc["format"]["protocol"].as_str() == Some("hls")
+                            && tc["format"]["mime_type"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .starts_with("audio/mpeg")
                             && tc["snipped"].as_bool() != Some(true)
                     })
+                })
+                .or_else(|| {
+                    #[cfg(target_os = "ios")]
+                    {
+                        None
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    {
+                        transcodings.iter().find(|tc| {
+                            tc["format"]["protocol"].as_str() == Some("hls")
+                                && tc["snipped"].as_bool() != Some(true)
+                        })
+                    }
                 });
             if let Some(tc) = chosen {
                 let u = tc["url"].as_str().map(ToString::to_string);
@@ -631,9 +665,11 @@ async fn resolve_transcoding_media_url(tc_url: &str, ta: &str, cid: &str) -> Res
         .ok_or(404u16)
 }
 
-/// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows)
-/// с короткой диагностикой ошибки.
-pub async fn resolve_track_proxy_url_with_status(track: &ScTrack) -> Result<String, String> {
+/// Получает готовый основной URL + резервные fallback URL для `ScTrack`.
+/// Для чистых progressive MP3 возвращает прямой HTTPS URL (минуя `127.0.0.1/stream`), с прокси в fallback.
+pub async fn resolve_track_stream_urls_with_status(
+    track: &ScTrack,
+) -> Result<(String, Vec<String>), String> {
     let mut last_err = if track.transcode_url.is_none() {
         "drm".to_string()
     } else {
@@ -659,18 +695,16 @@ pub async fn resolve_track_proxy_url_with_status(track: &ScTrack) -> Result<Stri
                 Ok(media_url) => {
                     if track.is_progressive {
                         if audio_source::validate_stream_url(&media_url, WEB_UA).await {
-                            if let Some(proxy_url) =
-                                audio_source::register_proxy_stream(media_url, WEB_UA.to_string()).await
-                            {
-                                return Ok(proxy_url);
-                            }
+                            let proxy_opt =
+                                audio_source::register_proxy_stream(media_url.clone(), WEB_UA.to_string()).await;
+                            return Ok(audio_source::select_direct_or_proxy(media_url, proxy_opt));
                         }
                         last_err = "403".to_string();
                     } else if let Some((stitched, ct)) = download_hls_stream(&media_url).await {
                         if let Some(proxy_url) =
                             audio_source::register_buffered_stream(stitched, ct).await
                         {
-                            return Ok(proxy_url);
+                            return Ok((proxy_url, Vec::new()));
                         }
                         last_err = "proxy".to_string();
                     } else {
@@ -696,16 +730,24 @@ pub async fn resolve_track_proxy_url_with_status(track: &ScTrack) -> Result<Stri
         if direct_url.contains(".m3u8") {
             if let Some((stitched, ct)) = download_hls_stream(&direct_url).await {
                 if let Some(proxy) = audio_source::register_buffered_stream(stitched, ct).await {
-                    return Ok(proxy);
+                    return Ok((proxy, Vec::new()));
                 }
             }
-        } else if let Some(proxy_url) =
-            audio_source::register_proxy_stream(direct_url, WEB_UA.to_string()).await
-        {
-            return Ok(proxy_url);
+        } else {
+            let proxy_opt =
+                audio_source::register_proxy_stream(direct_url.clone(), WEB_UA.to_string()).await;
+            return Ok(audio_source::select_direct_or_proxy(direct_url, proxy_opt));
         }
     }
     Err(last_err)
+}
+
+/// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows)
+/// с короткой диагностикой ошибки.
+pub async fn resolve_track_proxy_url_with_status(track: &ScTrack) -> Result<String, String> {
+    resolve_track_stream_urls_with_status(track)
+        .await
+        .map(|(primary, _)| primary)
 }
 
 /// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows).

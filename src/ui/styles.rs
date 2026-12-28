@@ -197,6 +197,7 @@ input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-ca
 .shell.lyrics-fs .right-col,
 .shell.lyrics-fs .player-bar,
 .shell.lyrics-fs .mobile-nav,
+.shell.lyrics-fs .mob-mini-shell,
 .shell.lyrics-fs .mobile-mini-player,
 .shell.lyrics-fs .mob-back-fab { display: none !important; }
 .shell.lyrics-fs .workspace { padding: 0; gap: 0; }
@@ -262,6 +263,11 @@ input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-ca
 .skel-line.short { width: 34%; height: 11px; }
 
 .sheet-grabber { display: none; width: 38px; height: 4px; border-radius: 9999px; background: rgba(255, 255, 255, 0.3); margin: 0 auto 10px; flex-shrink: 0; }
+@keyframes spSpin { to { transform: rotate(360deg); } }
+.sp-btn-spinner { display: inline-block; width: 16px; height: 16px; border-radius: 9999px; border: 2px solid transparent; animation: spSpin 0.72s linear infinite; }
+.sp-btn-spinner.light { border-color: rgba(255, 255, 255, 0.25); border-top-color: #ffffff; width: 18px; height: 18px; }
+.sp-btn-spinner.dark { border-color: rgba(0, 0, 0, 0.22); border-top-color: #000000; width: 16px; height: 16px; }
+.sp-btn-spinner.dark.lg { width: 24px; height: 24px; border-width: 2.5px; }
 
 /* === CLICK-OUTSIDE BACKDROP FOR POPOVERS & MENUS === */
 .menu-backdrop { position: fixed; inset: 0; z-index: 190; background: transparent; }
@@ -902,7 +908,8 @@ body.dynamic-theme .home-grad,
 .mob-back-fab { display: none; }
 .mob-profile-backdrop { display: none; }
 .mob-profile-sheet { display: none; }
-.mobile-mini-player { display: none; height: 58px; border-radius: 10px; padding: 0 6px 2px 8px; align-items: center; gap: 6px; overflow: hidden; cursor: pointer; flex-shrink: 0; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58); touch-action: pan-y; user-select: none; -webkit-user-select: none; transition: background 0.5s ease; }
+.mob-mini-shell { display: none; width: 100%; overflow: hidden; touch-action: pan-y; pointer-events: none; }
+.mobile-mini-player { display: none; position: relative; width: 100%; height: 58px; border-radius: 10px; padding: 0 6px 2px 8px; align-items: center; gap: 6px; overflow: hidden; cursor: pointer; flex-shrink: 0; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58); touch-action: pan-y; user-select: none; -webkit-user-select: none; transition: background 0.5s ease; will-change: transform, opacity; pointer-events: auto; }
 .mob-mini-viewport { flex: 1; min-width: 0; overflow: hidden; display: flex; align-items: center; }
 .mob-mini-swipe-track { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; will-change: transform, opacity; }
 .mob-mini-actions { display: flex; align-items: center; gap: 0; flex-shrink: 0; position: relative; z-index: 2; }
@@ -1004,8 +1011,9 @@ body.dynamic-theme .home-grad,
   .card-name { font-size: 13px; margin-top: 8px; }
   .card-sub { font-size: 12px; margin-top: 2px; }
 
-  /* Плавающий мини-плеер и фиксированный Bottom Tab Bar с safe-area */
-  .mobile-mini-player { display: flex; position: fixed; left: 8px; right: 8px; bottom: calc(58px + env(safe-area-inset-bottom) + 6px); z-index: 120; }
+  /* Плавающий мини-плеер (вся карточка свайпается внутри .mob-mini-shell без горизонтального скролла экрана) */
+  .mob-mini-shell { display: block; position: fixed; left: 0; right: 0; width: 100%; padding: 0 8px; bottom: calc(58px + env(safe-area-inset-bottom) + 6px); z-index: 120; overflow: hidden; touch-action: pan-y; }
+  .mobile-mini-player { display: flex; }
   .mobile-nav { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 115; height: calc(58px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); }
   .sp-toast { bottom: calc(128px + env(safe-area-inset-bottom)); max-width: calc(100vw - 24px); font-size: 12px; padding: 9px 14px; }
   .dsp-popover { right: 12px; left: 12px; width: auto; bottom: calc(128px + env(safe-area-inset-bottom)); }

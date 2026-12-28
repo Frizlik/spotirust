@@ -237,6 +237,7 @@ pub struct AppState {
     pub current_idx: Signal<Option<usize>>,
     pub play_gen: Signal<u64>,
     pub is_playing: Signal<bool>,
+    pub is_loading_track: Signal<bool>,
     pub autoplay_wave: Signal<bool>,
     pub shuffle_enabled: Signal<bool>,
     pub original_queue: Signal<Vec<Track>>,
@@ -298,9 +299,11 @@ pub struct AppState {
     pub toast_gen: Signal<u64>,
     pub resolve_task: Signal<Option<Task>>,
     pub preload_task: Signal<Option<Task>>,
+    pub hover_preload_task: Signal<Option<Task>>,
     pub metadata_task: Signal<Option<Task>>,
     pub sync_task: Signal<Option<Task>>,
     pub next_preloaded_badge: Signal<String>,
+    pub preloaded_next_track_id: Signal<String>,
     pub audio_retry_count: Signal<u8>,
     pub audio_failed_providers: Signal<Vec<String>>,
     pub audio_failed_ids: Signal<Vec<String>>,
@@ -620,7 +623,45 @@ impl AppState {
     pub fn cancel_playback_tasks(&self) {
         Self::cancel_task_slot(self.resolve_task);
         Self::cancel_task_slot(self.preload_task);
+        Self::cancel_task_slot(self.hover_preload_task);
         Self::cancel_task_slot(self.metadata_task);
+    }
+
+    /// Тихий десктопный pre-resolve по `onmouseenter` (debounce 150 мс) — греет кэш (TTL 45 мин)
+    /// и первые 64 KB прокси, чтобы клик по строке стартовал мгновенно.
+    pub fn schedule_hover_preresolve(&self, track: Track) {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            if track.id.trim().is_empty() {
+                return;
+            }
+            if self
+                .current_track
+                .read()
+                .as_ref()
+                .map(|c| c.id == track.id)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            Self::cancel_task_slot(self.hover_preload_task);
+            let mut slot = self.hover_preload_task;
+            let task = spawn_forever(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let _ = audio_source::pre_resolve_track(
+                    &track.id,
+                    &track.artist,
+                    &track.title,
+                    track.duration_ms,
+                )
+                .await;
+            });
+            slot.set(task);
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = track;
+        }
     }
 
     /// Положить в очередь весь список целиком и запустить воспроизведение с точного `idx`
@@ -714,7 +755,8 @@ impl AppState {
         );
     }
 
-    /// Перезагрузить следующий трек (`current_idx + 1`) на вторую деку (с отменой предыдущей задачи)
+    /// Предпоиск и предзагрузка следующих 2 треков в очереди (`idx + 1` в неактивную деку `preload="auto"`,
+    /// `idx + 2` — в кэш 45 мин + первые 64 KB прокси), чтобы скип/свайп стартовал за 0 мс.
     pub fn preload_upcoming_track(&self) {
         Self::cancel_task_slot(self.preload_task);
         let cur_opt = { *self.current_idx.read() };
@@ -722,14 +764,32 @@ impl AppState {
             return;
         };
         let gen = { *self.play_gen.read() };
-        let next_tr = { self.queue.read().get(idx + 1).cloned() };
+        let (next_tr, next_tr_2) = {
+            let q = self.queue.read();
+            (q.get(idx + 1).cloned(), q.get(idx + 2).cloned())
+        };
         let play_gen = self.play_gen;
         let mut next_badge_sig = self.next_preloaded_badge;
+        let mut preloaded_id_sig = self.preloaded_next_track_id;
         let mut preload_slot = self.preload_task;
+        preloaded_id_sig.set(String::new());
 
         if let Some(tr) = next_tr {
             let task = spawn_forever(async move {
-                if let Ok(next_sourced) = audio_source::resolve_audio_url(
+                // Параллельно в фоне сразу прогреваем трек `idx + 2` в кэше (45 мин TTL)
+                if let Some(tr2) = next_tr_2 {
+                    tokio::spawn(async move {
+                        let _ = audio_source::pre_resolve_track(
+                            &tr2.id,
+                            &tr2.artist,
+                            &tr2.title,
+                            tr2.duration_ms,
+                        )
+                        .await;
+                    });
+                }
+
+                if let Some(next_sourced) = audio_source::pre_resolve_track(
                     &tr.id,
                     &tr.artist,
                     &tr.title,
@@ -743,9 +803,13 @@ impl AppState {
                     let badge =
                         audio_source::AudioProvider::badge_label_from_str(&next_sourced.provider);
                     next_badge_sig.set(badge.to_string());
-                    if let Ok(njson) = serde_json::to_string(&next_sourced) {
+                    preloaded_id_sig.set(tr.id.clone());
+                    if let (Ok(njson), Ok(tid_json)) = (
+                        serde_json::to_string(&next_sourced),
+                        serde_json::to_string(&tr.id),
+                    ) {
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.preloadNext({njson}, {gen})"
+                            "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
                         ));
                     }
                 }
@@ -779,9 +843,21 @@ impl AppState {
                         let Some(first_more) = unique_more.first().cloned() else {
                             return;
                         };
+                        let second_more = unique_more.get(1).cloned();
                         q.extend(unique_more);
                         queue_sig.set(q);
-                        if let Ok(next_sourced) = audio_source::resolve_audio_url(
+                        if let Some(tr2) = second_more {
+                            tokio::spawn(async move {
+                                let _ = audio_source::pre_resolve_track(
+                                    &tr2.id,
+                                    &tr2.artist,
+                                    &tr2.title,
+                                    tr2.duration_ms,
+                                )
+                                .await;
+                            });
+                        }
+                        if let Some(next_sourced) = audio_source::pre_resolve_track(
                             &first_more.id,
                             &first_more.artist,
                             &first_more.title,
@@ -796,9 +872,13 @@ impl AppState {
                                 &next_sourced.provider,
                             );
                             next_badge_sig.set(badge.to_string());
-                            if let Ok(njson) = serde_json::to_string(&next_sourced) {
+                            preloaded_id_sig.set(first_more.id.clone());
+                            if let (Ok(njson), Ok(tid_json)) = (
+                                serde_json::to_string(&next_sourced),
+                                serde_json::to_string(&first_more.id),
+                            ) {
                                 let _ = document::eval(&format!(
-                                    "window.__spDeck?.preloadNext({njson}, {gen})"
+                                    "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
                                 ));
                             }
                         }
@@ -1960,6 +2040,8 @@ impl AppState {
         let mut token = self.token;
         let mut user_name = self.user_name;
         let mut is_playing = self.is_playing;
+        let mut is_loading_track = self.is_loading_track;
+        let mut preloaded_next_track_id = self.preloaded_next_track_id;
         let mut current_track = self.current_track;
         let mut current_idx = self.current_idx;
         let mut shuffle_enabled = self.shuffle_enabled;
@@ -2024,6 +2106,8 @@ impl AppState {
         token.set(None);
         user_name.set(None);
         is_playing.set(false);
+        is_loading_track.set(false);
+        preloaded_next_track_id.set(String::new());
         current_track.set(None);
         current_idx.set(None);
         shuffle_enabled.set(false);
@@ -2518,6 +2602,7 @@ impl AppState {
         let mut current_audio_source = self.current_audio_source;
         let mut current_audio_badge = self.current_audio_badge;
         let mut next_preloaded_badge = self.next_preloaded_badge;
+        let mut preloaded_next_track_id = self.preloaded_next_track_id;
         let mut audio_retry_count = self.audio_retry_count;
         let mut audio_failed_providers = self.audio_failed_providers;
         let mut audio_failed_ids = self.audio_failed_ids;
@@ -2527,6 +2612,7 @@ impl AppState {
         let mut recent_tracks = self.recent_tracks;
         let mut play_gen = self.play_gen;
         let mut is_playing = self.is_playing;
+        let mut is_loading_track = self.is_loading_track;
         let mut is_err = self.is_err;
         let mut status = self.status;
         let mut resolve_slot = self.resolve_task;
@@ -2541,17 +2627,24 @@ impl AppState {
             return;
         };
 
+        // Проверяем: если трек уже предзагружен в неактивной деке — мгновенный старт за 0 мс!
+        let preloaded_id_match = {
+            let pid = preloaded_next_track_id.read().clone();
+            !pid.is_empty() && pid == track.id
+        };
+        let preloaded_badge_snap = { next_preloaded_badge.read().clone() };
+
         // Мгновенно отменяем предыдущие фоновые задачи (резолв, preloadNext, метаданные)
         self.cancel_playback_tasks();
 
         let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
         self.clear_loop_ab();
-        let _ = document::eval(&format!("window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"));
 
-        // Мгновенно обновляем UI до начала debounce и сетевого поиска
+        // Оптимистичный UI (0 мс): мгновенно обновляем обложку, название, артиста, активную строку и индикатор загрузки
         current_idx.set(Some(idx));
         current_track.set(Some(track.clone()));
+        is_loading_track.set(true);
         current_lyrics.set(None);
         lyrics_loading.set(true);
         translated_lyrics.set(None);
@@ -2560,14 +2653,30 @@ impl AppState {
         current_clip.set(None);
         clip_loading.set(false);
         current_audio_source.set(String::new());
-        current_audio_badge.set(String::new());
+        current_audio_badge.set(if preloaded_id_match {
+            preloaded_badge_snap.clone()
+        } else {
+            String::new()
+        });
         next_preloaded_badge.set(String::new());
+        preloaded_next_track_id.set(String::new());
         audio_retry_count.set(0);
         audio_failed_providers.set(Vec::new());
         audio_failed_ids.set(Vec::new());
         current_matched_id.set(String::new());
         is_err.set(false);
         status.set(String::new());
+
+        if preloaded_id_match {
+            let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
+            let _ = document::eval(&format!(
+                "window.__spDeck?.unlock();if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.beginRequest({gen});}}"
+            ));
+        } else {
+            let _ = document::eval(&format!(
+                "window.__spDeck?.unlock();window.__spDeck?.beginRequest({gen})"
+            ));
+        }
 
         let dyn_on = { *self.dynamic_theme_enabled.read() };
         let lyr_off = lyrics_api::get_lyrics_offset(&track.id);
@@ -2626,16 +2735,29 @@ impl AppState {
         });
         metadata_slot.set(meta_task);
 
-        // Отменяемый резолв аудио с debounce 170 мс + авто-предзагрузка queue[idx + 1]
+        // Если трек уже переключился мгновенно с предзагруженной деки — сразу греем следующие 2 трека!
+        if preloaded_id_match {
+            current_audio_source.set(format!(
+                "{} • Preloaded",
+                if preloaded_badge_snap.is_empty() {
+                    "Auto"
+                } else {
+                    preloaded_badge_snap.as_str()
+                }
+            ));
+            is_playing.set(true);
+            state.sync_external_presence(0.0);
+            state.preload_upcoming_track();
+            return;
+        }
+
+        // Мгновенный запуск резолва БЕЗ искусственного 170 мс sleep!
         let track_dur_ms = track.duration_ms;
         let track_id_for_src = track.id.clone();
         let track_artist_src = track.artist.clone();
         let track_title_src = track.title.clone();
+        let t_click = std::time::Instant::now();
         let res_task = spawn_forever(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(170)).await;
-            if { *play_gen.read() } != gen {
-                return;
-            }
             match audio_source::resolve_audio_url(
                 &track_id_for_src,
                 &track_artist_src,
@@ -2648,6 +2770,7 @@ impl AppState {
                     if { *play_gen.read() } != gen {
                         return;
                     }
+                    let resolve_ms = t_click.elapsed().as_millis() as u64;
                     if let Ok(sourced_json) = serde_json::to_string(&sourced) {
                         let badge =
                             audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
@@ -2655,7 +2778,7 @@ impl AppState {
                         current_audio_source.set(format!("{} • Direct", sourced.provider));
                         current_matched_id.set(sourced.matched_id.clone());
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {gen})"
+                            "window.__spDeck?.playNow({sourced_json}, {gen}, 0, {resolve_ms})"
                         ));
                         is_playing.set(true);
                         state.sync_external_presence(0.0);
@@ -2674,7 +2797,7 @@ impl AppState {
                         }
                     }
 
-                    // Сразу после старта текущего трека предзагружаем следующий трек в фоне
+                    // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне
                     state.preload_upcoming_track();
                 }
                 Err(e) => {
@@ -2682,6 +2805,7 @@ impl AppState {
                         return;
                     }
                     is_playing.set(false);
+                    is_loading_track.set(false);
                     state.show_toast(e, true);
                 }
             }
@@ -2737,6 +2861,8 @@ impl AppState {
 
         if attempt >= 3 {
             is_playing.set(false);
+            let mut loading_sig = self.is_loading_track;
+            loading_sig.set(false);
             state.sync_external_presence(0.0);
             state.show_toast(
                 format!(
@@ -2796,6 +2922,8 @@ impl AppState {
                         return;
                     }
                     is_playing.set(false);
+                    let mut loading_sig = state.is_loading_track;
+                    loading_sig.set(false);
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
                 }
@@ -3037,8 +3165,24 @@ impl AppState {
         spawn_forever(async move {
             let t0 = std::time::Instant::now();
             let fut = async {
-                // 0. В режиме Яндекс Музыки — строго API Яндекс Музыки (никаких запросов к Spotify!)
+                // 0. В режиме Яндекс Музыки: поддерживаем и `ym:` альбомы Яндекса, и свежие релизы `dz:` из Deezer!
                 if active_prov == ActiveProvider::Yandex {
+                    if alb.id.starts_with("dz:") {
+                        let tracks = artist_api::fetch_deezer_album_tracks(
+                            &alb.id,
+                            &alb.name,
+                            &alb.cover_url,
+                        )
+                        .await?;
+                        if !tracks.is_empty() {
+                            return Ok(AlbumViewData {
+                                album: alb.clone(),
+                                release_year: req.release_year.clone(),
+                                record_type: req.record_type.clone(),
+                                tracks,
+                            });
+                        }
+                    }
                     if let Some(library::Session::Yandex(ref ys)) = tok_opt {
                         if yandex::is_ym_id(&alb.id) {
                             let (ym_alb, yr, rt, tracks) = yandex::get_album_tracks(
@@ -3055,27 +3199,48 @@ impl AppState {
                                 tracks,
                             });
                         }
-                        // Если ID пустой — ищем альбом строго в Яндекс Музыке
                         let q = format!("{} {}", alb.artist, alb.name);
                         if let Ok(sr) = yandex::search_all(&q, ys).await {
                             if let Some((found_al, yr, rt)) = sr.albums.into_iter().next() {
-                                let (ym_alb, yr2, rt2, tracks) = yandex::get_album_tracks(
+                                if let Ok((ym_alb, yr2, rt2, tracks)) = yandex::get_album_tracks(
                                     &found_al.id,
                                     &found_al.name,
                                     &found_al.cover_url,
                                     ys,
                                 )
-                                .await?;
-                                return Ok(AlbumViewData {
-                                    album: ym_alb,
-                                    release_year: if !yr2.is_empty() { yr2 } else { yr },
-                                    record_type: if !rt2.is_empty() { rt2 } else { rt },
-                                    tracks,
-                                });
+                                .await
+                                {
+                                    return Ok(AlbumViewData {
+                                        album: ym_alb,
+                                        release_year: if !yr2.is_empty() { yr2 } else { yr },
+                                        record_type: if !rt2.is_empty() { rt2 } else { rt },
+                                        tracks,
+                                    });
+                                }
                             }
                         }
                     }
-                    return Err(format!("Альбом «{}» не найден в Яндекс Музыке.", alb.name));
+                    // Резерв для свежих релизов, отсутствующих в каталоге Яндекса: Deezer API
+                    if let Ok((found_alb, yr, rt, tracks)) = artist_api::find_and_fetch_deezer_album(
+                        &alb.artist,
+                        &alb.name,
+                        &req.fallback_track_title,
+                    )
+                    .await
+                    {
+                        return Ok(AlbumViewData {
+                            album: Album {
+                                id: found_alb.id,
+                                name: if !found_alb.name.is_empty() { found_alb.name } else { alb.name.clone() },
+                                artist: if !found_alb.artist.is_empty() { found_alb.artist } else { alb.artist.clone() },
+                                cover_url: if !found_alb.cover_url.is_empty() { found_alb.cover_url } else { alb.cover_url.clone() },
+                            },
+                            release_year: if !yr.is_empty() { yr } else { req.release_year.clone() },
+                            record_type: if !rt.is_empty() { rt } else { req.record_type.clone() },
+                            tracks,
+                        });
+                    }
+                    return Err(format!("Альбом «{}» не найден.", alb.name));
                 }
 
                 // 1. Прямой Deezer ID (`dz:...`)
@@ -3498,16 +3663,23 @@ impl AppState {
             eprintln!("[SpotiRust][search] Ищу «{q}»...");
         }
         spawn_forever(async move {
-            // СТРОГАЯ ИЗОЛЯЦИЯ: если выбран Yandex — ищем ТОЛЬКО в Яндекс Музыке (ноль запросов к Spotify!)
+            // Режим Яндекс Музыки: параллельно ищем в Яндекс Музыке и Deezer API (таймаут 3с)
+            // без запросов к Spotify — приоритет у Яндекса, недостающие треки/релизы добираем из Deezer!
             if active_prov == ActiveProvider::Yandex {
-                let ym_res = match tok_opt {
-                    Some(library::Session::Yandex(ref ys)) => yandex::search_all(&q, ys).await.ok(),
-                    _ => None,
+                let ym_fut = async {
+                    match tok_opt {
+                        Some(library::Session::Yandex(ref ys)) => yandex::search_all(&q, ys).await.ok(),
+                        _ => None,
+                    }
                 };
+                let (ym_res, dz_cat) = tokio::join!(
+                    ym_fut,
+                    artist_api::search_deezer_yandex_supplement(&q)
+                );
                 if *provider_gen.read() != pgen || search_query.read().trim() != q {
                     return;
                 }
-                let (tracks, mut catalog) = if let Some(res) = ym_res {
+                let (mut tracks, mut catalog) = if let Some(res) = ym_res {
                     let artists = res
                         .artists
                         .into_iter()
@@ -3539,6 +3711,37 @@ impl AppState {
                 } else {
                     (Vec::new(), PublicSearchCatalog::default())
                 };
+
+                // Дедупликация и дополнение треков из Deezer (приоритет у Яндекса)
+                let extra_tracks = yandex::dedup_tracks_against(dz_cat.tracks, &tracks);
+                tracks.extend(extra_tracks.clone());
+                catalog.tracks.extend(extra_tracks);
+
+                // Дедупликация и дополнение альбомов/релизов из Deezer
+                let mut seen_alb_keys: HashSet<String> = catalog
+                    .albums
+                    .iter()
+                    .map(|a| artist_api::normalize_catalog_title(&a.album.name))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for dz_al in dz_cat.albums {
+                    let key = artist_api::normalize_catalog_title(&dz_al.album.name);
+                    if key.is_empty() || seen_alb_keys.insert(key) {
+                        catalog.albums.push(dz_al);
+                    }
+                }
+
+                // Дополнение артистов из Deezer (если артиста нет в выдаче Яндекса)
+                for dz_ar in dz_cat.artists {
+                    let exists = catalog
+                        .artists
+                        .iter()
+                        .any(|a| artist_api::artist_names_match(&a.name, &dz_ar.name));
+                    if !exists {
+                        catalog.artists.push(dz_ar);
+                    }
+                }
+
                 let q_trim = q.trim();
                 let q_trim_lc = q_trim.to_lowercase();
                 catalog.artists.sort_by_key(|a| {

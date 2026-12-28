@@ -4868,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "spotirust"
-version = "1.20.2"
+version = "1.20.3"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -4877,6 +4877,7 @@ dependencies = [
  "dioxus",
  "dirs 5.0.1",
  "discord-rich-presence",
+ "futures-util",
  "global-hotkey 0.6.4",
  "hmac",
  "image",
