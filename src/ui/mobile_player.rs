@@ -1,5 +1,5 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, extract_library_artists, AppState, Page, RepeatMode};
+use crate::ui::{accent_color_for, extract_library_artists, thumb_cover_url, AppState, Page, RepeatMode};
 use dioxus::prelude::*;
 
 /// Экран «Моя медиатека» для мобильной версии (< 900px)
@@ -70,7 +70,7 @@ pub fn MobileLibraryView() -> Element {
                         key: "mob-pl-{pl.id}",
                         class: "row",
                         onclick: move |_| state.open_playlist(pl_click.clone(), false),
-                        img { class: "cover", src: "{pl.cover_url}" }
+                        img { class: "cover", src: "{thumb_cover_url(&pl.cover_url, true)}", loading: "lazy", decoding: "async" }
                         div { class: "meta",
                             div { class: "title", "{pl.name}" }
                             div { class: "sub", "Плейлист • {pl.owner}" }
@@ -93,7 +93,7 @@ pub fn MobileLibraryView() -> Element {
                                     class: "row",
                                     onclick: move |_| state.open_artist(a_click.clone(), id_click.clone()),
                                     if !cov.is_empty() {
-                                        img { class: "cover round", src: "{cov}" }
+                                        img { class: "cover round", src: "{thumb_cover_url(&cov, true)}", loading: "lazy", decoding: "async" }
                                     } else {
                                         div {
                                             class: "cover round",
@@ -147,6 +147,9 @@ pub fn MobileChrome() -> Element {
     let other_prov = cur_prov.other();
 
     rsx! {
+        // Защитная подложка под часы и Dynamic Island, чтобы скроллящийся контент не наезжал на статус-бар
+        div { class: "mob-status-shield" }
+
         // Плавающая кнопка «Назад» на вложенных экранах (плейлист / артист / альбом / настройки)
         if can_back {
             button {
@@ -242,7 +245,7 @@ pub fn MobileChrome() -> Element {
                             class: "mobile-mini-player",
                             style: "background: linear-gradient(95deg, {tint} 0%, #242424 100%);",
                             onclick: move |_| show_np.set(true),
-                            img { class: "mob-mini-cover", src: "{tr.cover_url}" }
+                            img { class: "mob-mini-cover", src: "{thumb_cover_url(&tr.cover_url, true)}", decoding: "async" }
                             div { class: "mob-mini-meta",
                                 div { class: "mob-mini-title", "{tr.title}" }
                                 div { class: "mob-mini-sub", "{tr.artist}" }

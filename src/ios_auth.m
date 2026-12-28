@@ -4,12 +4,271 @@
 //   mode == 1 (Yandex):  OAuth `access_token` from redirect URL / location.hash
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+
+// MARK: - App Group WidgetKit Bridge (`group.com.spotirust.shared`)
+
+static NSString *const kSpotiRustAppGroupId = @"group.com.spotirust.shared";
+static CFStringRef const kSpotiRustWidgetCmdNotif = CFSTR("com.spotirust.widget.command");
+
+static NSLock *gWidgetLock = nil;
+static NSMutableArray<NSString *> *gWidgetCmdQueue = nil;
+static NSMutableDictionary<NSString *, NSString *> *gWidgetCoverCache = nil;
+static NSMutableDictionary *gLastWidgetStateDict = nil;
+static double gLastWidgetCmdTs = 0.0;
+
+static void spotirust_widget_init_globals(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gWidgetLock = [[NSLock alloc] init];
+        gWidgetCmdQueue = [NSMutableArray array];
+        gWidgetCoverCache = [NSMutableDictionary dictionary];
+    });
+}
+
+static NSURL * _Nullable spotirust_widget_container_dir(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:kSpotiRustAppGroupId];
+    if (groupURL) {
+        return groupURL;
+    }
+    NSURL *caches = [[fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] firstObject];
+    if (!caches) {
+        return nil;
+    }
+    NSURL *fallback = [caches URLByAppendingPathComponent:@"SpotiRustWidget" isDirectory:YES];
+    [fm createDirectoryAtURL:fallback withIntermediateDirectories:YES attributes:nil error:nil];
+    return fallback;
+}
+
+static void spotirust_enqueue_widget_cmd(NSString * _Nullable cmd) {
+    if (!cmd || cmd.length == 0) return;
+    spotirust_widget_init_globals();
+    [gWidgetLock lock];
+    if (gWidgetCmdQueue.count < 32) {
+        [gWidgetCmdQueue addObject:[cmd copy]];
+    }
+    [gWidgetLock unlock];
+}
+
+static void spotirust_handle_deep_link_url(NSURL * _Nullable url) {
+    if (!url) return;
+    if (![[url.scheme lowercaseString] isEqualToString:@"spotirust"]) return;
+    NSString *host = [url.host lowercaseString] ?: @"";
+    if ([host isEqualToString:@"playpause"] || [host isEqualToString:@"next"] ||
+        [host isEqualToString:@"prev"] || [host isEqualToString:@"open"]) {
+        spotirust_enqueue_widget_cmd(host);
+    } else if ([host isEqualToString:@"recent"]) {
+        NSString *path = [url.path stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+        if (path.length > 0) {
+            spotirust_enqueue_widget_cmd([NSString stringWithFormat:@"recent:%@", path]);
+        }
+    }
+}
+
+static void spotirust_ingest_widget_command_file(void) {
+    spotirust_widget_init_globals();
+    NSURL *dir = spotirust_widget_container_dir();
+    if (!dir) return;
+    NSURL *cmdURL = [dir URLByAppendingPathComponent:@"widget_command.json"];
+    NSData *data = [NSData dataWithContentsOfURL:cmdURL];
+    if (!data) return;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)obj;
+    NSString *action = [dict[@"action"] isKindOfClass:[NSString class]] ? dict[@"action"] : nil;
+    double ts = [dict[@"ts"] respondsToSelector:@selector(doubleValue)] ? [dict[@"ts"] doubleValue] : 0.0;
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (!action || action.length == 0) return;
+    [gWidgetLock lock];
+    BOOL fresh = (ts > gLastWidgetCmdTs) && (now - ts < 120.0);
+    if (fresh) {
+        gLastWidgetCmdTs = ts;
+        if (gWidgetCmdQueue.count < 32) {
+            [gWidgetCmdQueue addObject:[action copy]];
+        }
+    }
+    [gWidgetLock unlock];
+}
+
+static void spotirust_darwin_widget_cb(
+    CFNotificationCenterRef center,
+    void *observer,
+    CFNotificationName name,
+    const void *object,
+    CFDictionaryRef userInfo
+) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    spotirust_ingest_widget_command_file();
+}
+
+static NSString * _Nullable spotirust_dominant_hex_from_data(NSData * _Nullable imgData) {
+    if (!imgData) return nil;
+    UIImage *img = [UIImage imageWithData:imgData];
+    CGImageRef cgImg = img.CGImage;
+    if (!cgImg) return nil;
+    const size_t dim = 16;
+    uint8_t rgba[dim * dim * 4];
+    memset(rgba, 0, sizeof(rgba));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba, dim, dim, 8, dim * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, dim, dim), cgImg);
+    CGContextRelease(ctx);
+
+    double sumR = 0, sumG = 0, sumB = 0, totalW = 0;
+    for (size_t i = 0; i < dim * dim; i++) {
+        double r = rgba[i * 4 + 0];
+        double g = rgba[i * 4 + 1];
+        double b = rgba[i * 4 + 2];
+        double mx = fmax(r, fmax(g, b));
+        double mn = fmin(r, fmin(g, b));
+        double sat = (mx > 1.0) ? ((mx - mn) / mx) : 0.0;
+        double lum = (r + g + b) / 3.0;
+        if (lum < 22.0 || lum > 235.0) continue;
+        double w = 0.25 + sat * 2.2;
+        sumR += r * w;
+        sumG += g * w;
+        sumB += b * w;
+        totalW += w;
+    }
+    if (totalW <= 0.01) return nil;
+    int rr = (int)fmax(28.0, fmin(220.0, sumR / totalW));
+    int gg = (int)fmax(28.0, fmin(220.0, sumG / totalW));
+    int bb = (int)fmax(28.0, fmin(220.0, sumB / totalW));
+    return [NSString stringWithFormat:@"#%02X%02X%02X", rr, gg, bb];
+}
+
+static BOOL spotirust_swizzled_open_url(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    spotirust_handle_deep_link_url(url);
+    return YES;
+}
+
+static void spotirust_install_url_scheme_hook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
+        if (!delegate) return;
+        Class cls = object_getClass(delegate);
+        SEL sel = @selector(application:openURL:options:);
+        if (!class_getInstanceMethod(cls, sel)) {
+            class_addMethod(cls, sel, (IMP)spotirust_swizzled_open_url, "B@:@@@");
+        }
+    });
+}
+
+void spotirust_ios_update_widget(const char * _Nullable json_utf8, const char * _Nullable cover_url_utf8) {
+    if (!json_utf8) return;
+    spotirust_widget_init_globals();
+    NSString *jsonStr = [NSString stringWithUTF8String:json_utf8];
+    NSString *coverStr = cover_url_utf8 ? [NSString stringWithUTF8String:cover_url_utf8] : @"";
+    if (!jsonStr) return;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *dir = spotirust_widget_container_dir();
+        if (!dir) return;
+
+        NSData *rawData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = rawData ? [NSJSONSerialization JSONObjectWithData:rawData options:NSJSONReadingMutableContainers error:nil] : nil;
+        NSMutableDictionary *stateDict = [parsed isKindOfClass:[NSMutableDictionary class]] ? parsed : nil;
+
+        if (stateDict) {
+            [gWidgetLock lock];
+            gLastWidgetStateDict = [stateDict mutableCopy];
+            [gWidgetLock unlock];
+        }
+
+        NSURL *stateURL = [dir URLByAppendingPathComponent:@"widget_state.json"];
+        if (rawData) {
+            [rawData writeToURL:stateURL atomically:YES];
+        }
+
+        // Download main track cover (if changed) + extract Apple Music dominant accent color
+        if (coverStr.length > 8 && ([coverStr hasPrefix:@"https://"] || [coverStr hasPrefix:@"http://"])) {
+            [gWidgetLock lock];
+            NSString *prevCover = gWidgetCoverCache[@"widget_cover.jpg"];
+            BOOL needMain = ![prevCover isEqualToString:coverStr];
+            if (needMain) {
+                gWidgetCoverCache[@"widget_cover.jpg"] = coverStr;
+            }
+            [gWidgetLock unlock];
+
+            if (needMain) {
+                NSURL *u = [NSURL URLWithString:coverStr];
+                if (u) {
+                    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                        if (err || data.length < 256) return;
+                        NSURL *outFile = [dir URLByAppendingPathComponent:@"widget_cover.jpg"];
+                        [data writeToURL:outFile atomically:YES];
+                        NSString *hex = spotirust_dominant_hex_from_data(data);
+                        if (hex) {
+                            [gWidgetLock lock];
+                            if (gLastWidgetStateDict) {
+                                gLastWidgetStateDict[@"accent_hex"] = hex;
+                                NSData *updated = [NSJSONSerialization dataWithJSONObject:gLastWidgetStateDict options:0 error:nil];
+                                if (updated) {
+                                    [updated writeToURL:stateURL atomically:YES];
+                                }
+                            }
+                            [gWidgetLock unlock];
+                        }
+                    }] resume];
+                }
+            }
+        }
+
+        // Download up to 4 recent item thumbnails
+        NSArray *recents = [stateDict[@"recent"] isKindOfClass:[NSArray class]] ? stateDict[@"recent"] : nil;
+        for (id item in recents) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSString *rUrl = [item[@"cover_url"] isKindOfClass:[NSString class]] ? item[@"cover_url"] : nil;
+            NSString *rFile = [item[@"cover_file"] isKindOfClass:[NSString class]] ? item[@"cover_file"] : nil;
+            if (rUrl.length < 9 || rFile.length < 4) continue;
+            if (![rUrl hasPrefix:@"https://"] && ![rUrl hasPrefix:@"http://"]) continue;
+
+            [gWidgetLock lock];
+            NSString *prev = gWidgetCoverCache[rFile];
+            BOOL need = ![prev isEqualToString:rUrl];
+            if (need) {
+                gWidgetCoverCache[rFile] = rUrl;
+            }
+            [gWidgetLock unlock];
+
+            if (need) {
+                NSURL *u = [NSURL URLWithString:rUrl];
+                if (u) {
+                    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                        if (err || data.length < 256) return;
+                        NSURL *outFile = [dir URLByAppendingPathComponent:rFile];
+                        [data writeToURL:outFile atomically:YES];
+                    }] resume];
+                }
+            }
+        }
+    });
+}
+
+char * _Nullable spotirust_ios_pop_widget_command(void) {
+    spotirust_widget_init_globals();
+    NSString *cmd = nil;
+    [gWidgetLock lock];
+    if (gWidgetCmdQueue.count > 0) {
+        cmd = gWidgetCmdQueue[0];
+        [gWidgetCmdQueue removeObjectAtIndex:0];
+    }
+    [gWidgetLock unlock];
+    if (!cmd) return NULL;
+    const char *utf8 = [cmd UTF8String];
+    return utf8 ? strdup(utf8) : NULL;
+}
 
 // MARK: - Native iOS Audio Session (Playback even in Silent mode & Lock Screen) + WKWebView Configuration
 
@@ -59,6 +318,19 @@ void spotirust_ios_configure_audio(void) {
         //    foreground return / Dynamic Island tap so active playback is never interrupted!
         dispatch_async(dispatch_get_main_queue(), ^{
             spotirust_activate_playback_session(YES);
+            spotirust_widget_init_globals();
+            spotirust_install_url_scheme_hook();
+            spotirust_ingest_widget_command_file();
+
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                NULL,
+                spotirust_darwin_widget_cb,
+                kSpotiRustWidgetCmdNotif,
+                NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately
+            );
+
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             [nc addObserverForName:AVAudioSessionInterruptionNotification
                             object:[AVAudioSession sharedInstance]
@@ -68,6 +340,14 @@ void spotirust_ios_configure_audio(void) {
                             if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
                                 spotirust_activate_playback_session(YES);
                             }
+                        }];
+            [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            spotirust_install_url_scheme_hook();
+                            spotirust_ingest_widget_command_file();
                         }];
         });
     });
@@ -81,6 +361,12 @@ void spotirust_ios_configure_audio(void) {
     if (self) {
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
+        self.scrollView.alwaysBounceHorizontal = NO;
+        self.scrollView.alwaysBounceVertical = NO;
+        self.scrollView.showsHorizontalScrollIndicator = NO;
+        if (self.scrollView.pinchGestureRecognizer) {
+            self.scrollView.pinchGestureRecognizer.enabled = NO;
+        }
         self.opaque = NO;
         self.backgroundColor = [UIColor blackColor];
         self.scrollView.backgroundColor = [UIColor blackColor];

@@ -6,7 +6,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-const USER_AGENT: &str = concat!("SpotiRust/", env!("CARGO_PKG_VERSION"));
 const MAX_DISK_CACHE_ENTRIES: usize = 600;
 const MAX_MEM_CACHE_ENTRIES: usize = 1000;
 const MAX_TRANSLATION_CACHE_ENTRIES: usize = 300;
@@ -38,27 +37,11 @@ enum QueryOutcome {
 }
 
 fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    crate::http_client::fast_search_client()
 }
 
 fn genius_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(crate::auth::WEB_UA)
-            .connect_timeout(Duration::from_secs(6))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    crate::http_client::fast_search_client()
 }
 
 fn lyrics_cache() -> &'static RwLock<HashMap<String, MemCacheEntry>> {

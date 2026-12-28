@@ -1,6 +1,8 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, format_total_duration, AppState};
+use crate::ui::{accent_color_for, format_total_duration, thumb_cover_url, AppState};
 use dioxus::prelude::*;
+
+const PLAYLIST_PAGE_SIZE: usize = 50;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TrackSort {
@@ -15,6 +17,8 @@ pub fn PlaylistView() -> Element {
     let state = use_context::<AppState>();
     let mut playlist_filter = state.playlist_filter;
     let mut sort_mode = use_signal(|| TrackSort::Default);
+    let mut visible_count = use_signal(|| PLAYLIST_PAGE_SIZE);
+    let mut scope_key_sig = use_signal(String::new);
     let cur_sort = *sort_mode.read();
 
     let title = state.queue_title.read().clone();
@@ -66,13 +70,28 @@ pub fn PlaylistView() -> Element {
         TrackSort::Default => {}
     }
 
+    let sort_tag = match cur_sort {
+        TrackSort::Default => "d",
+        TrackSort::Title => "t",
+        TrackSort::Artist => "a",
+        TrackSort::Duration => "u",
+    };
+    let cur_scope = format!("{title}|{pf_q}|{sort_tag}");
+    if *scope_key_sig.read() != cur_scope {
+        scope_key_sig.set(cur_scope);
+        visible_count.set(PLAYLIST_PAGE_SIZE);
+    }
+    let total_rows = rows.len();
+    let vis_n = (*visible_count.read()).min(total_rows);
+    let remaining_rows = total_rows.saturating_sub(vis_n);
+
     rsx! {
         div {
             id: "pl-scroll-host",
             class: "center-scroll",
             onscroll: move |_| {
                 let _ = document::eval(
-                    "const h=document.getElementById('pl-scroll-host');const t=document.getElementById('pl-table-head');if(h&&t){t.classList.toggle('stuck',h.scrollTop>270);}",
+                    "const h=document.getElementById('pl-scroll-host');const t=document.getElementById('pl-table-head');if(h&&t){t.classList.toggle('stuck',h.scrollTop>270);}if(h&&h.scrollTop+h.clientHeight>=h.scrollHeight-480){const b=document.getElementById('pl-load-more-trigger');if(b&&!b.dataset.busy){b.dataset.busy='1';b.click();setTimeout(()=>{b.dataset.busy='';},180);}}",
                 );
             },
             // HERO-ШАПКА С ДИНАМИЧЕСКИМ ГРАДИЕНТОМ
@@ -195,7 +214,7 @@ pub fn PlaylistView() -> Element {
                 div { style: "display:flex;justify-content:flex-end;", ClockIcon { size: 15 } }
             }
 
-            for (orig_idx, tr) in rows {
+            for (orig_idx, tr) in rows.into_iter().take(vis_n) {
                 {
                     let is_cur = cur_id.as_deref() == Some(tr.id.as_str());
                     let liked = state.is_liked(&tr.id);
@@ -246,7 +265,12 @@ pub fn PlaylistView() -> Element {
                                 }
                             }
                             div { class: "track-main",
-                                img { class: "cover", src: "{tr.cover_url}" }
+                                img {
+                                    class: "cover",
+                                    src: "{thumb_cover_url(&tr.cover_url, true)}",
+                                    loading: "lazy",
+                                    decoding: "async",
+                                }
                                 div { class: "meta",
                                     div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
                                     div { class: "sub",
@@ -302,6 +326,21 @@ pub fn PlaylistView() -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            if remaining_rows > 0 {
+                div {
+                    style: "display:flex;justify-content:center;padding:18px 0 28px;",
+                    button {
+                        id: "pl-load-more-trigger",
+                        class: "action-pill-btn",
+                        onclick: move |_| {
+                            let cur_v = *visible_count.read();
+                            visible_count.set((cur_v + PLAYLIST_PAGE_SIZE).min(total_rows));
+                        },
+                        "Показать ещё ({remaining_rows})"
                     }
                 }
             }

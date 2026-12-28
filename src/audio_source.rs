@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-const MEMORY_CACHE_TTL: Duration = Duration::from_secs(2 * 3600);
+const MEMORY_CACHE_TTL: Duration = Duration::from_secs(25 * 60);
 const DISK_URL_TTL_SECS: u64 = 90 * 60;
 const DISK_CACHE_SCHEMA_VER: u32 = 3;
 const MIN_CACHED_AUDIO_BYTES: u64 = 16_384;
@@ -189,31 +189,20 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Единый глобальный `reqwest::Client` на всё аудио-подсистему (общий TLS/HTTP2 keep-alive пул экономит 300–800 мс на трек).
 fn shared_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(WEB_UA)
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(16)
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    crate::http_client::fast_search_client()
 }
 
 pub(crate) fn shared_http_client() -> &'static reqwest::Client {
-    shared_client()
+    crate::http_client::fast_search_client()
 }
 
 fn http_client() -> &'static reqwest::Client {
-    shared_client()
+    crate::http_client::fast_search_client()
 }
 
 fn stream_client() -> &'static reqwest::Client {
-    shared_client()
+    crate::http_client::stream_client()
 }
 
 fn yt_visitor_cache() -> &'static RwLock<Option<(String, Instant)>> {
@@ -2312,6 +2301,41 @@ enum ParallelRaceOutcome {
     Miss,
 }
 
+async fn race_soundcloud_fast(
+    artist: String,
+    title: String,
+    expected_duration_sec: u64,
+) -> ParallelRaceOutcome {
+    let t0 = Instant::now();
+    let Some(sc) = resolve_from_soundcloud(&artist, &title, expected_duration_sec).await else {
+        eprintln!(
+            "[AUDIO][stage] soundcloud={}ms (miss)",
+            t0.elapsed().as_millis()
+        );
+        return ParallelRaceOutcome::Miss;
+    };
+    eprintln!(
+        "[AUDIO][stage] soundcloud={}ms (HIT score={})",
+        t0.elapsed().as_millis(),
+        sc.score
+    );
+    ParallelRaceOutcome::Ready(FastResolved {
+        sourced: SourcedTrack {
+            stream_url: sc.proxy_url,
+            fallback_urls: Vec::new(),
+            provider: AudioProvider::SoundCloud.as_str().to_string(),
+            matched_id: sc.id,
+            matched_title: sc.title,
+            matched_artist: sc.artist,
+            duration_sec: sc.duration_sec,
+            score: sc.score,
+        },
+        raw_url: String::new(),
+        ua: WEB_UA.to_string(),
+        provider_enum: AudioProvider::SoundCloud,
+    })
+}
+
 async fn race_jiosaavn_fast(
     artist: String,
     title: String,
@@ -4009,19 +4033,45 @@ pub async fn resolve_audio_url(
     );
 
     // ------------------------------------------------------------------------
-    // НАСТОЯЩАЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn API vs YouTube Music + VISIONOS InnerTube
-    // Кто первый вернул валидный оригинал по скорингу — того сразу отдаём, второго отменяем!
+    // 3-СТОРОННЯЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn vs SoundCloud vs YouTube InnerTube
+    // Каждый источник ограничен 5s таймаутом; кто первый вернул валидный поток — сразу играет, остальные отменяются!
     // ------------------------------------------------------------------------
     let mut race = JoinSet::new();
     {
         let a = artist.to_string();
         let t = title.to_string();
-        race.spawn(async move { race_jiosaavn_fast(a, t, expected_duration_sec).await });
+        race.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                race_jiosaavn_fast(a, t, expected_duration_sec),
+            )
+            .await
+            .unwrap_or(ParallelRaceOutcome::Miss)
+        });
     }
     {
         let a = artist.to_string();
         let t = title.to_string();
-        race.spawn(async move { race_youtube_visionos_fast(a, t, expected_duration_sec).await });
+        race.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                race_soundcloud_fast(a, t, expected_duration_sec),
+            )
+            .await
+            .unwrap_or(ParallelRaceOutcome::Miss)
+        });
+    }
+    {
+        let a = artist.to_string();
+        let t = title.to_string();
+        race.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                race_youtube_visionos_fast(a, t, expected_duration_sec),
+            )
+            .await
+            .unwrap_or(ParallelRaceOutcome::Miss)
+        });
     }
 
     let mut fallback_yt_cands: Vec<(MatchCandidate, i32)> = Vec::new();
@@ -4037,7 +4087,7 @@ pub async fn resolve_audio_url(
                     win.sourced.duration_sec,
                     win.sourced.score
                 );
-                if !clean_id.is_empty() {
+                if !clean_id.is_empty() && !win.raw_url.is_empty() {
                     let clean_id_owned = clean_id.to_string();
                     let disk_entry = DiskMatchEntry {
                         schema_ver: DISK_CACHE_SCHEMA_VER,
@@ -4071,31 +4121,11 @@ pub async fn resolve_audio_url(
     }
 
     // ------------------------------------------------------------------------
-    // КРАЙНИЙ РЕЗЕРВ (ТОЛЬКО если оба быстрых API не справились):
-    // Параллельно запускаем SoundCloud и fallback YouTube (Piped / Invidious / yt-dlp)
+    // КРАЙНИЙ РЕЗЕРВ (ТОЛЬКО если все 3 быстрых API не справились):
+    // Fallback YouTube (Piped / Invidious / yt-dlp)
     // ------------------------------------------------------------------------
     let t_fb = Instant::now();
     let mut fb_race = JoinSet::new();
-    {
-        let a = artist.to_string();
-        let t = title.to_string();
-        fb_race.spawn(async move {
-            let sc = resolve_from_soundcloud(&a, &t, expected_duration_sec).await?;
-            Some((
-                SourcedTrack {
-                    stream_url: sc.proxy_url,
-                    fallback_urls: Vec::new(),
-                    provider: AudioProvider::SoundCloud.as_str().to_string(),
-                    matched_id: sc.id,
-                    matched_title: sc.title,
-                    matched_artist: sc.artist,
-                    duration_sec: sc.duration_sec,
-                    score: sc.score,
-                },
-                None::<DiskMatchEntry>,
-            ))
-        });
-    }
     if !fallback_yt_cands.is_empty() {
         fb_race.spawn(async move {
             for (cand, sc) in fallback_yt_cands.into_iter().take(2) {

@@ -19,6 +19,7 @@ use crate::audio_source;
 use crate::auth::{self, ActiveProvider};
 use crate::desktop_tray;
 use crate::discord_rpc;
+use crate::ios_widget;
 use crate::library;
 use crate::local_files;
 use crate::lyrics::{self as lyrics_api, LyricsData};
@@ -78,6 +79,44 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Подбирает облегчённую миниатюру обложки для списков (40–56px, `small=true`) и карточек (`small=false`),
+/// чтобы WebView на iOS/Android/Desktop не декодировал десятки `640x640` JPEG-файлов.
+pub fn thumb_cover_url(url: &str, small: bool) -> String {
+    let u = url.trim();
+    if u.is_empty() {
+        return String::new();
+    }
+    if u.contains("i.scdn.co/image/") {
+        if u.contains("ab67616d0000b273") {
+            return u.replace(
+                "ab67616d0000b273",
+                if small { "ab67616d00004851" } else { "ab67616d00001e02" },
+            );
+        }
+        if u.contains("ab6761610000e5eb") {
+            return u.replace(
+                "ab6761610000e5eb",
+                if small { "ab6761610000f178" } else { "ab67616100005174" },
+            );
+        }
+    }
+    if u.contains("avatars.yandex.net") || u.contains("music.yandex") {
+        let target = if small { "/100x100" } else { "/200x200" };
+        for big in ["/1000x1000", "/600x600", "/400x400", "/300x300"] {
+            if u.ends_with(big) {
+                return format!("{}{}", &u[..u.len() - big.len()], target);
+            }
+        }
+    }
+    if u.contains("sndcdn.com") && u.contains("-t500x500.") {
+        return u.replace(
+            "-t500x500.",
+            if small { "-large." } else { "-t200x200." },
+        );
+    }
+    u.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1063,6 +1102,29 @@ impl AppState {
                 dur_sec,
             );
             media_controls::set_playback(playing, elapsed_sec);
+            let widget_recent = self.build_widget_recents();
+            let widget_accent = match self.ui_theme.read().as_str() {
+                "ocean" => "#38BDF8",
+                "crimson" => "#F43F5E",
+                "amethyst" => "#A855F7",
+                _ => "#1DB954",
+            };
+            ios_widget::sync_widget(
+                &ios_widget::WidgetStatePayload {
+                    title: tr.title.clone(),
+                    artist: tr.artist.clone(),
+                    album: tr.album_name.clone(),
+                    is_playing: playing,
+                    accent_hex: widget_accent.to_string(),
+                    cover_file: if tr.cover_url.is_empty() {
+                        None
+                    } else {
+                        Some("widget_cover.jpg".to_string())
+                    },
+                    recent: widget_recent,
+                },
+                &tr.cover_url,
+            );
             if rpc_on {
                 discord_rpc::update_track(discord_rpc::RpcTrackInfo {
                     title: tr.title,
@@ -1078,6 +1140,91 @@ impl AppState {
             let _ = document::eval("window.__spDeck?.setMediaSession('', '', '', '', false)");
             media_controls::set_stopped();
             discord_rpc::clear();
+            let widget_recent = self.build_widget_recents();
+            ios_widget::sync_widget(
+                &ios_widget::WidgetStatePayload {
+                    title: "SpotiRust".to_string(),
+                    artist: "Выбери трек".to_string(),
+                    album: String::new(),
+                    is_playing: false,
+                    accent_hex: "#1DB954".to_string(),
+                    cover_file: None,
+                    recent: widget_recent,
+                },
+                "",
+            );
+        }
+    }
+
+    fn build_widget_recents(&self) -> Vec<ios_widget::WidgetRecentItem> {
+        let mut out = Vec::new();
+        let recents = self.recent_items.read().clone();
+        for (idx, item) in recents.into_iter().take(4).enumerate() {
+            let (id, title, subtitle, cover_url, kind) = match item {
+                RecentItem::Playlist(p) => (p.id, p.name, p.owner, p.cover_url, "playlist".to_string()),
+                RecentItem::Album(a) => (a.id, a.name, a.artist, a.cover_url, "album".to_string()),
+                RecentItem::Track(t) => (t.id, t.title, t.artist, t.cover_url, "track".to_string()),
+                RecentItem::Artist { name, sp_id, image_url } => (
+                    sp_id.unwrap_or_else(|| name.clone()),
+                    name,
+                    "Исполнитель".to_string(),
+                    image_url,
+                    "artist".to_string(),
+                ),
+            };
+            let cover_file = if cover_url.is_empty() {
+                None
+            } else {
+                Some(format!("widget_recent_{idx}.jpg"))
+            };
+            out.push(ios_widget::WidgetRecentItem {
+                id,
+                title,
+                subtitle,
+                cover_url,
+                cover_file,
+                kind,
+            });
+        }
+        if out.is_empty() {
+            let pls = self.playlists.read().clone();
+            for (idx, p) in pls.into_iter().take(4).enumerate() {
+                let cover_file = if p.cover_url.is_empty() {
+                    None
+                } else {
+                    Some(format!("widget_recent_{idx}.jpg"))
+                };
+                out.push(ios_widget::WidgetRecentItem {
+                    id: p.id,
+                    title: p.name,
+                    subtitle: p.owner,
+                    cover_url: p.cover_url,
+                    cover_file,
+                    kind: "playlist".to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn open_recent_by_index(&self, idx: usize) {
+        let recents = self.recent_items.read().clone();
+        if let Some(item) = recents.get(idx).cloned() {
+            match item {
+                RecentItem::Playlist(p) => self.open_playlist(p, true),
+                RecentItem::Album(a) => self.open_album(a, String::new(), "Альбом".into(), true),
+                RecentItem::Track(t) => {
+                    let mut q = self.queue;
+                    q.set(vec![t]);
+                    self.play_from_queue(0);
+                }
+                RecentItem::Artist { name, sp_id, .. } => self.open_artist(name, sp_id),
+            }
+            return;
+        }
+        let pls = self.playlists.read().clone();
+        if let Some(p) = pls.get(idx).cloned() {
+            self.open_playlist(p, true);
         }
     }
 
@@ -2194,59 +2341,97 @@ impl AppState {
         let pgen = *provider_gen.read();
         let prov_label = prov.display_name();
 
+        // Stale-While-Revalidate (0 мс): мгновенно гидрируем UI из дискового кэша провайдера,
+        // а свежие данные догружаем в фоне параллельно через `tokio::join!`
+        let had_warm_cache = if let Some(cached) = auth::load_provider_library_cache(prov) {
+            let has_any = !cached.playlists.is_empty()
+                || !cached.liked_tracks.is_empty()
+                || !cached.made_for_you.is_empty()
+                || !cached.new_releases.is_empty();
+            if has_any {
+                if playlists.read().is_empty() && !cached.playlists.is_empty() {
+                    playlists.set(cached.playlists);
+                }
+                if new_releases.read().is_empty() && !cached.new_releases.is_empty() {
+                    saved_albums.set(cached.new_releases.clone());
+                    new_releases.set(cached.new_releases);
+                }
+                if made_for_you.read().is_empty() && !cached.made_for_you.is_empty() {
+                    made_for_you.set(cached.made_for_you);
+                }
+                if liked_cache.read().is_empty() && !cached.liked_tracks.is_empty() {
+                    let ids: HashSet<String> = cached.liked_tracks.iter().map(|t| t.id.clone()).collect();
+                    liked_ids.set(ids);
+                    liked_cache.set(cached.liked_tracks);
+                }
+            }
+            has_any
+        } else {
+            false
+        };
+
         let task = spawn_forever(async move {
             is_err.set(false);
-            status.set(format!("Синхронизирую медиатеку {prov_label}..."));
-            if let Some(name) = library::get_profile_name(&tok).await {
-                if *provider_gen.read() != pgen {
-                    return;
-                }
-                user_name.set(Some(name));
+            if !had_warm_cache {
+                status.set(format!("Синхронизирую медиатеку {prov_label}..."));
             }
-
-            let loaded_pls = match library::get_all_user_playlists(&tok).await {
-                Ok(pls) => {
-                    if *provider_gen.read() != pgen {
-                        return;
-                    }
-                    playlists.set(pls.clone());
-                    pls
-                }
-                Err(_) => Vec::new(),
-            };
-            let loaded_rel = match library::get_new_releases(&tok).await {
-                Ok(rel) => {
-                    if *provider_gen.read() != pgen {
-                        return;
-                    }
-                    saved_albums.set(rel.clone());
-                    new_releases.set(rel.clone());
-                    rel
-                }
-                Err(_) => Vec::new(),
-            };
-            let loaded_mixes = library::get_made_for_you_mixes(&tok).await;
-            if *provider_gen.read() != pgen {
-                return;
-            }
-            made_for_you.set(loaded_mixes.clone());
 
             let liked_label = if prov == ActiveProvider::Yandex {
                 "Мне нравится"
             } else {
                 "Любимых треков"
             };
-            match library::get_all_liked_tracks(&tok, |loaded, total| {
-                if *provider_gen.read() == pgen {
-                    status.set(format!("Синхронизация «{liked_label}»: {loaded} / {total}..."));
-                }
-            })
-            .await
-            {
-                Ok(mut all_liked) => {
-                    if *provider_gen.read() != pgen {
-                        return;
+
+            // Все 5 независимых запросов медиатеки летят ОДНОВРЕМЕННО через tokio::join!
+            let (prof_name, pls_res, rel_res, loaded_mixes, liked_res) = tokio::join!(
+                library::get_profile_name(&tok),
+                library::get_all_user_playlists(&tok),
+                library::get_new_releases(&tok),
+                library::get_made_for_you_mixes(&tok),
+                library::get_all_liked_tracks(&tok, |loaded, total| {
+                    if !had_warm_cache && *provider_gen.read() == pgen {
+                        status.set(format!("Синхронизация «{liked_label}»: {loaded} / {total}..."));
                     }
+                })
+            );
+
+            if *provider_gen.read() != pgen {
+                return;
+            }
+
+            if let Some(name) = prof_name {
+                if user_name.read().as_deref() != Some(name.as_str()) {
+                    user_name.set(Some(name));
+                }
+            }
+
+            let loaded_pls = match pls_res {
+                Ok(pls) => {
+                    if *playlists.read() != pls {
+                        playlists.set(pls.clone());
+                    }
+                    pls
+                }
+                Err(_) => playlists.read().clone(),
+            };
+
+            let loaded_rel = match rel_res {
+                Ok(rel) => {
+                    if *new_releases.read() != rel {
+                        saved_albums.set(rel.clone());
+                        new_releases.set(rel.clone());
+                    }
+                    rel
+                }
+                Err(_) => new_releases.read().clone(),
+            };
+
+            if !loaded_mixes.is_empty() && *made_for_you.read() != loaded_mixes {
+                made_for_you.set(loaded_mixes.clone());
+            }
+
+            match liked_res {
+                Ok(mut all_liked) => {
                     // Подмешиваем ТОЛЬКО локальные лайки того же самого провайдера (из его подпапки!)
                     let mut ids: HashSet<String> = all_liked.iter().map(|t| t.id.clone()).collect();
                     let local_likes = auth::load_provider_local_likes(prov);
@@ -2260,26 +2445,32 @@ impl AppState {
                         }
                     }
 
-                    auth::save_provider_library_cache(
-                        prov,
-                        &auth::CachedProviderLibrary {
-                            playlists: loaded_pls,
-                            liked_tracks: all_liked.clone(),
-                            made_for_you: loaded_mixes,
-                            new_releases: loaded_rel,
+                    let cache_snapshot = auth::CachedProviderLibrary {
+                        playlists: loaded_pls,
+                        liked_tracks: all_liked.clone(),
+                        made_for_you: if loaded_mixes.is_empty() {
+                            made_for_you.read().clone()
+                        } else {
+                            loaded_mixes
                         },
-                    );
-                    liked_ids.set(ids);
-                    liked_cache.set(all_liked);
+                        new_releases: loaded_rel,
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        auth::save_provider_library_cache(prov, &cache_snapshot);
+                    });
+
+                    if *liked_cache.read() != all_liked {
+                        liked_ids.set(ids);
+                        liked_cache.set(all_liked);
+                    }
                     is_err.set(false);
                     status.set(String::new());
                 }
                 Err(e) => {
-                    if *provider_gen.read() != pgen {
-                        return;
+                    if !had_warm_cache {
+                        is_err.set(true);
+                        status.set(format!("Ошибка загрузки треков: {e}"));
                     }
-                    is_err.set(true);
-                    status.set(format!("Ошибка загрузки треков: {e}"));
                 }
             }
         });
@@ -3808,5 +3999,35 @@ impl AppState {
                 update_status.set("Обновление загружено — запускаю установщик...".into());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod thumb_tests {
+    use super::thumb_cover_url;
+
+    #[test]
+    fn test_thumb_cover_url_rewrites() {
+        assert_eq!(
+            thumb_cover_url("https://i.scdn.co/image/ab67616d0000b273abcdef1234", true),
+            "https://i.scdn.co/image/ab67616d00004851abcdef1234"
+        );
+        assert_eq!(
+            thumb_cover_url("https://i.scdn.co/image/ab67616d0000b273abcdef1234", false),
+            "https://i.scdn.co/image/ab67616d00001e02abcdef1234"
+        );
+        assert_eq!(
+            thumb_cover_url("https://avatars.yandex.net/get-music-content/123/abc/600x600", true),
+            "https://avatars.yandex.net/get-music-content/123/abc/100x100"
+        );
+        assert_eq!(
+            thumb_cover_url("https://avatars.yandex.net/get-music-content/123/abc/600x600", false),
+            "https://avatars.yandex.net/get-music-content/123/abc/200x200"
+        );
+        assert_eq!(
+            thumb_cover_url("https://i1.sndcdn.com/artworks-xyz-t500x500.jpg", true),
+            "https://i1.sndcdn.com/artworks-xyz-large.jpg"
+        );
+        assert_eq!(thumb_cover_url("", true), "");
     }
 }

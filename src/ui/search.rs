@@ -1,5 +1,5 @@
 use crate::ui::icons::*;
-use crate::ui::AppState;
+use crate::ui::{thumb_cover_url, AppState};
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -142,7 +142,7 @@ pub fn SearchView() -> Element {
                     div { style: "padding:32px 0;color:#b3b3b3;font-size:15px;", "Ищу «{q}»..." }
                 } else {
                     // Фильтры-таблетки результатов
-                    div { style: "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;",
+                    div { class: "home-pills", style: "margin-bottom:14px;",
                         button { class: if cur_stab == SearchTab::All { "pill active" } else { "pill" }, onclick: move |_| stab.set(SearchTab::All), "Все" }
                         button { class: if cur_stab == SearchTab::Tracks { "pill active" } else { "pill" }, onclick: move |_| stab.set(SearchTab::Tracks), "Треки" }
                         button { class: if cur_stab == SearchTab::Artists { "pill active" } else { "pill" }, onclick: move |_| stab.set(SearchTab::Artists), "Исполнители" }
@@ -222,7 +222,7 @@ pub fn SearchView() -> Element {
                                             div {
                                                 class: "top-result-card",
                                                 onclick: move |_| state.open_artist(art_name.clone(), art_id.clone()),
-                                                img { class: "top-result-img", src: "{top_tr.cover_url}" }
+                                                img { class: "top-result-img", src: "{thumb_cover_url(&top_tr.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                 div { class: "top-result-title", "{top_tr.title}" }
                                                 div { style: "display:flex;align-items:center;gap:8px;font-size:13px;color:#b3b3b3;",
                                                     span { "Трек •" }
@@ -305,7 +305,7 @@ pub fn SearchView() -> Element {
                                                     let coords = ev.client_coordinates();
                                                     state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                                 },
-                                                img { class: "cover", src: "{tr.cover_url}" }
+                                                img { class: "cover", src: "{thumb_cover_url(&tr.cover_url, true)}", loading: "lazy", decoding: "async" }
                                                 div { class: "meta",
                                                     div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
                                                     div { class: "sub",
@@ -418,7 +418,7 @@ pub fn SearchView() -> Element {
                                             span { class: "row-play-hover", PlayIcon { size: 14 } }
                                         }
                                         div { class: "track-main",
-                                            img { class: "cover", src: "{tr.cover_url}" }
+                                            img { class: "cover", src: "{thumb_cover_url(&tr.cover_url, true)}", loading: "lazy", decoding: "async" }
                                             div { class: "meta",
                                                 div { class: if is_cur { "title active" } else { "title" }, "{tr.title}" }
                                                 div { class: "sub",
@@ -481,7 +481,7 @@ pub fn SearchView() -> Element {
                                     class: "card artist-card",
                                     onclick: move |_| state.open_artist(ar_name.clone(), ar_sp_id.clone()),
                                     div { class: "card-img-wrap",
-                                        img { src: "{ar.image_url}" }
+                                        img { src: "{thumb_cover_url(&ar.image_url, false)}", loading: "lazy", decoding: "async" }
                                         div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }
                                     }
                                     div { class: "card-name", "{ar.name}" }
@@ -503,7 +503,7 @@ pub fn SearchView() -> Element {
                                     class: "card",
                                     onclick: move |_| state.open_album(al_open.album.clone(), al_open.release_year.clone(), al_open.record_type.clone(), false),
                                     div { class: "card-img-wrap",
-                                        img { src: "{al.album.cover_url}" }
+                                        img { src: "{thumb_cover_url(&al.album.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
                                             onclick: move |ev| {
@@ -532,7 +532,7 @@ pub fn SearchView() -> Element {
                                     class: "card",
                                     onclick: move |_| state.open_playlist(pl_open.clone(), false),
                                     div { class: "card-img-wrap",
-                                        img { src: "{pl.cover_url}" }
+                                        img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
                                             onclick: move |ev| {
@@ -641,7 +641,7 @@ pub fn SearchView() -> Element {
                                                         }
                                                         div { class: "track-main",
                                                             if !utr.cover_url.is_empty() {
-                                                                img { class: "cover", src: "{utr.cover_url}" }
+                                                                img { class: "cover", src: "{thumb_cover_url(&utr.cover_url, true)}", loading: "lazy", decoding: "async" }
                                                             } else {
                                                                 div {
                                                                     class: "cover",

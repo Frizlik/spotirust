@@ -160,8 +160,9 @@ body.dynamic-theme,
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--encore-body-font-stack); }
-html, body { background: var(--bg-backdrop); color: var(--text-base); user-select: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; overscroll-behavior: none; overflow: hidden; height: 100%; width: 100%; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
-.shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100vw; overflow: hidden; background: var(--bg-backdrop); position: relative; transition: background-color 0.25s ease; }
+html, body { background: var(--bg-backdrop); color: var(--text-base); -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; overscroll-behavior: none; overflow: hidden; overflow-x: hidden; height: 100%; width: 100%; max-width: 100vw; touch-action: pan-y; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100%; max-width: 100vw; overflow: hidden; overflow-x: hidden; overscroll-behavior: none; background: var(--bg-backdrop); position: relative; transition: background-color 0.25s ease; }
 
 /* === ГЛОБАЛЬНЫЙ ФОНОВЫЙ КЛИП + СТЕКЛЯННАЯ ПРОЗРАЧНОСТЬ ИНТЕРФЕЙСА === */
 .global-bg-stage { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; background: #000000; }
@@ -828,6 +829,7 @@ body.dynamic-theme .home-grad,
 .modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; flex-wrap: wrap; }
 
 /* === МОБИЛЬНЫЙ МИНИ-ПЛЕЕР, НАВИГАЦИЯ И FULLSCREEN NOW PLAYING (< 900px) === */
+.mob-status-shield { display: none; }
 .mob-home-avatar { display: none; }
 .mob-back-fab { display: none; }
 .mob-profile-backdrop { display: none; }
@@ -869,15 +871,27 @@ body.dynamic-theme .home-grad,
 @media (max-width: 899px) {
   /* Скрываем десктопный хром — нативный 1-в-1 Spotify Mobile */
   .topbar, .left-col, .right-col, .player-bar { display: none !important; }
-  .workspace { padding: 0; gap: 0; flex: 1; min-height: 0; }
-  .center-col { border-radius: 0; border: none; width: 100%; height: 100%; }
-  .center-scroll { -webkit-overflow-scrolling: touch; }
-  .center-pad { padding: 0 12px calc(136px + env(safe-area-inset-bottom)); }
+  .workspace { padding: 0; gap: 0; flex: 1; min-height: 0; width: 100%; max-width: 100vw; overflow-x: hidden; }
+  .center-col { border-radius: 0; border: none; width: 100%; max-width: 100vw; height: 100%; overflow-x: hidden; }
+  .center-scroll { -webkit-overflow-scrolling: touch; overflow-x: hidden; overscroll-behavior-y: contain; touch-action: pan-y; width: 100%; max-width: 100vw; }
+  .center-pad { padding: 0 12px calc(136px + env(safe-area-inset-bottom)); width: 100%; max-width: 100%; min-width: 0; overflow-x: hidden; }
   .mob-safe-top { padding-top: calc(14px + env(safe-area-inset-top)) !important; }
 
+  /* Фиксированная верхняя подложка под часы и Dynamic Island — контент при скролле не наезжает на статус-бар */
+  .mob-status-shield { display: block; position: fixed; top: 0; left: 0; right: 0; height: calc(env(safe-area-inset-top) + 6px); z-index: 126; pointer-events: none; background: linear-gradient(180deg, rgba(0, 0, 0, 0.94) 0%, rgba(0, 0, 0, 0.72) 72%, rgba(0, 0, 0, 0) 100%); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+
+  /* Убираем тяжёлый backdrop-filter со скроллящихся карточек и списков на iOS ради плавных 60-120 FPS */
+  .shell.glass-ui .left-col,
+  .shell.glass-ui .center-col,
+  .shell.glass-ui .right-col,
+  .shell.glass-ui .card,
+  .shell.glass-ui .settings-card,
+  .shell.glass-ui .top-result-card,
+  .shell.glass-ui .track-table-head { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+
   /* Мобильная шапка на Главной: круглая аватарка + горизонтальные таблетки в одну строку */
-  .home-grad { padding: calc(12px + env(safe-area-inset-top)) 12px 6px; }
-  .home-pills { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; margin-bottom: 14px; padding-bottom: 2px; }
+  .home-grad { padding: calc(12px + env(safe-area-inset-top)) 12px 6px; width: 100%; max-width: 100%; overflow-x: hidden; }
+  .home-pills { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; touch-action: pan-x pan-y; -webkit-overflow-scrolling: touch; scrollbar-width: none; margin-bottom: 14px; padding-bottom: 2px; max-width: 100%; }
   .home-pills::-webkit-scrollbar { display: none; }
   .home-pills .pill { flex-shrink: 0; white-space: nowrap; height: 32px; padding: 0 14px; font-size: 13px; font-weight: 600; }
   .mob-home-avatar { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 9999px; background: var(--accent); color: #000000; font-size: 14px; font-weight: 900; border: none; flex-shrink: 0; cursor: pointer; }
@@ -890,16 +904,16 @@ body.dynamic-theme .home-grad,
   .mob-profile-sheet { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 12px; right: 12px; top: calc(52px + env(safe-area-inset-top)); z-index: 250; background: var(--background-elevated-base); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 14px; padding: 16px; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72); }
 
   /* Быстрая сетка 2 колонки: 56px, без правого 48px отступа, текст в 2 строки полностью читаем */
-  .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
-  .quick-tile { height: 56px; gap: 8px; padding: 0 8px 0 0; border-radius: 6px; background: #242424; }
+  .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; width: 100%; max-width: 100%; }
+  .quick-tile { height: 56px; gap: 8px; padding: 0 8px 0 0; border-radius: 6px; background: #242424; min-width: 0; max-width: 100%; }
   .quick-tile img, .quick-tile-box { width: 56px; height: 56px; border-radius: 6px 0 0 6px; box-shadow: none; }
   .quick-tile .quick-play { display: none !important; }
   .quick-tile-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 700; line-height: 1.2; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: normal; overflow-wrap: break-word; }
 
-  /* Горизонтальные свайп-карусели 148px */
-  .section-head { margin: 20px 0 10px; }
-  .section-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
-  .h-scroll { display: flex; overflow-x: auto; gap: 12px; padding-bottom: 6px; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  /* Горизонтальные свайп-карусели 148px — единственный разрешённый горизонтальный скролл */
+  .section-head { margin: 20px 0 10px; max-width: 100%; min-width: 0; }
+  .section-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .h-scroll { display: flex; overflow-x: auto; overscroll-behavior-x: contain; touch-action: pan-x pan-y; gap: 12px; padding-bottom: 6px; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; scrollbar-width: none; max-width: 100%; }
   .h-scroll::-webkit-scrollbar { display: none; }
   .card { width: 148px; padding: 0; background: transparent; border-radius: 0; scroll-snap-align: start; }
   .card:hover { background: transparent; }
@@ -920,32 +934,37 @@ body.dynamic-theme .home-grad,
   .login-modal-title { font-size: 24px; line-height: 1.2; word-break: normal; overflow-wrap: break-word; }
   .modal-input { font-size: 16px; }
 
-  /* Экраны поиска, плейлиста, артиста, текста, настроек и статистики */
-  .top-search-wrap { min-width: 0; max-width: 100%; }
-  .top-search-input { font-size: 16px; }
-  .genre-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  /* Экраны поиска, плейлиста, артиста, текста, настроек и статистики — жёстко в рамках 100vw */
+  .top-search-wrap { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .top-search-input { font-size: 16px; min-width: 0; width: 100%; }
+  .genre-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; max-width: 100%; }
+  .genre-tile { min-width: 0; max-width: 100%; }
   .genre-title { font-size: 16px; }
-  .search-top-grid { grid-template-columns: 1fr; }
-  .pl-hero { flex-direction: column; align-items: flex-start; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; }
+  .search-top-grid { grid-template-columns: minmax(0, 1fr); width: 100%; max-width: 100%; }
+  .search-top-grid > div { min-width: 0; max-width: 100%; overflow: hidden; }
+  .top-result-card { width: 100%; max-width: 100%; min-width: 0; overflow: hidden; }
+  .top-result-title { font-size: 24px; word-break: break-word; }
+  .pl-hero { flex-direction: column; align-items: flex-start; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; width: 100%; max-width: 100%; overflow: hidden; }
   .pl-hero-cover, .pl-hero-liked { width: 164px; height: 164px; margin: 0 auto; }
-  .pl-hero-title { font-size: 26px; }
-  .action-bar { padding: 14px 16px 12px; }
+  .pl-hero-title { font-size: 26px; max-width: 100%; }
+  .action-bar { padding: 14px 16px 12px; max-width: 100%; }
   .pl-filter-input { width: 100%; margin-left: 0; font-size: 16px; }
-  .artist-hero-spotify { flex-direction: column; align-items: flex-start; gap: 14px; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; min-height: auto; }
+  .artist-hero-spotify { flex-direction: column; align-items: flex-start; gap: 14px; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; min-height: auto; width: 100%; max-width: 100%; overflow: hidden; }
   .artist-hero-avatar { width: 140px; height: 140px; }
-  .artist-hero-name-xl { font-size: 36px; letter-spacing: -1px; }
+  .artist-hero-name-xl { font-size: 36px; letter-spacing: -1px; max-width: 100%; }
 
   /* Чистые мобильные строки треков без десктопной шапки таблицы (# / Альбом / Дата добавления) */
   .track-table-head { display: none !important; }
   .track-num-cell, .track-album, .track-date, .track-plays { display: none !important; }
-  .track-row, .track-row.compact, .track-row.album-mode { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; height: 64px; margin: 0; padding: 0 12px; }
-  .track-row .track-main { min-width: 0; gap: 12px; }
-  .track-row .track-main .cover { width: 48px; height: 48px; border-radius: 4px; }
+  .track-row, .track-row.compact, .track-row.album-mode { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; height: 64px; margin: 0; padding: 0 12px; width: 100%; max-width: 100%; box-sizing: border-box; }
+  .track-row .track-main { min-width: 0; max-width: 100%; gap: 12px; }
+  .track-row .track-main .cover { width: 48px; height: 48px; border-radius: 4px; flex-shrink: 0; }
   .track-row .track-main .meta { min-width: 0; flex: 1; }
   .track-row .track-main .title, .track-row .track-main .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .track-row .track-actions-cell { gap: 4px; }
+  .track-row .track-actions-cell { gap: 4px; flex-shrink: 0; }
   .track-row .row-action-btn { opacity: 1; padding: 6px; }
   .track-row .dur { display: none; }
+  .row { max-width: 100%; min-width: 0; }
 
   /* Полноэкранный «Плеер и текст»: отдельный скроллящийся контейнер текста с автоскроллом */
   .lyrics-stage { padding: calc(20px + env(safe-area-inset-top)) 16px calc(140px + env(safe-area-inset-bottom)); }

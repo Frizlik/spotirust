@@ -1,7 +1,7 @@
 use crate::artist as artist_api;
 use crate::spotify::Track;
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, AppState, LoadState};
+use crate::ui::{accent_color_for, thumb_cover_url, AppState, LoadState};
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -396,7 +396,7 @@ pub fn ArtistView() -> Element {
                                                 span { class: "row-play-hover", PlayIcon { size: 14, color: "#FFFFFF" } }
                                             }
                                             div { class: "track-main",
-                                                img { class: "cover", style: "width:40px;height:40px;", src: "{item.track.cover_url}" }
+                                                img { class: "cover", style: "width:40px;height:40px;", src: "{thumb_cover_url(&item.track.cover_url, true)}", loading: "lazy", decoding: "async" }
                                                 div { class: "meta",
                                                     div { class: if is_cur { "title active" } else { "title" }, "{item.track.title}" }
                                                     div { class: "sub",
@@ -597,7 +597,7 @@ pub fn ArtistView() -> Element {
                                                                         }
                                                                         div { class: "track-main",
                                                                             if !utr.cover_url.is_empty() {
-                                                                                img { class: "cover", style: "width:40px;height:40px;", src: "{utr.cover_url}" }
+                                                                                img { class: "cover", style: "width:40px;height:40px;", src: "{thumb_cover_url(&utr.cover_url, true)}", loading: "lazy", decoding: "async" }
                                                                             } else {
                                                                                 div {
                                                                                     class: "cover",
@@ -680,7 +680,7 @@ pub fn ArtistView() -> Element {
                                                         class: "card",
                                                         onclick: move |_| state.open_album(da_open.album.clone(), da_open.release_year.clone(), da_open.record_type.clone(), false),
                                                         div { class: "card-img-wrap",
-                                                            img { src: "{da.album.cover_url}" }
+                                                            img { src: "{thumb_cover_url(&da.album.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                             div {
                                                                 class: "card-play",
                                                                 onclick: move |ev| {
@@ -778,7 +778,7 @@ pub fn ArtistView() -> Element {
                                                 class: "card artist-card",
                                                 onclick: move |_| state.open_artist(rel_name.clone(), rel_id.clone()),
                                                 div { class: "card-img-wrap",
-                                                    img { src: "{rel.image_url}" }
+                                                    img { src: "{thumb_cover_url(&rel.image_url, false)}", loading: "lazy", decoding: "async" }
                                                     div { class: "card-play", PlayIcon { size: 20, color: "#000000" } }
                                                 }
                                                 div { class: "card-name", "{rel.name}" }

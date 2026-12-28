@@ -1,5 +1,5 @@
 use crate::ui::icons::*;
-use crate::ui::{extract_library_artists, AppState, LeftFilter, LeftSort, Page};
+use crate::ui::{extract_library_artists, thumb_cover_url, AppState, LeftFilter, LeftSort, Page};
 use dioxus::prelude::*;
 
 #[component]
@@ -300,7 +300,7 @@ pub fn Sidebar() -> Element {
                                     title: "{pl.name} • {pl.owner}",
                                     onclick: move |_| state.open_playlist(pl_click.clone(), false),
                                     if !pl.cover_url.is_empty() {
-                                        img { class: "cover", src: "{pl.cover_url}" }
+                                        img { class: "cover", src: "{thumb_cover_url(&pl.cover_url, true)}", loading: "lazy", decoding: "async" }
                                     } else {
                                         div {
                                             class: "cover",
@@ -345,7 +345,7 @@ pub fn Sidebar() -> Element {
                                         title: "{aname}",
                                         onclick: move |_| state.open_artist(a_click.clone(), id_click.clone()),
                                         if !cov.is_empty() {
-                                            img { class: "cover round", src: "{cov}" }
+                                            img { class: "cover round", src: "{thumb_cover_url(&cov, true)}", loading: "lazy", decoding: "async" }
                                         } else {
                                             div {
                                                 class: "cover round",
@@ -380,7 +380,7 @@ pub fn Sidebar() -> Element {
                                     title: "{alb.name} • {alb.artist}",
                                     onclick: move |_| state.open_album(alb_click.clone(), String::new(), "Альбом".into(), false),
                                     if !alb.cover_url.is_empty() {
-                                        img { class: "cover", src: "{alb.cover_url}" }
+                                        img { class: "cover", src: "{thumb_cover_url(&alb.cover_url, true)}", loading: "lazy", decoding: "async" }
                                     } else {
                                         div {
                                             class: "cover",

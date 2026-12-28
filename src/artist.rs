@@ -1,4 +1,4 @@
-use crate::auth::{SpotifySession, WEB_UA};
+use crate::auth::SpotifySession;
 use crate::spotify::{self, Album, Track};
 use regex::Regex;
 use std::collections::HashMap;
@@ -63,18 +63,7 @@ struct SpotifyPublicArtist {
 }
 
 fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(WEB_UA)
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(12)
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    crate::http_client::fast_search_client()
 }
 
 fn ssr_client() -> &'static reqwest::Client {

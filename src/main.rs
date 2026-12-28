@@ -6,6 +6,8 @@ mod auth;
 mod cookies;
 mod desktop_tray;
 mod discord_rpc;
+mod http_client;
+mod ios_widget;
 mod library;
 mod local_files;
 mod lyrics;
@@ -2150,6 +2152,27 @@ if (!window.__spEscFsBound) {
                         }
                         media_controls::MediaKeyEvent::SeekTo(sec) => {
                             let _ = document::eval(&format!("window.__spDeck?.seekToSec({sec:.2})"));
+                        }
+                    }
+                }
+
+                while let Some(wcmd) = ios_widget::poll_command() {
+                    match wcmd.as_str() {
+                        "playpause" => state.toggle_play(),
+                        "next" => state.play_next_track(),
+                        "prev" => state.play_prev_track(),
+                        "open" => {
+                            if state.current_track.read().is_some() {
+                                let mut mnp = state.show_mobile_now_playing;
+                                mnp.set(true);
+                            }
+                        }
+                        other => {
+                            if let Some(idx_s) = other.strip_prefix("recent:") {
+                                if let Ok(idx) = idx_s.parse::<usize>() {
+                                    state.open_recent_by_index(idx);
+                                }
+                            }
                         }
                     }
                 }

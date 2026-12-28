@@ -1,5 +1,5 @@
 use crate::ui::icons::*;
-use crate::ui::{extract_library_artists, AppState, Page, RecentItem};
+use crate::ui::{extract_library_artists, thumb_cover_url, AppState, Page, RecentItem};
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,7 +135,7 @@ pub fn HomeView() -> Element {
                                 key: "qt-{pl.id}",
                                 class: "quick-tile",
                                 onclick: move |_| state.open_playlist(pl_open.clone(), false),
-                                img { src: "{pl.cover_url}" }
+                                img { src: "{thumb_cover_url(&pl.cover_url, true)}", loading: "lazy", decoding: "async" }
                                 div { class: "quick-tile-name", "{pl.name}" }
                                 div {
                                     class: "quick-play",
@@ -219,7 +219,7 @@ pub fn HomeView() -> Element {
                                 class: "card",
                                 onclick: move |_| state.open_playlist(pl_open.clone(), false),
                                 div { class: "card-img-wrap",
-                                    img { src: "{pl.cover_url}" }
+                                    img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                     div {
                                         class: "card-play",
                                         onclick: move |ev| {
@@ -252,7 +252,7 @@ pub fn HomeView() -> Element {
                                     class: "card",
                                     onclick: move |_| state.open_album(alb_open.clone(), String::new(), "Альбом".into(), false),
                                     div { class: "card-img-wrap",
-                                        img { src: "{alb.cover_url}" }
+                                        img { src: "{thumb_cover_url(&alb.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
                                             onclick: move |ev| {
@@ -286,7 +286,7 @@ pub fn HomeView() -> Element {
                                     class: "card",
                                     onclick: move |_| state.open_playlist(pl_open.clone(), false),
                                     div { class: "card-img-wrap",
-                                        img { src: "{pl.cover_url}" }
+                                        img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
                                             onclick: move |ev| {
@@ -325,7 +325,7 @@ pub fn HomeView() -> Element {
                                                 class: "card",
                                                 onclick: move |_| state.open_playlist(pl_open.clone(), false),
                                                 div { class: "card-img-wrap",
-                                                    img { src: "{pl.cover_url}" }
+                                                    img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                     div {
                                                         class: "card-play",
                                                         onclick: move |ev| {
@@ -353,7 +353,7 @@ pub fn HomeView() -> Element {
                                                 onclick: move |_| state.open_artist(a_click.clone(), id_click.clone()),
                                                 div { class: "card-img-wrap",
                                                     if !image_url.is_empty() {
-                                                        img { src: "{image_url}" }
+                                                        img { src: "{thumb_cover_url(&image_url, false)}", loading: "lazy", decoding: "async" }
                                                     } else {
                                                         div {
                                                             style: "width:148px;height:148px;border-radius:999px;background:linear-gradient(135deg,#1DB954,#1e3264);display:flex;align-items:center;justify-content:center;font-size:46px;font-weight:900;color:#fff;",
@@ -383,7 +383,7 @@ pub fn HomeView() -> Element {
                                                 class: "card",
                                                 onclick: move |_| state.open_album(alb_open.clone(), String::new(), "Альбом".into(), false),
                                                 div { class: "card-img-wrap",
-                                                    img { src: "{alb.cover_url}" }
+                                                    img { src: "{thumb_cover_url(&alb.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                     div {
                                                         class: "card-play",
                                                         onclick: move |ev| {
@@ -429,7 +429,7 @@ pub fn HomeView() -> Element {
                                                     state.open_track_menu(tr_ctx.clone(), coords.x, coords.y);
                                                 },
                                                 div { class: "card-img-wrap",
-                                                    img { src: "{tr.cover_url}" }
+                                                    img { src: "{thumb_cover_url(&tr.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                     div {
                                                         class: "card-play",
                                                         onclick: move |ev| {
@@ -488,7 +488,7 @@ pub fn HomeView() -> Element {
                                             onclick: move |_| state.open_artist(a_click.clone(), id_click.clone()),
                                             div { class: "card-img-wrap",
                                                 if !cov.is_empty() {
-                                                    img { src: "{cov}" }
+                                                    img { src: "{thumb_cover_url(&cov, false)}", loading: "lazy", decoding: "async" }
                                                 } else {
                                                     div {
                                                         style: "width:148px;height:148px;border-radius:999px;background:linear-gradient(135deg,#1DB954,#1e3264);display:flex;align-items:center;justify-content:center;font-size:46px;font-weight:900;color:#fff;",

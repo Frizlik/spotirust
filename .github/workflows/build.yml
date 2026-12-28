@@ -230,11 +230,40 @@ jobs:
           fi
           echo "IOS_APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
           ls -la "$APP_DIR"
+      - name: Compile WidgetKit extension (SpotiRustWidget.appex)
+        run: |
+          set -o pipefail
+          WIDGET_APPEX="target/ios_widget/SpotiRustWidget.appex"
+          mkdir -p "$WIDGET_APPEX"
+          cp ios_widget/Info.plist "$WIDGET_APPEX/Info.plist"
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          if ! xcrun --sdk iphoneos swiftc \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0 \
+            -parse-as-library \
+            -application-extension \
+            -O \
+            -framework WidgetKit \
+            -framework SwiftUI \
+            -framework AppIntents \
+            -framework Foundation \
+            -framework UIKit \
+            ios_widget/SpotiRustWidget.swift \
+            -o "$WIDGET_APPEX/SpotiRustWidget" 2>&1 | tee /tmp/ios_widget.log; then
+            python3 - <<'PY'
+          txt = open('/tmp/ios_widget.log', encoding='utf-8', errors='replace').read()
+          for l in [x.strip() for x in txt.splitlines() if x.strip()][-12:]:
+              print("::error title=iOSWidget::" + l[:300])
+          PY
+            exit 1
+          fi
+          chmod +x "$WIDGET_APPEX/SpotiRustWidget"
+          ls -lh "$WIDGET_APPEX/SpotiRustWidget"
       - name: Patch Info.plist and package .ipa
         run: |
           set -o pipefail
           mkdir -p dist
-          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png 2>&1 | tee /tmp/ios_pack.log; then
+          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png target/ios_widget/SpotiRustWidget.appex 2>&1 | tee /tmp/ios_pack.log; then
             python3 - <<'PY'
           import os
           txt = open('/tmp/ios_pack.log', encoding='utf-8', errors='replace').read()

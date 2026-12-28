@@ -2,7 +2,7 @@
 """Patch a compiled iOS .app bundle for SpotiRust and package it into an .ipa.
 
 Usage:
-    python3 ios_patch/patch_ios_bundle.py <app_dir> <output_ipa> <version> <icon_png>
+    python3 ios_patch/patch_ios_bundle.py <app_dir> <output_ipa> <version> <icon_png> [widget_appex_dir]
 """
 
 from __future__ import annotations
@@ -105,6 +105,13 @@ def patch_info_plist(app_dir: str, version: str, icon_png: str) -> str:
             "UIDeviceFamily": [1, 2],
             "UILaunchScreen": {},
             "UIBackgroundModes": ["audio"],
+            "CFBundleURLTypes": [
+                {
+                    "CFBundleTypeRole": "Editor",
+                    "CFBundleURLName": "com.local.spotirust",
+                    "CFBundleURLSchemes": ["spotirust"],
+                }
+            ],
             "NSAppTransportSecurity": {
                 "NSAllowsLocalNetworking": True,
                 "NSAllowsArbitraryLoads": True,
@@ -141,7 +148,7 @@ def patch_info_plist(app_dir: str, version: str, icon_png: str) -> str:
     return exe_name
 
 
-def pack_ipa(app_dir: str, output_ipa: str, exe_name: str) -> None:
+def pack_ipa(app_dir: str, output_ipa: str, exe_name: str, widget_appex_dir: str | None = None) -> None:
     out_parent = os.path.dirname(os.path.abspath(output_ipa))
     if out_parent:
         os.makedirs(out_parent, exist_ok=True)
@@ -152,7 +159,20 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str) -> None:
         os.makedirs(payload_dir, exist_ok=True)
         shutil.copytree(app_dir, target_app, symlinks=True)
 
-        exe_rel = f"Payload/SpotiRust.app/{exe_name}"
+        exec_rels = {f"Payload/SpotiRust.app/{exe_name}"}
+        if widget_appex_dir and os.path.isdir(widget_appex_dir):
+            plugins_dir = os.path.join(target_app, "PlugIns")
+            os.makedirs(plugins_dir, exist_ok=True)
+            appex_name = os.path.basename(os.path.normpath(widget_appex_dir))
+            if not appex_name.endswith(".appex"):
+                appex_name = "SpotiRustWidget.appex"
+            dst_appex = os.path.join(plugins_dir, appex_name)
+            if os.path.exists(dst_appex):
+                shutil.rmtree(dst_appex)
+            shutil.copytree(widget_appex_dir, dst_appex, symlinks=True)
+            widget_bin_name = appex_name.removesuffix(".appex")
+            exec_rels.add(f"Payload/SpotiRust.app/PlugIns/{appex_name}/{widget_bin_name}")
+
         with zipfile.ZipFile(output_ipa, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for root, dirs, files in os.walk(payload_dir):
                 dirs.sort()
@@ -175,8 +195,8 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str) -> None:
                         zf.writestr(info, link_target.encode("utf-8"))
                         continue
 
-                    mode = 0o755 if rel_f == exe_rel else (stat.S_IMODE(os.stat(abs_f).st_mode) or 0o644)
-                    if os.name == "nt" and rel_f != exe_rel:
+                    mode = 0o755 if rel_f in exec_rels else (stat.S_IMODE(os.stat(abs_f).st_mode) or 0o644)
+                    if os.name == "nt" and rel_f not in exec_rels:
                         mode = 0o644
 
                     info = zipfile.ZipInfo(rel_f)
@@ -189,20 +209,22 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str) -> None:
 def main() -> int:
     if len(sys.argv) < 5:
         print(
-            "Usage: python3 ios_patch/patch_ios_bundle.py <app_dir> <output_ipa> <version> <icon_png>",
+            "Usage: python3 ios_patch/patch_ios_bundle.py <app_dir> <output_ipa> <version> <icon_png> [widget_appex_dir]",
             file=sys.stderr,
         )
         return 2
 
     app_dir, output_ipa, version, icon_png = sys.argv[1:5]
+    widget_appex_dir = sys.argv[5] if len(sys.argv) >= 6 and sys.argv[5].strip() else None
     if not os.path.isdir(app_dir):
         print(f"Error: app_dir not found: {app_dir}", file=sys.stderr)
         return 1
 
     exe_name = patch_info_plist(app_dir, version, icon_png)
-    pack_ipa(app_dir, output_ipa, exe_name)
+    pack_ipa(app_dir, output_ipa, exe_name, widget_appex_dir)
     size_mb = os.path.getsize(output_ipa) / (1024 * 1024)
-    print(f"Patched Info.plist (executable={exe_name}) and built {output_ipa} ({size_mb:.2f} MB)")
+    widget_note = f", widget={os.path.basename(widget_appex_dir)}" if widget_appex_dir and os.path.isdir(widget_appex_dir) else ""
+    print(f"Patched Info.plist (executable={exe_name}{widget_note}) and built {output_ipa} ({size_mb:.2f} MB)")
     return 0
 
 
