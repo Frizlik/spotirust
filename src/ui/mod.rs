@@ -278,6 +278,7 @@ pub struct AppState {
     pub translated_lyrics: Signal<Option<Vec<String>>>,
     pub show_translated_lyrics: Signal<bool>,
     pub translation_loading: Signal<bool>,
+    pub lyrics_offset_sec: Signal<f64>,
     pub local_files_enabled: Signal<bool>,
     pub local_files_dirs: Signal<Vec<String>>,
     pub local_tracks: Signal<Vec<Track>>,
@@ -1228,6 +1229,25 @@ impl AppState {
         }
     }
 
+    pub fn adjust_lyrics_offset(&self, delta_sec: f64) {
+        let mut sig = self.lyrics_offset_sec;
+        let next = (((*sig.read() + delta_sec).clamp(-15.0, 15.0)) * 10.0).round() / 10.0;
+        sig.set(next);
+        if let Some(tr) = self.current_track.read().as_ref() {
+            lyrics_api::set_lyrics_offset(&tr.id, next);
+        }
+        let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({next:.2})"));
+    }
+
+    pub fn reset_lyrics_offset(&self) {
+        let mut sig = self.lyrics_offset_sec;
+        sig.set(0.0);
+        if let Some(tr) = self.current_track.read().as_ref() {
+            lyrics_api::set_lyrics_offset(&tr.id, 0.0);
+        }
+        let _ = document::eval("window.__spDeck?.setLyricsOffset(0.0)");
+    }
+
     pub fn record_current_listen(&self, listened_secs: u64) {
         let cur_tr_opt = { self.current_track.read().clone() };
         if let Some(tr) = cur_tr_opt {
@@ -2115,7 +2135,7 @@ impl AppState {
             match target {
                 ActiveProvider::Spotify => {
                     if let Some(saved_web) = webapi::load_saved_web_session() {
-                        status.set("Восстанавливаю сессию Spotify...".into());
+                        eprintln!("[SpotiRust][session] Восстанавливаю сессию Spotify (web)...");
                         match webapi::profile_name(&saved_web).await {
                             Some(name) => {
                                 if *provider_gen.read() != pgen {
@@ -2146,7 +2166,7 @@ impl AppState {
                         }
                     }
                     if let Some(saved) = auth::load_saved_session() {
-                        status.set("Восстанавливаю сессию Spotify...".into());
+                        eprintln!("[SpotiRust][session] Восстанавливаю сессию Spotify (OAuth)...");
                         match auth::ensure_valid_session(saved).await {
                             Ok(valid) => {
                                 if *provider_gen.read() != pgen {
@@ -2174,15 +2194,14 @@ impl AppState {
                                 if *provider_gen.read() != pgen {
                                     return;
                                 }
-                                is_err.set(true);
-                                status.set(e);
+                                eprintln!("[SpotiRust][session] Spotify OAuth restore error: {e}");
                             }
                         }
                     }
                 }
                 ActiveProvider::Yandex => {
                     if let Some(saved_ym) = yandex::load_saved_session() {
-                        status.set("Восстанавливаю сессию Яндекс Музыки...".into());
+                        eprintln!("[SpotiRust][session] Восстанавливаю сессию Яндекс Музыки...");
                         match yandex::verify_token(&saved_ym.access_token).await {
                             Ok(valid) => {
                                 if *provider_gen.read() != pgen {
@@ -2371,10 +2390,7 @@ impl AppState {
         };
 
         let task = spawn_forever(async move {
-            is_err.set(false);
-            if !had_warm_cache {
-                status.set(format!("Синхронизирую медиатеку {prov_label}..."));
-            }
+            eprintln!("[SpotiRust][sync] Синхронизирую медиатеку {prov_label}...");
 
             let liked_label = if prov == ActiveProvider::Yandex {
                 "Мне нравится"
@@ -2389,8 +2405,8 @@ impl AppState {
                 library::get_new_releases(&tok),
                 library::get_made_for_you_mixes(&tok),
                 library::get_all_liked_tracks(&tok, |loaded, total| {
-                    if !had_warm_cache && *provider_gen.read() == pgen {
-                        status.set(format!("Синхронизация «{liked_label}»: {loaded} / {total}..."));
+                    if *provider_gen.read() == pgen {
+                        eprintln!("[SpotiRust][sync] {liked_label}: {loaded}/{total}");
                     }
                 })
             );
@@ -2463,10 +2479,9 @@ impl AppState {
                         liked_ids.set(ids);
                         liked_cache.set(all_liked);
                     }
-                    is_err.set(false);
-                    status.set(String::new());
                 }
                 Err(e) => {
+                    eprintln!("[SpotiRust][sync] Ошибка загрузки треков: {e}");
                     if !had_warm_cache {
                         is_err.set(true);
                         status.set(format!("Ошибка загрузки треков: {e}"));
@@ -2541,6 +2556,10 @@ impl AppState {
         status.set(String::new());
 
         let dyn_on = { *self.dynamic_theme_enabled.read() };
+        let lyr_off = lyrics_api::get_lyrics_offset(&track.id);
+        let mut lyr_off_sig = self.lyrics_offset_sec;
+        lyr_off_sig.set(lyr_off);
+        let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
         self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
         self.sync_external_presence(0.0);
 
@@ -2899,16 +2918,14 @@ impl AppState {
             let pname = pl.name.clone();
             let powner = pl.owner.clone();
             let pcover = pl.cover_url.clone();
-            is_err.set(false);
-            status.set(format!("Загружаю «{pname}»..."));
+            eprintln!("[SpotiRust][playlist] Загружаю «{pname}»...");
             spawn_forever(async move {
                 match library::get_all_playlist_tracks(&pid, &t, |loaded, total| {
-                    status.set(format!("Загружаю «{pname}»: {loaded} / {total}..."));
+                    eprintln!("[SpotiRust][playlist] {pname}: {loaded}/{total}");
                 })
                 .await
                 {
                     Ok(res) => {
-                        status.set(String::new());
                         state.open_playlist_view(
                             pname,
                             format!("Плейлист • {powner}"),
@@ -3428,7 +3445,6 @@ impl AppState {
         let mut search_unreleased = self.search_unreleased;
         let mut search_unreleased_loading = self.search_unreleased_loading;
         let mut status = self.status;
-        let mut is_err = self.is_err;
 
         let q = raw_query.trim().to_string();
         if show_status {
@@ -3464,8 +3480,7 @@ impl AppState {
         let pgen = *provider_gen.read();
         search_loading.set(true);
         if show_status {
-            is_err.set(false);
-            status.set(format!("Ищу «{q}»..."));
+            eprintln!("[SpotiRust][search] Ищу «{q}»...");
         }
         spawn_forever(async move {
             // СТРОГАЯ ИЗОЛЯЦИЯ: если выбран Yandex — ищем ТОЛЬКО в Яндекс Музыке (ноль запросов к Spotify!)
@@ -3669,9 +3684,8 @@ impl AppState {
             return;
         };
         let pool = self.liked_cache.read().clone();
-        is_err.set(false);
         let prov_name = active_prov.display_name();
-        status.set(format!("Настраиваю «Мою волну» из {prov_name}..."));
+        eprintln!("[SpotiRust][wave] Настраиваю «Мою волну» из {prov_name}...");
         spawn_forever(async move {
             match library::generate_my_wave(&pool, &tok).await {
                 Ok(wave) => {
@@ -3679,7 +3693,6 @@ impl AppState {
                         return;
                     }
                     let cov = wave.first().map(|t| t.cover_url.clone()).unwrap_or_default();
-                    status.set(String::new());
                     let sub = match active_prov {
                         ActiveProvider::Spotify => "ПЕРСОНАЛЬНЫЙ МИКС • SPOTIFY".to_string(),
                         ActiveProvider::Yandex => "ПЕРСОНАЛЬНЫЙ МИКС • ЯНДЕКС МУЗЫКА".to_string(),
@@ -3714,13 +3727,11 @@ impl AppState {
             self.open_artist(track.artist.clone(), Some(track.artist_id.clone()));
             return;
         };
-        is_err.set(false);
-        status.set(format!("Запускаю радио по треку «{}»...", track.title));
+        eprintln!("[SpotiRust][radio] Запускаю радио по треку «{}»...", track.title);
         spawn_forever(async move {
             match library::get_radio_for_track(&track, &tok).await {
                 Ok(radio) if !radio.is_empty() => {
                     let cov = radio.first().map(|t| t.cover_url.clone()).unwrap_or_default();
-                    status.set(String::new());
                     state.open_playlist_view(
                         format!("Радио: {}", track.title),
                         format!("РАДИО • {}", track.artist),

@@ -5,9 +5,9 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>ru</string>
     <key>CFBundleDisplayName</key>
-    <string>SpotiRust Виджет</string>
+    <string>SpotiRust</string>
     <key>CFBundleExecutable</key>
-    <string>SpotiRustWidget</string>
+    <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
     <string>com.local.spotirust.SpotiRustWidget</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -17,11 +17,24 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.20.0</string>
+    <string>1.20.1</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>iPhoneOS</string>
+    </array>
     <key>CFBundleVersion</key>
-    <string>1.20.0</string>
+    <string>1.20.1</string>
+    <key>DTPlatformName</key>
+    <string>iphoneos</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
     <key>MinimumOSVersion</key>
-    <string>17.0</string>
+    <string>16.0</string>
+    <key>UIDeviceFamily</key>
+    <array>
+        <integer>1</integer>
+        <integer>2</integer>
+    </array>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key>

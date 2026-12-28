@@ -243,6 +243,7 @@ fn App() -> Element {
         translated_lyrics: use_signal(|| Option::<Vec<String>>::None),
         show_translated_lyrics: use_signal(|| false),
         translation_loading: use_signal(|| false),
+        lyrics_offset_sec: use_signal(|| 0.0f64),
         local_files_enabled: use_signal(move || cfg_local_on),
         local_files_dirs: use_signal(move || cfg_local_dirs.clone()),
         local_tracks: use_signal(Vec::<Track>::new),
@@ -363,6 +364,9 @@ window.__spDeck = window.__spDeck || (function() {
     let lastThemeCover = '';
     let shouldBePlaying = false;
     let lastMediaPosSyncMs = 0;
+    let lastNativeSyncMs = 0;
+    let lyricsOffsetSec = 0;
+    let pendingSeekSec = null;
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -576,24 +580,136 @@ window.__spDeck = window.__spDeck || (function() {
         const dur = el.duration;
         const pos = el.currentTime || 0;
         if (!isFinite(dur) || dur <= 0 || !isFinite(pos) || pos < 0) return;
+        const isPlaying = !!(el && el.getAttribute('src') && !el.paused && !el.ended);
         const now = Date.now();
-        if (!force && now - lastMediaPosSyncMs < 1500) return;
+        if (!force && now - lastMediaPosSyncMs < 1000) return;
         lastMediaPosSyncMs = now;
         try {
+            navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
             navigator.mediaSession.setPositionState({
                 duration: dur,
-                playbackRate: Math.max(0.5, Number(el.playbackRate) || 1.0),
+                playbackRate: isPlaying ? Math.max(0.5, Number(el.playbackRate) || 1.0) : 0.0,
                 position: Math.min(dur, Math.max(0, pos))
             });
         } catch (_) {}
     }
 
-    function bindMediaSessionHandlersOnce() {
-        if (!('mediaSession' in navigator) || window.__spMsBound) return;
-        window.__spMsBound = true;
+    function pushNativeMediaSync(forceEnforce) {
+        const now = Date.now();
+        if (!forceEnforce && now - lastNativeSyncMs < 1000) return;
+        lastNativeSyncMs = now;
+        const el = getAudio(activeDeck);
+        const src = (el && el.getAttribute('src')) || '';
+        const hasRealSrc = !!(el && src && !src.startsWith('data:audio/wav'));
+        const realPlaying = !!(hasRealSrc && !el.paused && !el.ended);
+        const cur = (hasRealSrc && isFinite(el.currentTime) && el.currentTime >= 0) ? el.currentTime : lastCurSec;
+        const dur = (hasRealSrc && isFinite(el.duration) && el.duration > 0) ? el.duration : lastDurSec;
+        lastPlaying = realPlaying;
+        const inp = document.getElementById('sp-media-sync');
+        if (inp) {
+            inp.value = (realPlaying ? '1' : '0') + '|' + Number(cur || 0).toFixed(2) + '|' + Number(dur || 0).toFixed(2) + '|' + (forceEnforce ? '1' : '0');
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    }
+
+    function bindMobileMiniPlayerSwipeOnce() {
+        if (window.__spMiniSwipeBound) return;
+        window.__spMiniSwipeBound = true;
+        let activeMini = null;
+        let trackEl = null;
+        let startX = 0;
+        let startY = 0;
+        let lastDx = 0;
+        let axis = null;
+        let swiped15 = false;
+
+        document.addEventListener('touchstart', (e) => {
+            if (!e.touches || e.touches.length !== 1) return;
+            const target = e.target;
+            if (!target || !target.closest) return;
+            const mini = target.closest('.mobile-mini-player');
+            if (!mini) return;
+            if (target.closest('button, [data-no-swipe]')) return;
+            activeMini = mini;
+            trackEl = mini.querySelector('.mob-mini-swipe-track');
+            startX = e.touches[0].clientX;
+            startY = e.touches[0].clientY;
+            lastDx = 0;
+            axis = null;
+            swiped15 = false;
+        }, { passive: true });
+
+        document.addEventListener('touchmove', (e) => {
+            if (!activeMini || !e.touches || e.touches.length !== 1) return;
+            const dx = e.touches[0].clientX - startX;
+            const dy = e.touches[0].clientY - startY;
+            if (axis === null && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+                axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+            }
+            if (axis !== 'x') return;
+            e.preventDefault();
+            lastDx = dx;
+            if (Math.abs(dx) > 15) swiped15 = true;
+            if (trackEl) {
+                const shift = Math.max(-110, Math.min(110, dx * 0.85));
+                trackEl.style.transition = 'none';
+                trackEl.style.transform = 'translateX(' + shift + 'px)';
+                trackEl.style.opacity = String(Math.max(0.35, 1 - Math.abs(shift) / 140));
+            }
+        }, { passive: false });
+
+        const finishSwipe = (isEnd) => {
+            if (!activeMini) return;
+            const el = trackEl;
+            const dx = lastDx;
+            const lockedX = axis === 'x';
+            if (swiped15) {
+                window.__spMiniSwipeSuppressClickUntil = Date.now() + 450;
+            }
+            if (el) {
+                el.style.transition = 'transform 0.2s ease-out, opacity 0.2s ease-out';
+                el.style.transform = 'translateX(0px)';
+                el.style.opacity = '1';
+            }
+            activeMini = null;
+            trackEl = null;
+            axis = null;
+            lastDx = 0;
+            swiped15 = false;
+
+            if (isEnd && lockedX) {
+                if (dx < -50) {
+                    const b = document.getElementById('sp-ms-next');
+                    if (b) b.click();
+                } else if (dx > 50) {
+                    const b = document.getElementById('sp-ms-prev');
+                    if (b) b.click();
+                }
+            }
+        };
+
+        document.addEventListener('touchend', () => finishSwipe(true), { passive: true });
+        document.addEventListener('touchcancel', () => finishSwipe(false), { passive: true });
+
+        document.addEventListener('click', (e) => {
+            if (Date.now() >= (window.__spMiniSwipeSuppressClickUntil || 0)) return;
+            const target = e.target;
+            if (!target || !target.closest) return;
+            if (!target.closest('.mobile-mini-player')) return;
+            if (target.closest('button, [data-no-swipe]')) return;
+            e.stopPropagation();
+            e.preventDefault();
+        }, true);
+    }
+
+    function applyMediaSessionHandlers() {
+        if (!('mediaSession' in navigator)) return;
         const bind = (act, fn) => {
             try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
         };
+        // Явно отключаем перемотку ±10с, чтобы на экране блокировки (iOS/Android/Windows) были «|<» и «>|»
+        bind('seekbackward', null);
+        bind('seekforward', null);
         bind('play', () => window.__spDeck?.play());
         bind('pause', () => window.__spDeck?.pause());
         bind('previoustrack', () => {
@@ -609,9 +725,10 @@ window.__spDeck = window.__spDeck || (function() {
                 window.__spDeck?.seekToSec(Number(details.seekTime));
             }
         });
-        // Явно отключаем seekbackward/seekforward, чтобы iOS показывал кнопки «Предыдущий / Следующий» вместо ±10 сек
-        bind('seekbackward', null);
-        bind('seekforward', null);
+    }
+
+    function bindMediaSessionHandlersOnce() {
+        applyMediaSessionHandlers();
     }
 
     function unlockDecks() {
@@ -877,17 +994,24 @@ window.__spDeck = window.__spDeck || (function() {
         return m + ':' + (s < 10 ? '0' : '') + s;
     }
 
-    function updateSyncedLyrics(curSec) {
+    function updateSyncedLyrics(curSec, forceIdx) {
         bindLyricsScrollPause();
         const nodes = document.querySelectorAll('.lyric-line[data-ts]');
         if (!nodes.length) { lastActiveLyricIdx = -1; return; }
         let activeIdx = -1;
-        for (let i = 0; i < nodes.length; i++) {
-            const ts = parseFloat(nodes[i].dataset.ts || '0');
-            if (curSec + 0.25 >= ts) activeIdx = i;
-            else break;
+        if (forceIdx != null && isFinite(Number(forceIdx))) {
+            const fi = Number(forceIdx) | 0;
+            if (fi >= 0 && fi < nodes.length) activeIdx = fi;
         }
-        if (activeIdx === lastActiveLyricIdx) return;
+        if (activeIdx < 0) {
+            const effectiveSec = (Number(curSec) || 0) + lyricsOffsetSec + 0.30;
+            for (let i = 0; i < nodes.length; i++) {
+                const ts = parseFloat(nodes[i].dataset.ts || '0');
+                if (effectiveSec >= ts) activeIdx = i;
+                else break;
+            }
+        }
+        if (forceIdx == null && activeIdx === lastActiveLyricIdx) return;
         lastActiveLyricIdx = activeIdx;
         for (let i = 0; i < nodes.length; i++) {
             nodes[i].classList.toggle('active', i === activeIdx);
@@ -1231,6 +1355,7 @@ window.__spDeck = window.__spDeck || (function() {
         window.addEventListener('focus', resumeIfNeededOnVisible);
 
         bindMediaSessionHandlersOnce();
+        bindMobileMiniPlayerSwipeOnce();
 
         [0, 1].forEach((idx) => {
             const el = getAudio(idx);
@@ -1242,19 +1367,28 @@ window.__spDeck = window.__spDeck || (function() {
             }
             el.addEventListener('loadedmetadata', () => {
                 if (idx !== activeDeck) return;
+                if (pendingSeekSec != null && isFinite(pendingSeekSec) && isFinite(el.duration) && el.duration > 0) {
+                    const target = Math.min(Math.max(0, el.duration - 0.1), Math.max(0, pendingSeekSec));
+                    pendingSeekSec = null;
+                    try { el.currentTime = target; } catch (_) {}
+                }
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
             });
             el.addEventListener('seeked', () => {
                 if (idx !== activeDeck) return;
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
             });
             el.addEventListener('play', () => {
                 if (idx !== activeDeck) return;
                 const src = el.getAttribute('src') || '';
                 if (src.startsWith('data:audio/wav')) return;
                 shouldBePlaying = true;
+                applyMediaSessionHandlers();
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
             });
             el.addEventListener('playing', () => {
                 if (idx !== activeDeck) return;
@@ -1262,6 +1396,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (src.startsWith('data:audio/wav')) return;
                 shouldBePlaying = true;
                 deckUnlocked[idx] = true;
+                applyMediaSessionHandlers();
                 resumeAnalyser();
                 applyRateToElement(el);
                 if (!fading) {
@@ -1270,7 +1405,17 @@ window.__spDeck = window.__spDeck || (function() {
                 startTransitionMonitor();
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
                 triggerState(true);
+                // Переприменяем команды и статус через 150 мс поверх WKWebView AVPlayer
+                setTimeout(() => {
+                    if (idx !== activeDeck) return;
+                    const s = el.getAttribute('src') || '';
+                    if (!s || s.startsWith('data:audio/wav')) return;
+                    applyMediaSessionHandlers();
+                    syncMediaSessionPosition(true);
+                    pushNativeMediaSync(true);
+                }, 150);
             });
             el.addEventListener('pause', () => {
                 if (idx !== activeDeck || el.ended || fading) return;
@@ -1279,6 +1424,7 @@ window.__spDeck = window.__spDeck || (function() {
                 stopTransitionMonitor();
                 syncMediaSessionPlaybackState(false);
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
                 triggerState(false);
             });
             el.addEventListener('timeupdate', () => {
@@ -1300,6 +1446,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (isFinite(dur) && dur > 0) {
                     updateProgressUi(cur, dur);
                     syncMediaSessionPosition(false);
+                    pushNativeMediaSync(false);
                     checkAutoTransition();
                 }
             });
@@ -1319,6 +1466,9 @@ window.__spDeck = window.__spDeck || (function() {
                 }
                 stopTransitionMonitor();
                 lastActiveLyricIdx = -1;
+                syncMediaSessionPlaybackState(false);
+                syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
                 const btn = document.getElementById('sp-ended-trigger');
                 if (btn) btn.click();
             });
@@ -1520,20 +1670,37 @@ window.__spDeck = window.__spDeck || (function() {
                 checkAutoTransition();
             }
         },
-        seekToSec(sec) {
-            const t = Math.max(0, Number(sec) || 0);
+        seekToSec(sec, lineIdx) {
+            const rawTarget = Math.max(0, Number(sec) || 0);
             if (fading) finishAudioFadeNow();
             const cur = getAudio(activeDeck);
             if (cur && cur.getAttribute('src')) {
                 initAudioGraphOnce();
                 resumeAnalyser();
-                cur.currentTime = t;
-                syncClipVideo(t, true);
+                const hasDur = isFinite(cur.duration) && cur.duration > 0;
+                const target = hasDur ? Math.min(Math.max(0, cur.duration - 0.1), rawTarget) : rawTarget;
+                if (cur.readyState >= 1) {
+                    pendingSeekSec = null;
+                    try { cur.currentTime = target; } catch (_) {}
+                } else {
+                    pendingSeekSec = target;
+                }
+                userScrollPauseUntil = 0;
+                lastCurSec = target;
+                updateProgressUi(target, hasDur ? cur.duration : lastDurSec);
+                updateSyncedLyrics(target, lineIdx);
+                syncClipVideo(target, true);
                 shouldBePlaying = true;
                 safePlay(cur);
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true);
                 checkAutoTransition();
             }
+        },
+        setLyricsOffset(sec) {
+            lyricsOffsetSec = isFinite(Number(sec)) ? Number(sec) : 0;
+            lastActiveLyricIdx = -1;
+            updateSyncedLyrics(lastCurSec);
         },
         setVolume(vol) {
             masterVol = Math.max(0, Math.min(100, Number(vol)));
@@ -1639,9 +1806,11 @@ window.__spDeck = window.__spDeck || (function() {
         setMediaSession(title, artist, album, coverUrl, playing) {
             if (!('mediaSession' in navigator)) return;
             try {
-                bindMediaSessionHandlersOnce();
+                applyMediaSessionHandlers();
                 if (title) {
-                    const artwork = coverUrl ? [{ src: coverUrl, sizes: '512x512' }] : [];
+                    const artwork = coverUrl
+                        ? [{ src: coverUrl, sizes: '512x512', type: 'image/jpeg' }]
+                        : [];
                     navigator.mediaSession.metadata = new MediaMetadata({
                         title: String(title),
                         artist: String(artist || ''),
@@ -2723,7 +2892,6 @@ if (!window.__spEscFsBound) {
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(true);
-                    state.sync_external_presence(0.0);
                 }
             }
             button {
@@ -2732,7 +2900,23 @@ if (!window.__spEscFsBound) {
                 onclick: move |_| {
                     let mut p = state.is_playing;
                     p.set(false);
-                    state.sync_external_presence(0.0);
+                }
+            }
+            input {
+                id: "sp-media-sync",
+                style: "{HIDDEN_ENGINE_STYLE}",
+                oninput: move |ev| {
+                    let val = ev.value();
+                    let mut parts = val.split('|');
+                    let playing = parts.next().map(|s| s == "1").unwrap_or(false);
+                    let pos_sec = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    let dur_sec = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    let force_enforce = parts.next().map(|s| s == "1").unwrap_or(false);
+                    let mut p = state.is_playing;
+                    if *p.read() != playing {
+                        p.set(playing);
+                    }
+                    media_controls::set_playback_ex(playing, pos_sec, dur_sec, force_enforce);
                 }
             }
             input {

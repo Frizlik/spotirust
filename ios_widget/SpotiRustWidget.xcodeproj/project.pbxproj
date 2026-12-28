@@ -1,0 +1,234 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA1000010000000000000001 /* SpotiRustWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000010000000000000001 /* SpotiRustWidget.swift */; };
+		AA1000020000000000000001 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA2000040000000000000001 /* WidgetKit.framework */; };
+		AA1000030000000000000001 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA2000050000000000000001 /* SwiftUI.framework */; };
+		AA1000040000000000000001 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AA2000060000000000000001 /* AppIntents.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AA2000010000000000000001 /* SpotiRustWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotiRustWidget.swift; sourceTree = "<group>"; };
+		AA2000020000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AA2000030000000000000001 /* SpotiRustWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SpotiRustWidget.entitlements; sourceTree = "<group>"; };
+		AA2000040000000000000001 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		AA2000050000000000000001 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		AA2000060000000000000001 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+		AA2000070000000000000001 /* SpotiRustWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SpotiRustWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA3000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000020000000000000001 /* WidgetKit.framework in Frameworks */,
+				AA1000030000000000000001 /* SwiftUI.framework in Frameworks */,
+				AA1000040000000000000001 /* AppIntents.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA4000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AA2000010000000000000001 /* SpotiRustWidget.swift */,
+				AA2000020000000000000001 /* Info.plist */,
+				AA2000030000000000000001 /* SpotiRustWidget.entitlements */,
+				AA4000020000000000000001 /* Frameworks */,
+				AA4000030000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA4000020000000000000001 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000040000000000000001 /* WidgetKit.framework */,
+				AA2000050000000000000001 /* SwiftUI.framework */,
+				AA2000060000000000000001 /* AppIntents.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		AA4000030000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000070000000000000001 /* SpotiRustWidget.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA5000010000000000000001 /* SpotiRustWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA7000020000000000000001 /* Build configuration list for PBXNativeTarget "SpotiRustWidget" */;
+			buildPhases = (
+				AA6000010000000000000001 /* Sources */,
+				AA3000010000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SpotiRustWidget;
+			productName = SpotiRustWidget;
+			productReference = AA2000070000000000000001 /* SpotiRustWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA8000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					AA5000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = AA7000010000000000000001 /* Build configuration list for PBXProject "SpotiRustWidget" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ru;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				ru,
+				en,
+				Base,
+			);
+			mainGroup = AA4000010000000000000001;
+			productRefGroup = AA4000030000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA5000010000000000000001 /* SpotiRustWidget */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA6000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000010000000000000001 /* SpotiRustWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA9000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA9000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AA9000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = SpotiRustWidget.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1.20.1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.20.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.spotirust.SpotiRustWidget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA9000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = SpotiRustWidget.entitlements;
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1.20.1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.20.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.spotirust.SpotiRustWidget;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA7000010000000000000001 /* Build configuration list for PBXProject "SpotiRustWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA9000010000000000000001 /* Debug */,
+				AA9000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA7000020000000000000001 /* Build configuration list for PBXNativeTarget "SpotiRustWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA9000030000000000000001 /* Debug */,
+				AA9000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AA8000010000000000000001 /* Project object */;
+}

@@ -871,9 +871,120 @@ async fn stream_upstream_to_socket(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string());
 
-    // Строгая обработка iOS probe (`Range: bytes=0-1`) и конечных диапазонов,
+    // Строгая обработка Range-запросов (iOS probe `bytes=0-1` И перемотка `bytes=S-E` / `bytes=S-`),
     // даже если апстрим CDN проигнорировал Range и вернул 200 OK со всем файлом!
     if status_code == 200 {
+        if let Some((req_start, req_end_opt)) = parsed_range {
+            let max_skip: u64 = 64 * 1024 * 1024;
+            if req_start > 0 && req_start <= max_skip {
+                if head_only {
+                    let Some(total) = upstream_cl else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    if req_start >= total {
+                        let resp_416 = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp_416.as_bytes()).await;
+                        return;
+                    }
+                    let eff_end = req_end_opt.unwrap_or(total - 1).min(total - 1);
+                    let eff_len = eff_end - req_start + 1;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Range: bytes {req_start}-{eff_end}/{total}\r\nContent-Length: {eff_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    return;
+                }
+
+                // Пропускаем первые `req_start` байт потока от 200 OK апстрима,
+                // чтобы перемотка на iOS/Desktop не сбрасывалась на 0:00!
+                let mut skipped: u64 = 0;
+                let mut leftover: Vec<u8> = Vec::new();
+                while skipped < req_start {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let need_skip = (req_start - skipped) as usize;
+                            if chunk.len() <= need_skip {
+                                skipped += chunk.len() as u64;
+                            } else {
+                                leftover.extend_from_slice(&chunk[need_skip..]);
+                                skipped = req_start;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if skipped < req_start {
+                    let resp_416 = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{skipped}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp_416.as_bytes()).await;
+                    return;
+                }
+
+                let total_opt = upstream_cl.filter(|&t| t > req_start);
+                let eff_end_opt = match (req_end_opt, total_opt) {
+                    (Some(re), Some(t)) => Some(re.min(t - 1)),
+                    (Some(re), None) => Some(re),
+                    (None, Some(t)) => Some(t - 1),
+                    (None, None) => None,
+                };
+                let max_bytes_opt = eff_end_opt.map(|e| e.saturating_sub(req_start).saturating_add(1));
+
+                let mut header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n"
+                );
+                if let (Some(e), Some(total)) = (eff_end_opt, total_opt) {
+                    header.push_str(&format!("Content-Range: bytes {req_start}-{e}/{total}\r\n"));
+                    header.push_str(&format!("Content-Length: {}\r\n", e - req_start + 1));
+                } else if let Some(e) = eff_end_opt {
+                    header.push_str(&format!("Content-Range: bytes {req_start}-{e}/*\r\n"));
+                    header.push_str(&format!("Content-Length: {}\r\n", e - req_start + 1));
+                } else if let Some(total) = total_opt {
+                    header.push_str(&format!(
+                        "Content-Range: bytes {req_start}-{}/{total}\r\n",
+                        total - 1
+                    ));
+                    header.push_str(&format!("Content-Length: {}\r\n", total - req_start));
+                }
+                header.push_str("Connection: close\r\n\r\n");
+
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                let mut sent: u64 = 0;
+                if !leftover.is_empty() {
+                    let take = max_bytes_opt
+                        .map(|m| (m as usize).min(leftover.len()))
+                        .unwrap_or(leftover.len());
+                    if socket.write_all(&leftover[..take]).await.is_err() {
+                        return;
+                    }
+                    sent += take as u64;
+                }
+                while max_bytes_opt.map(|m| sent < m).unwrap_or(true) {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let take = max_bytes_opt
+                                .map(|m| ((m - sent) as usize).min(chunk.len()))
+                                .unwrap_or(chunk.len());
+                            if socket.write_all(&chunk[..take]).await.is_err() {
+                                break;
+                            }
+                            sent += take as u64;
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = socket.flush().await;
+                return;
+            }
+        }
         if let Some((req_start, Some(req_end))) = parsed_range {
             let need = req_end.saturating_sub(req_start).saturating_add(1);
             if req_start == 0 && need <= 2 * 1024 * 1024 {
@@ -1048,6 +1159,91 @@ fn normalize_text(s: &str) -> String {
         .join(" ")
 }
 
+/// Агрессивная очистка названия для fallback-поиска (второй проход):
+/// убирает ВСЕ скобки `(...)`, `[...]`, `{...}` и хвосты `feat.` / `ft.` / `featuring` / `prod.`
+/// Например: `"Ирландец (Freestyle)"` -> `"Ирландец"`.
+pub(crate) fn strip_query_noise(raw: &str) -> String {
+    let mut no_brackets = String::with_capacity(raw.len());
+    let mut p = 0i32;
+    let mut b = 0i32;
+    let mut c = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                p += 1;
+                no_brackets.push(' ');
+            }
+            ')' => {
+                if p > 0 {
+                    p -= 1;
+                }
+                no_brackets.push(' ');
+            }
+            '[' => {
+                b += 1;
+                no_brackets.push(' ');
+            }
+            ']' => {
+                if b > 0 {
+                    b -= 1;
+                }
+                no_brackets.push(' ');
+            }
+            '{' => {
+                c += 1;
+                no_brackets.push(' ');
+            }
+            '}' => {
+                if c > 0 {
+                    c -= 1;
+                }
+                no_brackets.push(' ');
+            }
+            _ if p == 0 && b == 0 && c == 0 => no_brackets.push(ch),
+            _ => {}
+        }
+    }
+
+    static RE_CREDITS: OnceLock<Regex> = OnceLock::new();
+    let re_credits = RE_CREDITS.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|\s)(?:feat\.?|ft\.?|featuring|prod\.?(?:\s+by)?)\b.*$").unwrap()
+    });
+    let stripped = re_credits.replace_all(&no_brackets, " ");
+    let cleaned = stripped
+        .trim()
+        .trim_end_matches(|ch: char| matches!(ch, '-' | '—' | '–' | '/' | ',' | ':'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        crate::lyrics::clean_track_title(raw)
+    } else {
+        cleaned
+    }
+}
+
+/// Строит `(primary_query, fallback_query)` для поиска трека:
+/// - `primary_query`: `"{artist} {clean_title}"`
+/// - `fallback_query`: `Some("{artist} {stripped_title}")` без `(...)`, `[...]`, `feat.`, `ft.`, `prod.`, если отличается от первого.
+fn build_search_queries(artist: &str, title: &str) -> (String, Option<String>) {
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let clean_title = crate::lyrics::clean_track_title(title);
+    let stripped_title = strip_query_noise(title);
+    let primary_q = format!("{primary_artist} {clean_title}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fallback_q = format!("{primary_artist} {stripped_title}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !fallback_q.is_empty() && normalize_text(&fallback_q) != normalize_text(&primary_q) {
+        (primary_q, Some(fallback_q))
+    } else {
+        (primary_q, None)
+    }
+}
+
 fn extract_tokens(s: &str) -> Vec<String> {
     let norm = normalize_text(s);
     let mut out = Vec::new();
@@ -1140,7 +1336,9 @@ fn score_candidate(
     };
 
     let clean_target_title = crate::lyrics::clean_track_title(track_title);
+    let stripped_target_title = strip_query_noise(track_title);
     let title_tokens = extract_tokens(&clean_target_title);
+    let core_title_tokens = extract_tokens(&stripped_target_title);
     let primary_artist = crate::artist::primary_artist_name(artist);
     let primary_artist_tokens = extract_tokens(&primary_artist);
     let all_artist_tokens = extract_tokens(artist);
@@ -1157,21 +1355,37 @@ fn score_candidate(
         normalize_text(track_title)
     );
 
-    // 1. Проверка ключевых слов названия
+    // 1. Проверка ключевых слов названия (полное + очищенное ядро без скобок/feat./prod.)
     let mut title_matched = 0usize;
     for tok in &title_tokens {
         if contains_token_or_translit(&cand_title_norm, &cand_title_lat, tok) {
             title_matched += 1;
         }
     }
+    let core_matched = if !core_title_tokens.is_empty() && core_title_tokens.len() < title_tokens.len() {
+        core_title_tokens
+            .iter()
+            .filter(|tok| contains_token_or_translit(&cand_title_norm, &cand_title_lat, tok))
+            .count()
+    } else {
+        0
+    };
+    let core_full_match =
+        !core_title_tokens.is_empty() && core_title_tokens.len() < title_tokens.len() && core_matched == core_title_tokens.len();
+
     if !title_tokens.is_empty() {
-        if title_matched == 0 {
+        if title_matched == 0 && !core_full_match {
             return Err("no_title_match");
         }
         if title_matched == title_tokens.len() {
             score += 140;
             if normalize_text(&cand.title) == normalize_text(&clean_target_title) {
                 score += 40;
+            }
+        } else if core_full_match {
+            score += 125;
+            if normalize_text(&cand.title) == normalize_text(&stripped_target_title) {
+                score += 20;
             }
         } else if title_matched * 2 >= title_tokens.len() {
             score += 75;
@@ -1474,18 +1688,113 @@ fn parse_jiosaavn_results(json: &serde_json::Value) -> Vec<MatchCandidate> {
     out
 }
 
-async fn fetch_jiosaavn_endpoint(endpoint: &str, query: &str) -> Vec<MatchCandidate> {
+async fn fetch_jiosaavn_endpoint_status(
+    endpoint: &str,
+    query: &str,
+) -> Result<Vec<MatchCandidate>, String> {
     let url = format!("{endpoint}?query={}&limit=8", urlencoding::encode(query));
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send()).await else {
-        return Vec::new();
+    let resp = match tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send()).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return Err("net".to_string()),
+        Err(_) => return Err("timeout".to_string()),
     };
     if !resp.status().is_success() {
-        return Vec::new();
+        return Err(resp.status().as_u16().to_string());
     }
     let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return Vec::new();
+        return Err("json".to_string());
     };
-    parse_jiosaavn_results(&json)
+    Ok(parse_jiosaavn_results(&json))
+}
+
+async fn fetch_jiosaavn_endpoint(endpoint: &str, query: &str) -> Vec<MatchCandidate> {
+    fetch_jiosaavn_endpoint_status(endpoint, query)
+        .await
+        .unwrap_or_default()
+}
+
+async fn query_jiosaavn_once(
+    query: &str,
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Result<Vec<(MatchCandidate, i32)>, String> {
+    let mut set = JoinSet::new();
+    for &ep in JIOSAAVN_ENDPOINTS {
+        let qs = query.to_string();
+        set.spawn(async move { fetch_jiosaavn_endpoint_status(ep, &qs).await });
+    }
+
+    let mut had_ok_response = false;
+    let mut last_err = "0".to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Ok(cands)))) => {
+                had_ok_response = true;
+                if !cands.is_empty() {
+                    set.abort_all();
+                    let filtered: Vec<MatchCandidate> = cands
+                        .into_iter()
+                        .filter(|c| {
+                            if expected_duration_sec == 0 {
+                                return true;
+                            }
+                            c.duration_sec
+                                .map(|d| d.abs_diff(expected_duration_sec) <= 15)
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    let (accepted, _) =
+                        evaluate_and_rank(filtered, expected_duration_sec, artist, title, 140);
+                    if !accepted.is_empty() {
+                        return Ok(accepted);
+                    }
+                    return Err("0".to_string());
+                }
+            }
+            Ok(Some(Ok(Err(e)))) => {
+                last_err = e;
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                if !had_ok_response {
+                    last_err = "timeout".to_string();
+                }
+                break;
+            }
+        }
+    }
+    if had_ok_response {
+        Err("0".to_string())
+    } else {
+        Err(last_err)
+    }
+}
+
+async fn resolve_from_jiosaavn_diag(
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Result<Vec<(MatchCandidate, i32)>, String> {
+    let (primary_q, fallback_q) = build_search_queries(artist, title);
+    match query_jiosaavn_once(&primary_q, artist, title, expected_duration_sec).await {
+        Ok(accepted) => Ok(accepted),
+        Err(err1) => {
+            if let Some(fb_q) = fallback_q {
+                match query_jiosaavn_once(&fb_q, artist, title, expected_duration_sec).await {
+                    Ok(accepted) => Ok(accepted),
+                    Err(err2) => Err(if err2 != "0" { err2 } else { err1 }),
+                }
+            } else {
+                Err(err1)
+            }
+        }
+    }
 }
 
 async fn resolve_from_jiosaavn(
@@ -1493,48 +1802,9 @@ async fn resolve_from_jiosaavn(
     title: &str,
     expected_duration_sec: u64,
 ) -> Option<Vec<(MatchCandidate, i32)>> {
-    let primary_artist = crate::artist::primary_artist_name(artist);
-    let clean_title = crate::lyrics::clean_track_title(title);
-    let q = format!("{primary_artist} {clean_title}");
-
-    let mut set = JoinSet::new();
-    for &ep in JIOSAAVN_ENDPOINTS {
-        let qs = q.clone();
-        set.spawn(async move { fetch_jiosaavn_endpoint(ep, &qs).await });
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
-    while tokio::time::Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(rem, set.join_next()).await {
-            Ok(Some(Ok(cands))) if !cands.is_empty() => {
-                set.abort_all();
-                let filtered: Vec<MatchCandidate> = cands
-                    .into_iter()
-                    .filter(|c| {
-                        if expected_duration_sec == 0 {
-                            return true;
-                        }
-                        c.duration_sec
-                            .map(|d| d.abs_diff(expected_duration_sec) <= 15)
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                let (accepted, _) =
-                    evaluate_and_rank(filtered, expected_duration_sec, artist, title, 140);
-                if !accepted.is_empty() {
-                    return Some(accepted);
-                }
-                return None;
-            }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
-                set.abort_all();
-                break;
-            }
-        }
-    }
-    None
+    resolve_from_jiosaavn_diag(artist, title, expected_duration_sec)
+        .await
+        .ok()
 }
 
 // ============================================================================
@@ -1551,18 +1821,21 @@ struct ScResolved {
     score: i32,
 }
 
-async fn resolve_from_soundcloud(
+async fn resolve_soundcloud_pass(
+    query: &str,
     artist: &str,
     title: &str,
     expected_duration_sec: u64,
-) -> Option<ScResolved> {
-    let primary_artist = crate::artist::primary_artist_name(artist);
-    let clean_title = crate::lyrics::clean_track_title(title);
-    let q = format!("{primary_artist} {clean_title}");
-    let items = crate::soundcloud::search_tracks(&q, 12).await;
+) -> Result<ScResolved, String> {
+    let (items, search_status) = crate::soundcloud::search_tracks_with_status(query, 15).await;
+    if items.is_empty() {
+        return Err(search_status);
+    }
 
     let mut by_id: HashMap<String, crate::soundcloud::ScTrack> = HashMap::new();
-    let mut cands = Vec::new();
+    let mut playable_cands = Vec::new();
+    let mut drm_only_count = 0usize;
+
     for item in items {
         let dur_sec = item.duration_ms / 1000;
         if dur_sec > 0 && dur_sec < 45 {
@@ -1571,8 +1844,14 @@ async fn resolve_from_soundcloud(
         if expected_duration_sec > 0 && dur_sec > 0 && dur_sec.abs_diff(expected_duration_sec) > 20 {
             continue;
         }
+        // На мобильных/без yt-dlp пропускаем DRM-треки (`cbc-encrypted-hls` / `ctr-encrypted-hls`),
+        // чтобы они не вытесняли рабочие незашифрованные загрузки!
+        if item.transcode_url.is_none() && item.preset != "yt-dlp" {
+            drm_only_count += 1;
+            continue;
+        }
         let id = item.id.clone();
-        cands.push(MatchCandidate {
+        playable_cands.push(MatchCandidate {
             id: id.clone(),
             title: item.title.clone(),
             artist_or_channel: item.artist.clone(),
@@ -1585,37 +1864,94 @@ async fn resolve_from_soundcloud(
         by_id.insert(id, item);
     }
 
-    let (accepted, _) = evaluate_and_rank(cands, expected_duration_sec, artist, title, 150);
-    for (cand, sc) in accepted.into_iter().take(2) {
+    if playable_cands.is_empty() {
+        return Err(if drm_only_count > 0 {
+            "drm".to_string()
+        } else {
+            "0".to_string()
+        });
+    }
+
+    let (accepted, _) = evaluate_and_rank(playable_cands, expected_duration_sec, artist, title, 125);
+    if accepted.is_empty() {
+        return Err("0".to_string());
+    }
+
+    let mut last_err = "0".to_string();
+    for (cand, sc) in accepted.into_iter().take(4) {
         let Some(sc_track) = by_id.get(&cand.id) else {
             continue;
         };
-        if let Some(proxy_url) = crate::soundcloud::resolve_track_proxy_url(sc_track).await {
-            return Some(ScResolved {
-                proxy_url,
-                id: cand.id,
-                title: cand.title,
-                artist: cand.artist_or_channel,
-                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                score: sc,
-            });
+        match crate::soundcloud::resolve_track_proxy_url_with_status(sc_track).await {
+            Ok(proxy_url) => {
+                return Ok(ScResolved {
+                    proxy_url,
+                    id: cand.id,
+                    title: cand.title,
+                    artist: cand.artist_or_channel,
+                    duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                    score: sc,
+                });
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn resolve_from_soundcloud_diag(
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Result<ScResolved, String> {
+    let primary_artist = crate::artist::primary_artist_name(artist);
+    let stripped_title = strip_query_noise(title);
+    let (primary_q, fallback_q) = build_search_queries(artist, title);
+
+    let err1 = match resolve_soundcloud_pass(&primary_q, artist, title, expected_duration_sec).await {
+        Ok(res) => return Ok(res),
+        Err(e) => e,
+    };
+
+    let mut last_err = err1;
+    if let Some(fb_q) = fallback_q {
+        eprintln!("[AUDIO][SC] pass 1 miss ({last_err}), trying cleaned query \"{fb_q}\"");
+        match resolve_soundcloud_pass(&fb_q, artist, title, expected_duration_sec).await {
+            Ok(res) => return Ok(res),
+            Err(e2) => {
+                if e2 != "0" {
+                    last_err = e2;
+                }
+            }
         }
     }
 
     // Последний резерв на Windows: yt-dlp scsearch1
     if let Some(proxy_url) =
-        crate::soundcloud::resolve_via_ytdlp_scsearch(&primary_artist, &clean_title).await
+        crate::soundcloud::resolve_via_ytdlp_scsearch(&primary_artist, &stripped_title).await
     {
-        return Some(ScResolved {
+        return Ok(ScResolved {
             proxy_url,
-            id: format!("scsearch:{primary_artist}:{clean_title}"),
-            title: clean_title,
+            id: format!("scsearch:{primary_artist}:{stripped_title}"),
+            title: stripped_title,
             artist: primary_artist,
             duration_sec: expected_duration_sec,
             score: 160,
         });
     }
-    None
+    Err(last_err)
+}
+
+async fn resolve_from_soundcloud(
+    artist: &str,
+    title: &str,
+    expected_duration_sec: u64,
+) -> Option<ScResolved> {
+    resolve_from_soundcloud_diag(artist, title, expected_duration_sec)
+        .await
+        .ok()
 }
 
 // ============================================================================
@@ -2042,13 +2378,14 @@ async fn resolve_stream_from_visionos(vid: &str) -> Option<(String, String, Audi
     None
 }
 
-async fn resolve_stream_from_innertube(
+async fn resolve_stream_from_innertube_diag(
     vid: &str,
     client_name: &str,
     client_ver: &str,
     ua: &str,
-) -> Option<(String, String, AudioProvider)> {
-    let (client_obj, client_id_hdr) = match client_name {
+) -> Result<(String, String, AudioProvider), String> {
+    let visitor_opt = get_yt_visitor_data(false).await;
+    let (client_obj, client_id_hdr, needs_third_party, endpoint) = match client_name {
         "IOS" => (
             serde_json::json!({
                 "clientName": "IOS",
@@ -2061,6 +2398,8 @@ async fn resolve_stream_from_innertube(
                 "gl": "US"
             }),
             "5",
+            false,
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
         ),
         "ANDROID" => (
             serde_json::json!({
@@ -2072,6 +2411,19 @@ async fn resolve_stream_from_innertube(
                 "gl": "US"
             }),
             "3",
+            false,
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        ),
+        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" => (
+            serde_json::json!({
+                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "clientVersion": client_ver,
+                "hl": "en",
+                "gl": "US"
+            }),
+            "85",
+            true,
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
         ),
         _ => (
             serde_json::json!({
@@ -2086,31 +2438,56 @@ async fn resolve_stream_from_innertube(
                 "gl": "US"
             }),
             "28",
+            false,
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
         ),
     };
+
+    let mut ctx = serde_json::json!({ "client": client_obj });
+    if let Some(ref vis) = visitor_opt {
+        ctx["client"]["visitorData"] = serde_json::Value::String(vis.clone());
+    }
+    if needs_third_party {
+        ctx["thirdParty"] = serde_json::json!({ "embedUrl": "https://www.youtube.com/" });
+    }
+
     let body = serde_json::json!({
-        "context": { "client": client_obj },
+        "context": ctx,
         "videoId": vid,
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let req = http_client()
-        .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+    let mut req_builder = http_client()
+        .post(endpoint)
         .header(USER_AGENT, ua)
         .header(CONTENT_TYPE, "application/json")
         .header("X-YouTube-Client-Name", client_id_hdr)
-        .header("X-YouTube-Client-Version", client_ver)
-        .json(&body)
-        .send();
-    let resp = tokio::time::timeout(Duration::from_secs(4), req)
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+        .header("X-YouTube-Client-Version", client_ver);
+    if let Some(ref vis) = visitor_opt {
+        req_builder = req_builder.header("X-Goog-Visitor-Id", vis);
     }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let formats = json["streamingData"]["adaptiveFormats"].as_array()?;
+    let resp = match tokio::time::timeout(Duration::from_secs(4), req_builder.json(&body).send()).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return Err("net".to_string()),
+        Err(_) => return Err("timeout".to_string()),
+    };
+    if !resp.status().is_success() {
+        return Err(resp.status().as_u16().to_string());
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Err("json".to_string());
+    };
+    let Some(formats) = json["streamingData"]["adaptiveFormats"].as_array() else {
+        let status = json["playabilityStatus"]["status"]
+            .as_str()
+            .unwrap_or("no_fmt");
+        return Err(match status {
+            "LOGIN_REQUIRED" => "403".to_string(),
+            "UNPLAYABLE" | "ERROR" => "unavail".to_string(),
+            other => other.to_lowercase(),
+        });
+    };
     let best = formats
         .iter()
         .filter(|f| {
@@ -2131,13 +2508,94 @@ async fn resolve_stream_from_innertube(
                     .starts_with("audio/")
                     && f["url"].as_str().is_some()
             })
-        })?;
-    let audio_url = best["url"].as_str()?.to_string();
+        });
+    let Some(audio_url) = best.and_then(|f| f["url"].as_str()).map(ToString::to_string) else {
+        return Err("no_url".to_string());
+    };
     if validate_full_stream_url(&audio_url, ua).await {
-        Some((audio_url, ua.to_string(), AudioProvider::InnerTube))
+        Ok((audio_url, ua.to_string(), AudioProvider::InnerTube))
     } else {
-        None
+        Err("403".to_string())
     }
+}
+
+async fn resolve_stream_from_innertube(
+    vid: &str,
+    client_name: &str,
+    client_ver: &str,
+    ua: &str,
+) -> Option<(String, String, AudioProvider)> {
+    resolve_stream_from_innertube_diag(vid, client_name, client_ver, ua)
+        .await
+        .ok()
+}
+
+/// Кроссплатформенное извлечение прямого потока YouTube InnerTube БЕЗ `yt-dlp`:
+/// `VISIONOS` -> параллельная гонка `IOS` + `ANDROID_VR` + `TVHTML5_SIMPLY_EMBEDDED_PLAYER`.
+async fn extract_yt_innertube_direct(vid: &str) -> Result<(String, String, AudioProvider), String> {
+    if let Some(hit) = resolve_stream_from_visionos(vid).await {
+        return Ok(hit);
+    }
+    let mut set = JoinSet::new();
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube_diag(
+                &v,
+                "IOS",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube_diag(
+                &v,
+                "ANDROID_VR",
+                "1.71.26",
+                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube_diag(
+                &v,
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "2.0",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            )
+            .await
+        });
+    }
+
+    let mut last_err = "403".to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Ok(hit)))) => {
+                set.abort_all();
+                return Ok(hit);
+            }
+            Ok(Some(Ok(Err(e)))) => {
+                last_err = e;
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                last_err = "timeout".to_string();
+                break;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 async fn resolve_stream_from_piped(base: &str, vid: &str) -> Option<(String, String, AudioProvider)> {
@@ -2215,8 +2673,9 @@ async fn resolve_stream_from_invidious(
     }
 }
 
-/// Резервное извлечение потока для YouTube `video_id` (вызывается ТОЛЬКО если быстрый `VISIONOS` InnerTube не справился):
-/// сначала параллельно InnerTube (`IOS`/`ANDROID`/`ANDROID_VR`) + Piped + Invidious, и только в самом крайнем случае `yt-dlp.exe`.
+/// Резервное извлечение потока для YouTube `video_id`:
+/// сначала параллельно InnerTube (`IOS`/`ANDROID_VR`/`TVHTML5_SIMPLY_EMBEDDED_PLAYER`) + Piped + Invidious,
+/// и только в самом крайнем случае `yt-dlp.exe` (Windows).
 async fn extract_yt_audio_stream_fallback(vid: &str) -> Option<(String, String, AudioProvider)> {
     let mut set = JoinSet::new();
     {
@@ -2237,8 +2696,20 @@ async fn extract_yt_audio_stream_fallback(vid: &str) -> Option<(String, String, 
             resolve_stream_from_innertube(
                 &v,
                 "ANDROID_VR",
-                "1.61.48",
-                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "1.71.26",
+                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_stream_from_innertube(
+                &v,
+                "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "2.0",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
             )
             .await
         });
@@ -2297,8 +2768,8 @@ struct FastResolved {
 
 enum ParallelRaceOutcome {
     Ready(FastResolved),
-    YtCandidatesOnly(Vec<(MatchCandidate, i32)>),
-    Miss,
+    YtCandidatesOnly(Vec<(MatchCandidate, i32)>, String),
+    Miss(&'static str, String),
 }
 
 async fn race_soundcloud_fast(
@@ -2307,12 +2778,15 @@ async fn race_soundcloud_fast(
     expected_duration_sec: u64,
 ) -> ParallelRaceOutcome {
     let t0 = Instant::now();
-    let Some(sc) = resolve_from_soundcloud(&artist, &title, expected_duration_sec).await else {
-        eprintln!(
-            "[AUDIO][stage] soundcloud={}ms (miss)",
-            t0.elapsed().as_millis()
-        );
-        return ParallelRaceOutcome::Miss;
+    let sc = match resolve_from_soundcloud_diag(&artist, &title, expected_duration_sec).await {
+        Ok(sc) => sc,
+        Err(status) => {
+            eprintln!(
+                "[AUDIO][stage] soundcloud={}ms (miss: {status})",
+                t0.elapsed().as_millis()
+            );
+            return ParallelRaceOutcome::Miss("SC", status);
+        }
     };
     eprintln!(
         "[AUDIO][stage] soundcloud={}ms (HIT score={})",
@@ -2342,12 +2816,15 @@ async fn race_jiosaavn_fast(
     expected_duration_sec: u64,
 ) -> ParallelRaceOutcome {
     let t0 = Instant::now();
-    let Some(jio_ranked) = resolve_from_jiosaavn(&artist, &title, expected_duration_sec).await else {
-        eprintln!(
-            "[AUDIO][stage] jiosaavn={}ms (miss)",
-            t0.elapsed().as_millis()
-        );
-        return ParallelRaceOutcome::Miss;
+    let jio_ranked = match resolve_from_jiosaavn_diag(&artist, &title, expected_duration_sec).await {
+        Ok(r) => r,
+        Err(status) => {
+            eprintln!(
+                "[AUDIO][stage] jiosaavn={}ms (miss: {status})",
+                t0.elapsed().as_millis()
+            );
+            return ParallelRaceOutcome::Miss("JS", status);
+        }
     };
 
     // БЕЗ лишнего HEAD-запроса перед стартом: регистрируем сразу топ-1 и топ-2 (sibling fallback для <audio onerror>)
@@ -2362,7 +2839,7 @@ async fn race_jiosaavn_fast(
         }
     }
     if registered.is_empty() {
-        return ParallelRaceOutcome::Miss;
+        return ParallelRaceOutcome::Miss("JS", "proxy".to_string());
     }
 
     let (win, win_score, main_proxy) = registered.remove(0);
@@ -2401,6 +2878,7 @@ async fn race_youtube_visionos_fast(
     let t_search = Instant::now();
     let primary_artist = crate::artist::primary_artist_name(&artist);
     let clean_title = crate::lyrics::clean_track_title(&title);
+    let stripped_title = strip_query_noise(&title);
     let ytm_q = format!("{primary_artist} {clean_title}");
     let yt_q = format!("{primary_artist} - {clean_title}");
 
@@ -2444,15 +2922,22 @@ async fn race_youtube_visionos_fast(
     let (mut ranked, evaluated) =
         evaluate_and_rank(all_cands, expected_duration_sec, &artist, &title, -150);
 
+    // Второй проход поиска: очищенное название без скобок (...), [...], feat., ft., prod.
     if ranked.is_empty() {
         let clean_q = format!(
             "{} {}",
             normalize_text(&primary_artist),
-            normalize_text(&clean_title)
+            normalize_text(&stripped_title)
         );
-        let fb_cands = search_youtube_candidates(&clean_q).await;
+        eprintln!("[AUDIO][YT] pass 1 miss, trying cleaned query \"{clean_q}\"");
+        let (fb_ytm, fb_yt) = tokio::join!(
+            search_ytm_songs(&clean_q),
+            search_youtube_candidates(&clean_q),
+        );
+        let mut fb_all = fb_ytm;
+        fb_all.extend(fb_yt);
         let (fb_ranked, _) =
-            evaluate_and_rank(fb_cands, expected_duration_sec, &artist, &title, -150);
+            evaluate_and_rank(fb_all, expected_duration_sec, &artist, &title, -150);
         ranked = fb_ranked;
     }
 
@@ -2480,44 +2965,51 @@ async fn race_youtube_visionos_fast(
 
     if ranked.is_empty() {
         eprintln!("[AUDIO][stage] yt_search={search_ms}ms (no_match)");
-        return ParallelRaceOutcome::Miss;
+        return ParallelRaceOutcome::Miss("YT", "0".to_string());
     }
 
-    // Берём первый рабочий поток через сверхбыстрый прямой VISIONOS InnerTube (без HEAD и без ожидания #2!)
+    // Берём первый рабочий поток через кроссплатформенный InnerTube (`VISIONOS` -> `IOS` / `ANDROID_VR` / `TVHTML5_SIMPLY_EMBEDDED_PLAYER`)
     let t_player = Instant::now();
+    let mut last_err = "403".to_string();
     for (cand, sc) in ranked.iter().take(2) {
-        if let Some((raw_url, ua, prov)) = resolve_stream_from_visionos(&cand.id).await {
-            if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
-                let player_ms = t_player.elapsed().as_millis();
-                let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
-                eprintln!(
-                    "[AUDIO][stage] yt_search={search_ms}ms, innertube_visionos={player_ms}ms (HIT id={}, score={sc})",
-                    cand.id
-                );
-                return ParallelRaceOutcome::Ready(FastResolved {
-                    sourced: SourcedTrack {
-                        stream_url: proxy_url,
-                        fallback_urls: Vec::new(),
-                        provider: prov.as_str().to_string(),
-                        matched_id: cand.id.clone(),
-                        matched_title: cand.title.clone(),
-                        matched_artist: cand.artist_or_channel.clone(),
-                        duration_sec: dur,
-                        score: *sc,
-                    },
-                    raw_url,
-                    ua,
-                    provider_enum: prov,
-                });
+        match extract_yt_innertube_direct(&cand.id).await {
+            Ok((raw_url, ua, prov)) => {
+                if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
+                    let player_ms = t_player.elapsed().as_millis();
+                    let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
+                    eprintln!(
+                        "[AUDIO][stage] yt_search={search_ms}ms, innertube={player_ms}ms (HIT id={}, score={sc})",
+                        cand.id
+                    );
+                    return ParallelRaceOutcome::Ready(FastResolved {
+                        sourced: SourcedTrack {
+                            stream_url: proxy_url,
+                            fallback_urls: Vec::new(),
+                            provider: prov.as_str().to_string(),
+                            matched_id: cand.id.clone(),
+                            matched_title: cand.title.clone(),
+                            matched_artist: cand.artist_or_channel.clone(),
+                            duration_sec: dur,
+                            score: *sc,
+                        },
+                        raw_url,
+                        ua,
+                        provider_enum: prov,
+                    });
+                }
+                last_err = "proxy".to_string();
+            }
+            Err(e) => {
+                last_err = e;
             }
         }
     }
 
     eprintln!(
-        "[AUDIO][stage] yt_search={search_ms}ms, innertube_visionos={}ms (miss -> fallback)",
+        "[AUDIO][stage] yt_search={search_ms}ms, innertube={}ms (miss: {last_err} -> fallback)",
         t_player.elapsed().as_millis()
     );
-    ParallelRaceOutcome::YtCandidatesOnly(ranked)
+    ParallelRaceOutcome::YtCandidatesOnly(ranked, last_err)
 }
 
 // ============================================================================
@@ -4034,7 +4526,8 @@ pub async fn resolve_audio_url(
 
     // ------------------------------------------------------------------------
     // 3-СТОРОННЯЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn vs SoundCloud vs YouTube InnerTube
-    // Каждый источник ограничен 5s таймаутом; кто первый вернул валидный поток — сразу играет, остальные отменяются!
+    // Кто первый вернул валидный поток — сразу играет, остальные отменяются!
+    // Бюджет 9с нужен для 2-го прохода очистки названия и HLS-сегментов SoundCloud при недоступном YT.
     // ------------------------------------------------------------------------
     let mut race = JoinSet::new();
     {
@@ -4042,11 +4535,11 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(9),
                 race_jiosaavn_fast(a, t, expected_duration_sec),
             )
             .await
-            .unwrap_or(ParallelRaceOutcome::Miss)
+            .unwrap_or_else(|_| ParallelRaceOutcome::Miss("JS", "timeout".to_string()))
         });
     }
     {
@@ -4054,11 +4547,11 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(9),
                 race_soundcloud_fast(a, t, expected_duration_sec),
             )
             .await
-            .unwrap_or(ParallelRaceOutcome::Miss)
+            .unwrap_or_else(|_| ParallelRaceOutcome::Miss("SC", "timeout".to_string()))
         });
     }
     {
@@ -4066,15 +4559,19 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(9),
                 race_youtube_visionos_fast(a, t, expected_duration_sec),
             )
             .await
-            .unwrap_or(ParallelRaceOutcome::Miss)
+            .unwrap_or_else(|_| ParallelRaceOutcome::Miss("YT", "timeout".to_string()))
         });
     }
 
     let mut fallback_yt_cands: Vec<(MatchCandidate, i32)> = Vec::new();
+    let mut sc_diag = "0".to_string();
+    let mut yt_diag = "0".to_string();
+    let mut js_diag = "0".to_string();
+
     while let Some(joined) = race.join_next().await {
         match joined {
             Ok(ParallelRaceOutcome::Ready(win)) => {
@@ -4113,10 +4610,17 @@ pub async fn resolve_audio_url(
                 }
                 return Ok(win.sourced);
             }
-            Ok(ParallelRaceOutcome::YtCandidatesOnly(cands)) => {
+            Ok(ParallelRaceOutcome::YtCandidatesOnly(cands, reason)) => {
                 fallback_yt_cands = cands;
+                yt_diag = reason;
             }
-            Ok(ParallelRaceOutcome::Miss) | Err(_) => {}
+            Ok(ParallelRaceOutcome::Miss(tag, reason)) => match tag {
+                "SC" => sc_diag = reason,
+                "YT" => yt_diag = reason,
+                "JS" => js_diag = reason,
+                _ => {}
+            },
+            Err(_) => {}
         }
     }
 
@@ -4192,12 +4696,13 @@ pub async fn resolve_audio_url(
         }
     }
 
+    let diag = format!("SC: {sc_diag}, YT: {yt_diag}, JS: {js_diag}");
     eprintln!(
-        "[AUDIO] FAILED in {} ms for track_id=\"{clean_id}\" (\"{artist} - {title}\")",
+        "[AUDIO] FAILED in {} ms ({diag}) | track_id=\"{clean_id}\" (\"{artist} - {title}\")",
         t_total.elapsed().as_millis()
     );
     Err(format!(
-        "Не удалось найти доступный аудиопоток для «{artist} — {title}». Проверь интернет или VPN."
+        "Не удалось найти доступный аудиопоток для «{artist} — {title}» ({diag})."
     ))
 }
 
@@ -4316,9 +4821,10 @@ pub async fn resolve_audio_url_retry(
         }
     }
 
-    // Шаг 2: YouTube InnerTube (VISIONOS / ANDROID / IOS) по следующим кандидатам
+    // Шаг 2: YouTube InnerTube (VISIONOS / IOS / ANDROID_VR / TVHTML5_SIMPLY_EMBEDDED_PLAYER) по следующим кандидатам
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
+    let stripped_title = strip_query_noise(title);
     let q_ytm = format!("{primary_artist} {clean_title}");
     let q_yt = format!("{primary_artist} - {clean_title}");
     let (ytm_list, yt_list) = tokio::join!(
@@ -4327,30 +4833,25 @@ pub async fn resolve_audio_url_retry(
     );
     let mut all_yt = ytm_list;
     all_yt.extend(yt_list);
-    let (yt_ranked, _) = evaluate_and_rank(all_yt, expected_duration_sec, artist, title, -180);
+    let (mut yt_ranked, _) = evaluate_and_rank(all_yt, expected_duration_sec, artist, title, -180);
+    if yt_ranked.is_empty() && normalize_text(&stripped_title) != normalize_text(&clean_title) {
+        let clean_q = format!("{primary_artist} {stripped_title}");
+        let (fb_ytm, fb_yt) = tokio::join!(
+            search_ytm_songs(&clean_q),
+            search_youtube_candidates(&clean_q),
+        );
+        let mut fb_all = fb_ytm;
+        fb_all.extend(fb_yt);
+        let (fb_ranked, _) = evaluate_and_rank(fb_all, expected_duration_sec, artist, title, -180);
+        yt_ranked = fb_ranked;
+    }
 
     if !is_excluded_prov("InnerTube") {
         for (cand, sc) in yt_ranked.iter().take(4) {
             if is_excluded_id(&cand.id) {
                 continue;
             }
-            let stream_opt = match resolve_stream_from_visionos(&cand.id).await {
-                Some(v) => Some(v),
-                None => match resolve_stream_from_innertube(
-                    &cand.id,
-                    "ANDROID_VR",
-                    "1.61.48",
-                    WEB_UA,
-                )
-                .await
-                {
-                    Some(v) => Some(v),
-                    None => {
-                        resolve_stream_from_innertube(&cand.id, "IOS", "20.10.4", WEB_UA).await
-                    }
-                },
-            };
-            if let Some((raw_url, ua, prov)) = stream_opt {
+            if let Ok((raw_url, ua, prov)) = extract_yt_innertube_direct(&cand.id).await {
                 if validate_stream_url(&raw_url, &ua).await {
                     if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                         let sourced = SourcedTrack {
@@ -5276,5 +5777,104 @@ mod tests {
         let body = resp.bytes().await.unwrap();
         assert_eq!(body.as_ref(), &[0u8, 1u8]);
         let _ = up_task.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_exact_206_seek_slice_when_upstream_ignores_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let payload: Vec<u8> = (0u8..64u8).collect();
+        let up_payload = payload.clone();
+        let up_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    up_payload.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&up_payload).await;
+            }
+        });
+
+        let up_url = format!("http://127.0.0.1:{up_port}/seek.m4a");
+        let proxy_url = super::register_proxy_stream(up_url, "SpotiRustTest/1.0".into())
+            .await
+            .expect("proxy registered");
+
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&proxy_url)
+            .header("Range", "bytes=32-47")
+            .send()
+            .await
+            .expect("proxy seek ok");
+
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 32-47/64")
+        );
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), &payload[32..48]);
+        let _ = up_task.await;
+    }
+
+    #[test]
+    fn strips_brackets_and_credits_for_fallback_search() {
+        use super::{build_search_queries, strip_query_noise};
+
+        assert_eq!(strip_query_noise("Ирландец (Freestyle)"), "Ирландец");
+        assert_eq!(
+            strip_query_noise("Track Name [Bonus] feat. Guest prod. Beatmaker"),
+            "Track Name"
+        );
+        let (q1, q2) = build_search_queries("Брутто", "Ирландец (Freestyle)");
+        assert_eq!(q1, "Брутто Ирландец (Freestyle)");
+        assert_eq!(q2.as_deref(), Some("Брутто Ирландец"));
+
+        let cand_clean = make_cand(
+            "sc123",
+            "Брутто - Ирландец",
+            "fan upload",
+            Some(165),
+            false,
+        );
+        let sc = score_candidate(&cand_clean, 165, "Брутто", "Ирландец (Freestyle)")
+            .expect("core title without (Freestyle) must match");
+        assert!(sc >= 150, "expected strong score >= 150, got {sc}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check for Брутто — Ирландец (Freestyle)"]
+    async fn live_resolve_brutto_irlandets() {
+        let sc = super::resolve_from_soundcloud_diag("Брутто", "Ирландец (Freestyle)", 165).await;
+        println!("LIVE_SC={:?}", sc.as_ref().map(|r| (&r.id, &r.title, &r.artist, r.score)));
+
+        let yt = super::race_youtube_visionos_fast("Брутто".into(), "Ирландец (Freestyle)".into(), 165).await;
+        match &yt {
+            super::ParallelRaceOutcome::Ready(w) => {
+                println!("LIVE_YT=Ready({} | {} | {} | score={})", w.sourced.provider, w.sourced.matched_id, w.sourced.matched_title, w.sourced.score);
+            }
+            super::ParallelRaceOutcome::YtCandidatesOnly(c, err) => {
+                println!("LIVE_YT=CandsOnly(len={}, err={})", c.len(), err);
+            }
+            super::ParallelRaceOutcome::Miss(tag, err) => {
+                println!("LIVE_YT=Miss({tag}: {err})");
+            }
+        }
+
+        let js = super::resolve_from_jiosaavn_diag("Брутто", "Ирландец (Freestyle)", 165).await;
+        println!("LIVE_JS={:?}", js.as_ref().map(|v| v.len()));
+
+        let full = super::resolve_audio_url("", "Брутто", "Ирландец (Freestyle)", 165_000).await;
+        println!("LIVE_FULL={:?}", full.as_ref().map(|s| (&s.provider, &s.matched_id, &s.matched_title, &s.stream_url)));
+        assert!(full.is_ok(), "resolve_audio_url failed: {:?}", full.err());
     }
 }

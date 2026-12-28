@@ -148,10 +148,68 @@ def patch_info_plist(app_dir: str, version: str, icon_png: str) -> str:
     return exe_name
 
 
-def pack_ipa(app_dir: str, output_ipa: str, exe_name: str, widget_appex_dir: str | None = None) -> None:
+def patch_widget_info_plist(appex_dir: str, version: str, app_bundle_id: str) -> str:
+    plist_path = os.path.join(appex_dir, "Info.plist")
+    plist = {}
+    if os.path.isfile(plist_path):
+        with open(plist_path, "rb") as f:
+            loaded = plistlib.load(f)
+            if isinstance(loaded, dict):
+                plist = loaded
+
+    appex_base = os.path.basename(os.path.normpath(appex_dir)).removesuffix(".appex")
+    exe_name = plist.get("CFBundleExecutable")
+    if not exe_name or exe_name.startswith("$(") or not os.path.isfile(os.path.join(appex_dir, exe_name)):
+        exe_name = appex_base
+
+    plist.update(
+        {
+            "CFBundleExecutable": exe_name,
+            "CFBundleIdentifier": f"{app_bundle_id}.{appex_base}",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
+            "CFBundlePackageType": "XPC!",
+            "CFBundleSupportedPlatforms": ["iPhoneOS"],
+            "DTPlatformName": "iphoneos",
+            "LSRequiresIPhoneOS": True,
+            "UIDeviceFamily": [1, 2],
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+            },
+        }
+    )
+    with open(plist_path, "wb") as f:
+        plistlib.dump(plist, f, sort_keys=False)
+    return exe_name
+
+
+def adhoc_codesign(bundle_path: str, entitlements_path: str | None) -> None:
+    if shutil.which("codesign") is None:
+        return
+    cmd = ["codesign", "--force", "--sign", "-"]
+    if entitlements_path and os.path.isfile(entitlements_path):
+        cmd += ["--entitlements", entitlements_path]
+    cmd.append(bundle_path)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        print(f"Warning: codesign failed for {bundle_path}: {res.stderr.strip()}", file=sys.stderr)
+
+
+def pack_ipa(
+    app_dir: str,
+    output_ipa: str,
+    exe_name: str,
+    version: str,
+    widget_appex_dir: str | None = None,
+) -> bool:
     out_parent = os.path.dirname(os.path.abspath(output_ipa))
     if out_parent:
         os.makedirs(out_parent, exist_ok=True)
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    app_ent = os.path.join(repo_root, "ios_widget", "SpotiRustApp.entitlements")
+    widget_ent = os.path.join(repo_root, "ios_widget", "SpotiRustWidget.entitlements")
+    embedded_widget = False
 
     with tempfile.TemporaryDirectory(prefix="spotirust_ipa_") as tmp_root:
         payload_dir = os.path.join(tmp_root, "Payload")
@@ -160,6 +218,7 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str, widget_appex_dir: str
         shutil.copytree(app_dir, target_app, symlinks=True)
 
         exec_rels = {f"Payload/SpotiRust.app/{exe_name}"}
+        dst_appex = None
         if widget_appex_dir and os.path.isdir(widget_appex_dir):
             plugins_dir = os.path.join(target_app, "PlugIns")
             os.makedirs(plugins_dir, exist_ok=True)
@@ -170,8 +229,13 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str, widget_appex_dir: str
             if os.path.exists(dst_appex):
                 shutil.rmtree(dst_appex)
             shutil.copytree(widget_appex_dir, dst_appex, symlinks=True)
-            widget_bin_name = appex_name.removesuffix(".appex")
+            widget_bin_name = patch_widget_info_plist(dst_appex, version, "com.local.spotirust")
             exec_rels.add(f"Payload/SpotiRust.app/PlugIns/{appex_name}/{widget_bin_name}")
+            embedded_widget = True
+            # Sign inner .appex FIRST with App Group entitlement before signing outer .app
+            adhoc_codesign(dst_appex, widget_ent)
+
+        adhoc_codesign(target_app, app_ent)
 
         with zipfile.ZipFile(output_ipa, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for root, dirs, files in os.walk(payload_dir):
@@ -204,6 +268,7 @@ def pack_ipa(app_dir: str, output_ipa: str, exe_name: str, widget_appex_dir: str
                     info.external_attr = (stat.S_IFREG | mode) << 16
                     with open(abs_f, "rb") as fp:
                         zf.writestr(info, fp.read(), compress_type=zipfile.ZIP_DEFLATED)
+    return embedded_widget
 
 
 def main() -> int:
@@ -221,9 +286,9 @@ def main() -> int:
         return 1
 
     exe_name = patch_info_plist(app_dir, version, icon_png)
-    pack_ipa(app_dir, output_ipa, exe_name, widget_appex_dir)
+    embedded_widget = pack_ipa(app_dir, output_ipa, exe_name, version, widget_appex_dir)
     size_mb = os.path.getsize(output_ipa) / (1024 * 1024)
-    widget_note = f", widget={os.path.basename(widget_appex_dir)}" if widget_appex_dir and os.path.isdir(widget_appex_dir) else ""
+    widget_note = f", PlugIns={os.path.basename(widget_appex_dir)}" if embedded_widget and widget_appex_dir else ""
     print(f"Patched Info.plist (executable={exe_name}{widget_note}) and built {output_ipa} ({size_mb:.2f} MB)")
     return 0
 

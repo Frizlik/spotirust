@@ -594,6 +594,11 @@ body.dynamic-theme .home-grad,
 .imm-lyrics-col::-webkit-scrollbar { width: 6px; }
 .imm-lyrics-col::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 9999px; }
 .imm-lyrics-col::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.36); }
+.imm-lyrics-sync-bar { position: sticky; top: 8px; z-index: 4; display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; margin-bottom: 16px; border-radius: 9999px; background: rgba(16, 16, 18, 0.72); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.14); width: fit-content; }
+.imm-sync-label { font-size: 11px; font-weight: 700; color: rgba(255, 255, 255, 0.6); padding: 0 2px; }
+.imm-sync-btn { height: 24px; padding: 0 8px; border-radius: 9999px; border: none; background: rgba(255, 255, 255, 0.1); color: #ffffff; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color 0.15s ease, color 0.15s ease; }
+.imm-sync-btn:hover { background: rgba(255, 255, 255, 0.22); }
+.imm-sync-btn.active { background: var(--accent); color: #000000; }
 .imm-lyrics-list { max-width: 680px; display: flex; flex-direction: column; gap: 18px; }
 .imm-lyric-line { font-size: 27px; font-weight: 800; line-height: 1.32; color: rgba(255, 255, 255, 0.36); cursor: pointer; transition: color 0.2s var(--encore-productive), transform 0.2s var(--encore-productive), text-shadow 0.2s var(--encore-productive); transform-origin: left center; }
 .imm-lyric-line:hover { color: rgba(255, 255, 255, 0.82); }
@@ -834,7 +839,8 @@ body.dynamic-theme .home-grad,
 .mob-back-fab { display: none; }
 .mob-profile-backdrop { display: none; }
 .mob-profile-sheet { display: none; }
-.mobile-mini-player { display: none; height: 56px; border-radius: 8px; padding: 0 10px 2px 8px; align-items: center; gap: 10px; overflow: hidden; cursor: pointer; flex-shrink: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55); }
+.mobile-mini-player { display: none; height: 56px; border-radius: 8px; padding: 0 10px 2px 8px; align-items: center; gap: 10px; overflow: hidden; cursor: pointer; flex-shrink: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55); touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.mob-mini-swipe-track { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; will-change: transform, opacity; }
 .mob-mini-cover { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; flex-shrink: 0; background: #282828; }
 .mob-mini-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .mob-mini-title { font-size: 13px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

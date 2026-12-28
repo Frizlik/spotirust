@@ -39,6 +39,12 @@ pub fn set_playback(is_playing: bool, position_sec: f64) {
     imp::set_playback(is_playing, position_sec);
 }
 
+/// Updates playback state, position, optional duration, and (on iOS) optionally re-asserts
+/// MPRemoteCommandCenter + MPNowPlayingInfoCenter priority over WKWebView after short delays.
+pub fn set_playback_ex(is_playing: bool, position_sec: f64, duration_sec: f64, force_enforce: bool) {
+    imp::set_playback_ex(is_playing, position_sec, duration_sec, force_enforce);
+}
+
 /// Marks media playback as stopped in the OS media overlay.
 pub fn set_stopped() {
     imp::set_stopped();
@@ -148,6 +154,15 @@ mod imp {
             is_playing,
             position_sec,
         });
+    }
+
+    pub fn set_playback_ex(
+        is_playing: bool,
+        position_sec: f64,
+        _duration_sec: f64,
+        _force_enforce: bool,
+    ) {
+        set_playback(is_playing, position_sec);
     }
 
     pub fn set_stopped() {
@@ -399,7 +414,326 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "ios")]
+mod imp {
+    use super::MediaKeyEvent;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+
+    extern "C" {
+        fn spotirust_ios_media_init();
+        fn spotirust_ios_media_set_metadata(
+            title_utf8: *const c_char,
+            artist_utf8: *const c_char,
+            album_utf8: *const c_char,
+            cover_url_utf8: *const c_char,
+            duration_sec: f64,
+        );
+        fn spotirust_ios_media_set_playback(is_playing: c_int, position_sec: f64);
+        fn spotirust_ios_media_set_playback_ex(
+            is_playing: c_int,
+            position_sec: f64,
+            duration_sec: f64,
+            force_enforce: c_int,
+        );
+        fn spotirust_ios_media_set_stopped();
+        fn spotirust_ios_media_pop_event() -> *mut c_char;
+        fn spotirust_ios_free_str(ptr: *mut c_char);
+    }
+
+    pub fn init() {
+        unsafe {
+            spotirust_ios_media_init();
+        }
+    }
+
+    pub fn poll_events() -> Vec<MediaKeyEvent> {
+        let mut out = Vec::new();
+        loop {
+            let ev_str = unsafe {
+                let ptr = spotirust_ios_media_pop_event();
+                if ptr.is_null() {
+                    break;
+                }
+                let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                spotirust_ios_free_str(ptr);
+                s
+            };
+            let mapped = match ev_str.trim() {
+                "play" => Some(MediaKeyEvent::Play),
+                "pause" => Some(MediaKeyEvent::Pause),
+                "toggle" => Some(MediaKeyEvent::Toggle),
+                "next" => Some(MediaKeyEvent::Next),
+                "prev" => Some(MediaKeyEvent::Previous),
+                "stop" => Some(MediaKeyEvent::Stop),
+                other => other
+                    .strip_prefix("seek:")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(MediaKeyEvent::SeekTo),
+            };
+            if let Some(ev) = mapped {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub fn set_metadata(
+        title: &str,
+        artist: &str,
+        album: &str,
+        cover_url: &str,
+        duration_sec: u64,
+    ) {
+        let Ok(c_title) = CString::new(title) else {
+            return;
+        };
+        let Ok(c_artist) = CString::new(artist) else {
+            return;
+        };
+        let Ok(c_album) = CString::new(album) else {
+            return;
+        };
+        let Ok(c_cover) = CString::new(cover_url) else {
+            return;
+        };
+        unsafe {
+            spotirust_ios_media_set_metadata(
+                c_title.as_ptr(),
+                c_artist.as_ptr(),
+                c_album.as_ptr(),
+                c_cover.as_ptr(),
+                duration_sec as f64,
+            );
+        }
+    }
+
+    pub fn set_playback(is_playing: bool, position_sec: f64) {
+        unsafe {
+            spotirust_ios_media_set_playback(if is_playing { 1 } else { 0 }, position_sec);
+        }
+    }
+
+    pub fn set_playback_ex(
+        is_playing: bool,
+        position_sec: f64,
+        duration_sec: f64,
+        force_enforce: bool,
+    ) {
+        unsafe {
+            spotirust_ios_media_set_playback_ex(
+                if is_playing { 1 } else { 0 },
+                position_sec,
+                duration_sec,
+                if force_enforce { 1 } else { 0 },
+            );
+        }
+    }
+
+    pub fn set_stopped() {
+        unsafe {
+            spotirust_ios_media_set_stopped();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod imp {
+    use super::MediaKeyEvent;
+    use serde::Serialize;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Mutex, OnceLock};
+
+    const BRIDGE_ADDR: &str = "127.0.0.1:41937";
+    const MAX_QUEUED_EVENTS: usize = 64;
+
+    #[derive(Clone, Default, Serialize)]
+    struct AndroidMediaState {
+        title: String,
+        artist: String,
+        album: String,
+        cover_url: String,
+        duration_sec: u64,
+        is_playing: bool,
+        position_sec: f64,
+        active: bool,
+        seq: u64,
+    }
+
+    static STARTED: OnceLock<()> = OnceLock::new();
+    static STATE: OnceLock<Mutex<AndroidMediaState>> = OnceLock::new();
+    static INBOUND_EVENTS: OnceLock<Mutex<VecDeque<MediaKeyEvent>>> = OnceLock::new();
+
+    fn state_lock() -> &'static Mutex<AndroidMediaState> {
+        STATE.get_or_init(|| Mutex::new(AndroidMediaState::default()))
+    }
+
+    fn inbound_queue() -> &'static Mutex<VecDeque<MediaKeyEvent>> {
+        INBOUND_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()))
+    }
+
+    fn push_event(ev: MediaKeyEvent) {
+        let mut q = match inbound_queue().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if q.len() >= MAX_QUEUED_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(ev);
+    }
+
+    pub fn init() {
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("spotirust-android-media".to_string())
+                .spawn(move || {
+                    let Ok(listener) = TcpListener::bind(BRIDGE_ADDR) else {
+                        return;
+                    };
+                    for stream in listener.incoming().flatten() {
+                        let _ = handle_conn(stream);
+                    }
+                });
+        });
+    }
+
+    fn handle_conn(mut stream: std::net::TcpStream) -> std::io::Result<()> {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+
+        if path.starts_with("/media/state") {
+            let snap = match state_lock().lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes())?;
+            return Ok(());
+        }
+
+        if let Some(q) = path.strip_prefix("/media/cmd?") {
+            let mut action = "";
+            let mut pos_val: Option<f64> = None;
+            for kv in q.split('&') {
+                if let Some(v) = kv.strip_prefix("action=") {
+                    action = v;
+                } else if let Some(v) = kv.strip_prefix("pos=") {
+                    pos_val = v.parse::<f64>().ok();
+                }
+            }
+            let ev = match action {
+                "play" => Some(MediaKeyEvent::Play),
+                "pause" => Some(MediaKeyEvent::Pause),
+                "toggle" => Some(MediaKeyEvent::Toggle),
+                "next" => Some(MediaKeyEvent::Next),
+                "prev" => Some(MediaKeyEvent::Previous),
+                "stop" => Some(MediaKeyEvent::Stop),
+                "seek" => pos_val
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(MediaKeyEvent::SeekTo),
+                _ => None,
+            };
+            if let Some(e) = ev {
+                push_event(e);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")?;
+            return Ok(());
+        }
+
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    pub fn poll_events() -> Vec<MediaKeyEvent> {
+        match inbound_queue().lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(p) => p.into_inner().drain(..).collect(),
+        }
+    }
+
+    pub fn set_metadata(
+        title: &str,
+        artist: &str,
+        album: &str,
+        cover_url: &str,
+        duration_sec: u64,
+    ) {
+        init();
+        let mut s = match state_lock().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        s.title = title.to_string();
+        s.artist = artist.to_string();
+        s.album = album.to_string();
+        s.cover_url = cover_url.to_string();
+        s.duration_sec = duration_sec;
+        s.active = !title.is_empty();
+        s.seq = s.seq.wrapping_add(1);
+    }
+
+    pub fn set_playback(is_playing: bool, position_sec: f64) {
+        init();
+        let mut s = match state_lock().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        s.is_playing = is_playing;
+        s.position_sec = if position_sec.is_finite() && position_sec >= 0.0 {
+            position_sec
+        } else {
+            0.0
+        };
+        s.active = true;
+        s.seq = s.seq.wrapping_add(1);
+    }
+
+    pub fn set_playback_ex(
+        is_playing: bool,
+        position_sec: f64,
+        duration_sec: f64,
+        _force_enforce: bool,
+    ) {
+        if duration_sec.is_finite() && duration_sec > 0.0 {
+            let mut s = match state_lock().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            s.duration_sec = duration_sec as u64;
+        }
+        set_playback(is_playing, position_sec);
+    }
+
+    pub fn set_stopped() {
+        let mut s = match state_lock().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        s.is_playing = false;
+        s.active = false;
+        s.seq = s.seq.wrapping_add(1);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
 mod imp {
     use super::MediaKeyEvent;
 
@@ -419,6 +753,14 @@ mod imp {
     }
 
     pub fn set_playback(_is_playing: bool, _position_sec: f64) {}
+
+    pub fn set_playback_ex(
+        _is_playing: bool,
+        _position_sec: f64,
+        _duration_sec: f64,
+        _force_enforce: bool,
+    ) {
+    }
 
     pub fn set_stopped() {}
 }

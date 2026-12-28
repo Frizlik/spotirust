@@ -196,6 +196,23 @@ struct ArtworkThumb: View {
     }
 }
 
+struct WidgetGradientBackground: ViewModifier {
+    let colors: [Color]
+
+    func body(content: Content) -> some View {
+        let gradient = LinearGradient(
+            colors: colors,
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if #available(iOS 17.0, *) {
+            content.containerBackground(for: .widget) { gradient }
+        } else {
+            content.padding(12).background(gradient)
+        }
+    }
+}
+
 // MARK: - Now Playing Widget Views (Small / Medium / Large in Apple Music Style)
 
 struct NowPlayingWidgetView: View {
@@ -216,13 +233,13 @@ struct NowPlayingWidgetView: View {
             }
         }
         .widgetURL(URL(string: "spotirust://open"))
-        .containerBackground(for: .widget) {
-            LinearGradient(
-                colors: [accent.opacity(0.92), accent.opacity(0.45), Color(red: 0.08, green: 0.08, blue: 0.09)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        .modifier(
+            WidgetGradientBackground(colors: [
+                accent.opacity(0.92),
+                accent.opacity(0.45),
+                Color(red: 0.08, green: 0.08, blue: 0.09)
+            ])
+        )
     }
 
     // Small (2x2) — «Сейчас играет»
@@ -445,13 +462,12 @@ struct RecentRowWidgetView: View {
         }
         .padding(2)
         .widgetURL(URL(string: "spotirust://open"))
-        .containerBackground(for: .widget) {
-            LinearGradient(
-                colors: [accent.opacity(0.85), Color(red: 0.09, green: 0.09, blue: 0.10)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
+        .modifier(
+            WidgetGradientBackground(colors: [
+                accent.opacity(0.85),
+                Color(red: 0.09, green: 0.09, blue: 0.10)
+            ])
+        )
     }
 }
 

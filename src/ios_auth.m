@@ -6,6 +6,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
@@ -270,6 +271,258 @@ char * _Nullable spotirust_ios_pop_widget_command(void) {
     return utf8 ? strdup(utf8) : NULL;
 }
 
+// MARK: - Native iOS Lock Screen Controls (`MPRemoteCommandCenter` + `MPNowPlayingInfoCenter`)
+// Explicitly disables `skipBackwardCommand`, `skipForwardCommand`, `seekBackwardCommand`, `seekForwardCommand`
+// and enables `previousTrackCommand` / `nextTrackCommand` with priority over `WKWebView`'s internal `AVPlayer`.
+
+static NSLock *gMediaLock = nil;
+static NSMutableArray<NSString *> *gMediaEventQueue = nil;
+static NSMutableDictionary<NSString *, id> *gNowPlayingInfo = nil;
+static NSString *gNowPlayingCoverURL = nil;
+static UIImage *gNowPlayingArtworkImage = nil;
+static NSMutableArray *gRemoteCommandTokens = nil;
+
+static void spotirust_media_init_globals(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gMediaLock = [[NSLock alloc] init];
+        gMediaEventQueue = [NSMutableArray array];
+        gNowPlayingInfo = [NSMutableDictionary dictionary];
+        gRemoteCommandTokens = [NSMutableArray array];
+    });
+}
+
+static void spotirust_enqueue_media_event(NSString *ev) {
+    if (!ev || ev.length == 0) return;
+    spotirust_media_init_globals();
+    [gMediaLock lock];
+    if (gMediaEventQueue.count < 64) {
+        [gMediaEventQueue addObject:[ev copy]];
+    }
+    [gMediaLock unlock];
+}
+
+static void spotirust_ios_enforce_remote_commands_main(void) {
+    spotirust_media_init_globals();
+    MPRemoteCommandCenter *rcc = [MPRemoteCommandCenter sharedCommandCenter];
+
+    // 1. Explicitly disable ±10s skip and seek commands so Lock Screen shows |< and >| instead of ±10s
+    [rcc.skipBackwardCommand removeTarget:nil];
+    rcc.skipBackwardCommand.enabled = NO;
+    [rcc.skipForwardCommand removeTarget:nil];
+    rcc.skipForwardCommand.enabled = NO;
+    [rcc.seekBackwardCommand removeTarget:nil];
+    rcc.seekBackwardCommand.enabled = NO;
+    [rcc.seekForwardCommand removeTarget:nil];
+    rcc.seekForwardCommand.enabled = NO;
+
+    // 2. Replace any WKWebView targets and bind SpotiRust handlers to previousTrack / nextTrack / play / pause / seek
+    [gRemoteCommandTokens removeAllObjects];
+
+    [rcc.previousTrackCommand removeTarget:nil];
+    rcc.previousTrackCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        spotirust_enqueue_media_event(@"prev");
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [rcc.nextTrackCommand removeTarget:nil];
+    rcc.nextTrackCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        spotirust_enqueue_media_event(@"next");
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [rcc.playCommand removeTarget:nil];
+    rcc.playCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        spotirust_enqueue_media_event(@"play");
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [rcc.pauseCommand removeTarget:nil];
+    rcc.pauseCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        spotirust_enqueue_media_event(@"pause");
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [rcc.togglePlayPauseCommand removeTarget:nil];
+    rcc.togglePlayPauseCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        (void)event;
+        spotirust_enqueue_media_event(@"toggle");
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [rcc.changePlaybackPositionCommand removeTarget:nil];
+    rcc.changePlaybackPositionCommand.enabled = YES;
+    [gRemoteCommandTokens addObject:[rcc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+        if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
+            MPChangePlaybackPositionCommandEvent *posEv = (MPChangePlaybackPositionCommandEvent *)event;
+            spotirust_enqueue_media_event([NSString stringWithFormat:@"seek:%.2f", posEv.positionTime]);
+        }
+        return MPRemoteCommandHandlerStatusSuccess;
+    }]];
+
+    [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
+}
+
+static void spotirust_ios_schedule_remote_command_enforce(BOOL withFollowup) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        spotirust_ios_enforce_remote_commands_main();
+        if (withFollowup) {
+            // Re-assert priority after WKWebView's AVPlayer attaches its own commands on new audio load
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_ios_enforce_remote_commands_main();
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_ios_enforce_remote_commands_main();
+            });
+        }
+    });
+}
+
+void spotirust_ios_media_init(void) {
+    spotirust_media_init_globals();
+    spotirust_ios_schedule_remote_command_enforce(YES);
+}
+
+void spotirust_ios_media_set_metadata(
+    const char * _Nullable title_utf8,
+    const char * _Nullable artist_utf8,
+    const char * _Nullable album_utf8,
+    const char * _Nullable cover_url_utf8,
+    double duration_sec
+) {
+    spotirust_media_init_globals();
+    NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"";
+    NSString *artist = artist_utf8 ? [NSString stringWithUTF8String:artist_utf8] : @"";
+    NSString *album = album_utf8 ? [NSString stringWithUTF8String:album_utf8] : @"";
+    NSString *coverUrl = cover_url_utf8 ? [NSString stringWithUTF8String:cover_url_utf8] : @"";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (title.length > 0) gNowPlayingInfo[MPMediaItemPropertyTitle] = title;
+        else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyTitle];
+        if (artist.length > 0) gNowPlayingInfo[MPMediaItemPropertyArtist] = artist;
+        else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyArtist];
+        if (album.length > 0) gNowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album;
+        else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyAlbumTitle];
+        if (duration_sec > 0.0) gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
+
+        if (coverUrl.length > 8 && [coverUrl isEqualToString:gNowPlayingCoverURL] && gNowPlayingArtworkImage) {
+            UIImage *cachedImg = gNowPlayingArtworkImage;
+            gNowPlayingInfo[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+                initWithBoundsSize:cachedImg.size
+                    requestHandler:^UIImage * _Nonnull(CGSize size) {
+                        (void)size;
+                        return cachedImg;
+                    }];
+        }
+
+        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = [gNowPlayingInfo copy];
+        spotirust_ios_enforce_remote_commands_main();
+
+        if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"]) &&
+            ![coverUrl isEqualToString:gNowPlayingCoverURL]) {
+            gNowPlayingCoverURL = [coverUrl copy];
+            NSURL *u = [NSURL URLWithString:coverUrl];
+            if (u) {
+                [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                    (void)resp;
+                    if (err || data.length < 256) return;
+                    UIImage *img = [UIImage imageWithData:data];
+                    if (!img) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (![gNowPlayingCoverURL isEqualToString:coverUrl]) return;
+                        gNowPlayingArtworkImage = img;
+                        gNowPlayingInfo[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+                            initWithBoundsSize:img.size
+                                requestHandler:^UIImage * _Nonnull(CGSize size) {
+                                    (void)size;
+                                    return img;
+                                }];
+                        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = [gNowPlayingInfo copy];
+                    });
+                }] resume];
+            }
+        }
+    });
+    spotirust_ios_schedule_remote_command_enforce(YES);
+}
+
+static void spotirust_ios_apply_now_playing_main(void) {
+    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    center.nowPlayingInfo = [gNowPlayingInfo copy];
+    if (@available(iOS 13.0, *)) {
+        NSNumber *rateNum = gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate];
+        BOOL playingNow = (rateNum != nil && rateNum.doubleValue > 0.01);
+        center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    }
+}
+
+void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
+    spotirust_media_init_globals();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
+        gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = is_playing ? @(1.0) : @(0.0);
+        if (isfinite(duration_sec) && duration_sec > 0.0) {
+            gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
+        }
+        spotirust_ios_apply_now_playing_main();
+        spotirust_ios_enforce_remote_commands_main();
+
+        if (force_enforce) {
+            // Re-apply after WKWebView's internal AVPlayer finishes updating Now Playing / remote commands
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_ios_apply_now_playing_main();
+                spotirust_ios_enforce_remote_commands_main();
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_ios_apply_now_playing_main();
+                spotirust_ios_enforce_remote_commands_main();
+            });
+        }
+    });
+}
+
+void spotirust_ios_media_set_playback(int is_playing, double position_sec) {
+    spotirust_ios_media_set_playback_ex(is_playing, position_sec, 0.0, is_playing ? 1 : 0);
+}
+
+void spotirust_ios_media_set_stopped(void) {
+    spotirust_media_init_globals();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gNowPlayingInfo removeAllObjects];
+        gNowPlayingCoverURL = nil;
+        gNowPlayingArtworkImage = nil;
+        MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+        center.nowPlayingInfo = nil;
+        if (@available(iOS 13.0, *)) {
+            center.playbackState = MPNowPlayingPlaybackStateStopped;
+        }
+    });
+}
+
+char * _Nullable spotirust_ios_media_pop_event(void) {
+    spotirust_media_init_globals();
+    NSString *ev = nil;
+    [gMediaLock lock];
+    if (gMediaEventQueue.count > 0) {
+        ev = gMediaEventQueue[0];
+        [gMediaEventQueue removeObjectAtIndex:0];
+    }
+    [gMediaLock unlock];
+    if (!ev) return NULL;
+    const char *utf8 = [ev UTF8String];
+    return utf8 ? strdup(utf8) : NULL;
+}
+
 // MARK: - Native iOS Audio Session (Playback even in Silent mode & Lock Screen) + WKWebView Configuration
 
 static void spotirust_activate_playback_session(BOOL forceReactivate) {
@@ -319,6 +572,8 @@ void spotirust_ios_configure_audio(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             spotirust_activate_playback_session(YES);
             spotirust_widget_init_globals();
+            spotirust_media_init_globals();
+            spotirust_ios_enforce_remote_commands_main();
             spotirust_install_url_scheme_hook();
             spotirust_ingest_widget_command_file();
 
@@ -348,6 +603,14 @@ void spotirust_ios_configure_audio(void) {
                             (void)note;
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
+                            spotirust_ios_enforce_remote_commands_main();
+                        }];
+            [nc addObserverForName:AVAudioSessionRouteChangeNotification
+                            object:[AVAudioSession sharedInstance]
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            spotirust_ios_enforce_remote_commands_main();
                         }];
         });
     });

@@ -101,8 +101,9 @@ pub async fn get_client_id(force_refresh: bool) -> Option<String> {
 
     static RE_JS: OnceLock<Regex> = OnceLock::new();
     static RE_CID: OnceLock<Regex> = OnceLock::new();
-    let re_js = RE_JS
-        .get_or_init(|| Regex::new(r#"https://a-v2\.sndcdn\.com/assets/[0-9a-zA-Z\-]+\.js"#).unwrap());
+    let re_js = RE_JS.get_or_init(|| {
+        Regex::new(r#"https://[a-z0-9\-]+\.sndcdn\.com/assets/[0-9a-zA-Z\-_\.]+\.js"#).unwrap()
+    });
     let re_cid = RE_CID.get_or_init(|| {
         Regex::new(r#"(?:client_id\s*:\s*["']|client_id=)([a-zA-Z0-9]{20,40})"#).unwrap()
     });
@@ -111,7 +112,7 @@ pub async fn get_client_id(force_refresh: bool) -> Option<String> {
     urls.dedup();
 
     // Последние JS-бандлы SoundCloud содержат актуальный client_id
-    for js_url in urls.into_iter().rev().take(8) {
+    for js_url in urls.into_iter().rev().take(12) {
         if let Ok(Ok(resp)) = tokio::time::timeout(
             Duration::from_secs(4),
             http().get(&js_url).header(USER_AGENT, WEB_UA).send(),
@@ -426,28 +427,47 @@ async fn ytdlp_resolve_direct_url(_target_url_or_query: &str) -> Option<String> 
     None
 }
 
-/// Поиск треков на SoundCloud API v2 (с авто-обновлением `client_id` при 401/403 и фолбэком на `yt-dlp scsearch` на Windows).
-pub async fn search_tracks(query: &str, limit: usize) -> Vec<ScTrack> {
+/// Поиск треков на SoundCloud API v2 с возвратом короткого статуса диагностики
+/// (авто-обновление `client_id` при 401/403 и фолбэк на `yt-dlp scsearch` на Windows).
+pub async fn search_tracks_with_status(query: &str, limit: usize) -> (Vec<ScTrack>, String) {
     let q = query.trim();
     if q.is_empty() {
-        return Vec::new();
+        return (Vec::new(), "0".to_string());
     }
+    let mut last_status = "no_cid".to_string();
     if let Some(cid) = get_client_id(false).await {
         match search_tracks_api(q, limit, &cid).await {
-            Ok(list) if !list.is_empty() => return list,
-            Err(401 | 403) => {
+            Ok(list) if !list.is_empty() => return (list, "ok".to_string()),
+            Ok(_) => {
+                last_status = "0".to_string();
+            }
+            Err(code @ (401 | 403)) => {
+                eprintln!("[SpotiRust][SoundCloud] search HTTP {code}, refreshing client_id...");
                 if let Some(fresh_cid) = get_client_id(true).await {
-                    if let Ok(list) = search_tracks_api(q, limit, &fresh_cid).await {
-                        if !list.is_empty() {
-                            return list;
-                        }
+                    match search_tracks_api(q, limit, &fresh_cid).await {
+                        Ok(list) if !list.is_empty() => return (list, "ok".to_string()),
+                        Ok(_) => last_status = "0".to_string(),
+                        Err(code2) => last_status = code2.to_string(),
                     }
+                } else {
+                    last_status = "no_cid".to_string();
                 }
             }
-            _ => {}
+            Err(code) => {
+                last_status = code.to_string();
+            }
         }
     }
-    ytdlp_sc_search(q, limit).await
+    let fb = ytdlp_sc_search(q, limit).await;
+    if !fb.is_empty() {
+        return (fb, "ok".to_string());
+    }
+    (Vec::new(), last_status)
+}
+
+/// Поиск треков на SoundCloud API v2 (с авто-обновлением `client_id` при 401/403 и фолбэком на `yt-dlp scsearch` на Windows).
+pub async fn search_tracks(query: &str, limit: usize) -> Vec<ScTrack> {
+    search_tracks_with_status(query, limit).await.0
 }
 
 pub async fn download_hls_stream(m3u8_url: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -589,39 +609,58 @@ async fn resolve_transcoding_media_url(tc_url: &str, ta: &str, cid: &str) -> Res
         .ok_or(404u16)
 }
 
-/// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows).
-pub async fn resolve_track_proxy_url(track: &ScTrack) -> Option<String> {
+/// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows)
+/// с короткой диагностикой ошибки.
+pub async fn resolve_track_proxy_url_with_status(track: &ScTrack) -> Result<String, String> {
+    let mut last_err = if track.transcode_url.is_none() {
+        "drm".to_string()
+    } else {
+        "err".to_string()
+    };
+
     if let Some(ref tc_url) = track.transcode_url {
         if let Some(cid) = get_client_id(false).await {
             let media_res = match resolve_transcoding_media_url(tc_url, &track.track_auth, &cid).await {
-                Ok(u) => Some(u),
-                Err(401 | 403) => {
+                Ok(u) => Ok(u),
+                Err(code @ (401 | 403)) => {
+                    eprintln!("[SpotiRust][SoundCloud] transcoding HTTP {code}, refreshing client_id...");
                     if let Some(fresh_cid) = get_client_id(true).await {
-                        resolve_transcoding_media_url(tc_url, &track.track_auth, &fresh_cid)
-                            .await
-                            .ok()
+                        resolve_transcoding_media_url(tc_url, &track.track_auth, &fresh_cid).await
                     } else {
-                        None
+                        Err(code)
                     }
                 }
-                Err(_) => None,
+                Err(code) => Err(code),
             };
 
-            if let Some(media_url) = media_res {
-                if track.is_progressive {
-                    if audio_source::validate_stream_url(&media_url, WEB_UA).await {
-                        if let Some(proxy_url) =
-                            audio_source::register_proxy_stream(media_url, WEB_UA.to_string()).await
-                        {
-                            return Some(proxy_url);
+            match media_res {
+                Ok(media_url) => {
+                    if track.is_progressive {
+                        if audio_source::validate_stream_url(&media_url, WEB_UA).await {
+                            if let Some(proxy_url) =
+                                audio_source::register_proxy_stream(media_url, WEB_UA.to_string()).await
+                            {
+                                return Ok(proxy_url);
+                            }
                         }
-                    }
-                } else if let Some((stitched, ct)) = download_hls_stream(&media_url).await {
-                    if let Some(proxy_url) = audio_source::register_buffered_stream(stitched, ct).await {
-                        return Some(proxy_url);
+                        last_err = "403".to_string();
+                    } else if let Some((stitched, ct)) = download_hls_stream(&media_url).await {
+                        if let Some(proxy_url) =
+                            audio_source::register_buffered_stream(stitched, ct).await
+                        {
+                            return Ok(proxy_url);
+                        }
+                        last_err = "proxy".to_string();
+                    } else {
+                        last_err = "hls".to_string();
                     }
                 }
+                Err(code) => {
+                    last_err = code.to_string();
+                }
             }
+        } else {
+            last_err = "no_cid".to_string();
         }
     }
 
@@ -634,15 +673,22 @@ pub async fn resolve_track_proxy_url(track: &ScTrack) -> Option<String> {
     if let Some(direct_url) = ytdlp_resolve_direct_url(&fallback_target).await {
         if direct_url.contains(".m3u8") {
             if let Some((stitched, ct)) = download_hls_stream(&direct_url).await {
-                return audio_source::register_buffered_stream(stitched, ct).await;
+                if let Some(proxy) = audio_source::register_buffered_stream(stitched, ct).await {
+                    return Ok(proxy);
+                }
             }
         } else if let Some(proxy_url) =
             audio_source::register_proxy_stream(direct_url, WEB_UA.to_string()).await
         {
-            return Some(proxy_url);
+            return Ok(proxy_url);
         }
     }
-    None
+    Err(last_err)
+}
+
+/// Получает готовый локальный прокси-URL для `ScTrack` (`progressive` -> `hls` -> `yt-dlp` на Windows).
+pub async fn resolve_track_proxy_url(track: &ScTrack) -> Option<String> {
+    resolve_track_proxy_url_with_status(track).await.ok()
 }
 
 async fn fetch_sc_track_by_id_api(sc_id: &str) -> Option<ScTrack> {

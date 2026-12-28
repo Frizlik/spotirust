@@ -277,15 +277,113 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     if m_trim.is_empty() || !m_trim.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if s_trim.is_empty() || !s_trim.as_bytes()[0].is_ascii_digit() {
+    let mins: u64 = m_trim.parse().ok()?;
+
+    // Поддерживаем [mm:ss], [mm:ss.x] (*100ms), [mm:ss.xx] (*10ms), [mm:ss.xxx] (*1ms),
+    // а также двоеточие как разделитель долей [mm:ss:xx] / [mm:ss:xxx].
+    let (sec_str, frac_str) = if let Some((a, b)) = s_trim.split_once('.') {
+        (a.trim(), Some(b.trim()))
+    } else if let Some((a, b)) = s_trim.split_once(':') {
+        (a.trim(), Some(b.trim()))
+    } else {
+        (s_trim, None)
+    };
+
+    if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mins: f64 = m_trim.parse().ok()?;
-    let secs: f64 = s_trim.parse().ok()?;
-    if !mins.is_finite() || !secs.is_finite() || mins < 0.0 || secs < 0.0 || secs >= 60.0 {
+    let secs: u64 = sec_str.parse().ok()?;
+    if secs >= 60 {
         return None;
     }
-    Some(mins * 60.0 + secs)
+
+    let frac_ms: u64 = if let Some(f) = frac_str {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        match f.len() {
+            1 => f.parse::<u64>().ok()? * 100,
+            2 => f.parse::<u64>().ok()? * 10,
+            3 => f.parse::<u64>().ok()?,
+            _ => f[..3].parse::<u64>().ok()?,
+        }
+    } else {
+        0
+    };
+
+    let total_ms = mins
+        .checked_mul(60_000)?
+        .checked_add(secs.checked_mul(1_000)?)?
+        .checked_add(frac_ms)?;
+    Some(total_ms as f64 / 1000.0)
+}
+
+fn lyrics_offsets_path() -> PathBuf {
+    crate::auth::app_data_dir().join("lyrics_offsets.json")
+}
+
+fn lyrics_offsets_cache() -> &'static Mutex<Option<HashMap<String, f64>>> {
+    static CACHE: OnceLock<Mutex<Option<HashMap<String, f64>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn load_lyrics_offsets_map() -> HashMap<String, f64> {
+    let mut guard = match lyrics_offsets_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(ref map) = *guard {
+        return map.clone();
+    }
+    let loaded = std::fs::read_to_string(lyrics_offsets_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, f64>>(&s).ok())
+        .unwrap_or_default();
+    *guard = Some(loaded.clone());
+    loaded
+}
+
+/// Возвращает сохранённое ручное смещение синхронизации текста для `track_id` (в секундах).
+pub fn get_lyrics_offset(track_id: &str) -> f64 {
+    let key = track_id.trim();
+    if key.is_empty() {
+        return 0.0;
+    }
+    load_lyrics_offsets_map()
+        .get(key)
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-15.0, 15.0))
+        .unwrap_or(0.0)
+}
+
+/// Сохраняет ручное смещение синхронизации текста для `track_id` (`-15.0 ..= +15.0` сек).
+pub fn set_lyrics_offset(track_id: &str, offset_sec: f64) {
+    let key = track_id.trim();
+    if key.is_empty() || !offset_sec.is_finite() {
+        return;
+    }
+    let rounded = (offset_sec.clamp(-15.0, 15.0) * 10.0).round() / 10.0;
+    let mut map = load_lyrics_offsets_map();
+    if rounded.abs() < 0.01 {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), rounded);
+    }
+    {
+        let mut guard = match lyrics_offsets_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(map.clone());
+    }
+    let path = lyrics_offsets_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&map) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn is_inline_lrc_timestamp(tag: &str) -> bool {
@@ -1324,6 +1422,29 @@ mod tests {
         // Невалидная структура возвращает ошибку
         let bad_json = serde_json::json!({"error": "bad"});
         assert!(parse_google_translate_json(&bad_json).is_err());
+    }
+
+    #[test]
+    fn parses_lrc_fraction_precisions_accurately() {
+        let lrc = "\
+[01:23]Whole
+[01:23.5]Tenths
+[01:23.45]Hundredths
+[01:23.456]Thousandths
+[01:23:45]ColonHundredths
+";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 5);
+        assert!((lines[0].0 - 83.000).abs() < 1e-6);
+        assert_eq!(lines[0].1, "Whole");
+        assert!((lines[1].0 - 83.450).abs() < 1e-6);
+        assert_eq!(lines[1].1, "Hundredths");
+        assert!((lines[2].0 - 83.450).abs() < 1e-6);
+        assert_eq!(lines[2].1, "ColonHundredths");
+        assert!((lines[3].0 - 83.456).abs() < 1e-6);
+        assert_eq!(lines[3].1, "Thousandths");
+        assert!((lines[4].0 - 83.500).abs() < 1e-6);
+        assert_eq!(lines[4].1, "Tenths");
     }
 
     #[test]

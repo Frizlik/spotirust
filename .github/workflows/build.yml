@@ -230,40 +230,41 @@ jobs:
           fi
           echo "IOS_APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
           ls -la "$APP_DIR"
-      - name: Compile WidgetKit extension (SpotiRustWidget.appex)
+      - name: Compile WidgetKit extension (SpotiRustWidget.appex via Xcode target)
         run: |
           set -o pipefail
-          WIDGET_APPEX="target/ios_widget/SpotiRustWidget.appex"
-          mkdir -p "$WIDGET_APPEX"
-          cp ios_widget/Info.plist "$WIDGET_APPEX/Info.plist"
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          if ! xcrun --sdk iphoneos swiftc \
-            -sdk "$SDK_PATH" \
-            -target arm64-apple-ios17.0 \
-            -parse-as-library \
-            -application-extension \
-            -O \
-            -framework WidgetKit \
-            -framework SwiftUI \
-            -framework AppIntents \
-            -framework Foundation \
-            -framework UIKit \
-            ios_widget/SpotiRustWidget.swift \
-            -o "$WIDGET_APPEX/SpotiRustWidget" 2>&1 | tee /tmp/ios_widget.log; then
+          WIDGET_OUT="$PWD/target/ios_widget"
+          rm -rf "$WIDGET_OUT"
+          mkdir -p "$WIDGET_OUT"
+          if ! xcodebuild \
+            -project ios_widget/SpotiRustWidget.xcodeproj \
+            -scheme SpotiRustWidget \
+            -sdk iphoneos \
+            -configuration Release \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$WIDGET_OUT" \
+            build 2>&1 | tee /tmp/ios_widget.log; then
             python3 - <<'PY'
           txt = open('/tmp/ios_widget.log', encoding='utf-8', errors='replace').read()
-          for l in [x.strip() for x in txt.splitlines() if x.strip()][-12:]:
+          for l in [x.strip() for x in txt.splitlines() if x.strip()][-15:]:
               print("::error title=iOSWidget::" + l[:300])
           PY
             exit 1
           fi
+          WIDGET_APPEX="$WIDGET_OUT/SpotiRustWidget.appex"
+          test -d "$WIDGET_APPEX"
+          test -f "$WIDGET_APPEX/SpotiRustWidget"
+          test -f "$WIDGET_APPEX/Info.plist"
           chmod +x "$WIDGET_APPEX/SpotiRustWidget"
-          ls -lh "$WIDGET_APPEX/SpotiRustWidget"
-      - name: Patch Info.plist and package .ipa
+          ls -la "$WIDGET_APPEX"
+      - name: Patch Info.plist, embed PlugIns/SpotiRustWidget.appex and package .ipa
         run: |
           set -o pipefail
           mkdir -p dist
-          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.0 assets/icon.png target/ios_widget/SpotiRustWidget.appex 2>&1 | tee /tmp/ios_pack.log; then
+          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.1 assets/icon.png target/ios_widget/SpotiRustWidget.appex 2>&1 | tee /tmp/ios_pack.log; then
             python3 - <<'PY'
           import os
           txt = open('/tmp/ios_pack.log', encoding='utf-8', errors='replace').read()
@@ -274,6 +275,8 @@ jobs:
             exit 1
           fi
           ls -lh dist/SpotiRust-iOS.ipa
+          echo "Verifying PlugIns/SpotiRustWidget.appex inside .ipa:"
+          unzip -l dist/SpotiRust-iOS.ipa | grep "Payload/SpotiRust.app/PlugIns/SpotiRustWidget.appex/"
       - uses: actions/upload-artifact@v4
         with:
           name: Spotify-iOS-IPA

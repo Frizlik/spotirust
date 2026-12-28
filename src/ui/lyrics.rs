@@ -374,10 +374,17 @@ pub fn LyricsView() -> Element {
                             div { class: "imm-lyrics-col",
                                 {
                                     let show_tr = *state.show_translated_lyrics.read();
+                                    let cur_offset = *state.lyrics_offset_sec.read();
+                                    let tr_id_key = tr.id.clone();
                                     let tr_lines = if show_tr {
                                         state.translated_lyrics.read().clone()
                                     } else {
                                         None
+                                    };
+                                    let off_label = if cur_offset.abs() < 0.05 {
+                                        "0.0s".to_string()
+                                    } else {
+                                        format!("{cur_offset:+.1}s")
                                     };
                                     rsx! {
                                         if is_loading {
@@ -386,6 +393,27 @@ pub fn LyricsView() -> Element {
                                             if lyr.instrumental {
                                                 div { class: "imm-empty-note", "Это инструментальный трек без вокала." }
                                             } else if !lyr.synced.is_empty() {
+                                                div { class: "imm-lyrics-sync-bar",
+                                                    span { class: "imm-sync-label", "Синхр." }
+                                                    button {
+                                                        class: "imm-sync-btn",
+                                                        title: "Сдвинуть текст раньше (-0.5с)",
+                                                        onclick: move |_| state.adjust_lyrics_offset(-0.5),
+                                                        "-0.5s"
+                                                    }
+                                                    button {
+                                                        class: if cur_offset.abs() >= 0.05 { "imm-sync-btn active" } else { "imm-sync-btn" },
+                                                        title: "Сбросить смещение синхронизации",
+                                                        onclick: move |_| state.reset_lyrics_offset(),
+                                                        "{off_label}"
+                                                    }
+                                                    button {
+                                                        class: "imm-sync-btn",
+                                                        title: "Сдвинуть текст позже (+0.5с)",
+                                                        onclick: move |_| state.adjust_lyrics_offset(0.5),
+                                                        "+0.5s"
+                                                    }
+                                                }
                                                 div { class: "imm-lyrics-list",
                                                     for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
                                                         {
@@ -396,13 +424,14 @@ pub fn LyricsView() -> Element {
                                                                 .unwrap_or_default();
                                                             let show_sub = !ru_line.trim().is_empty()
                                                                 && !ru_line.trim().eq_ignore_ascii_case(text.trim());
+                                                            let seek_target = (ts - cur_offset).max(0.0);
                                                             rsx! {
                                                                 div {
-                                                                    key: "lyr-{idx_l}",
+                                                                    key: "lyr-{tr_id_key}-{idx_l}",
                                                                     class: "lyric-line imm-lyric-line",
-                                                                    "data-ts": "{ts:.2}",
+                                                                    "data-ts": "{ts:.3}",
                                                                     onclick: move |_| {
-                                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
+                                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
                                                                     },
                                                                     "{text}"
                                                                     if show_sub {
@@ -507,16 +536,27 @@ pub fn LyricsView() -> Element {
                                     // Компактная бегущая строка синхронизированного текста под клипом
                                     if let Some(lyr) = lyr_opt {
                                         if !lyr.synced.is_empty() {
-                                            div { class: "imm-clip-lyric-strip",
-                                                for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
-                                                    span {
-                                                        key: "clyr-{idx_l}",
-                                                        class: "lyric-line imm-clip-lyric-item",
-                                                        "data-ts": "{ts:.2}",
-                                                        onclick: move |_| {
-                                                            let _ = document::eval(&format!("window.__spDeck?.seekToSec({ts:.2})"));
-                                                        },
-                                                        "{text}"
+                                            {
+                                                let cur_offset = *state.lyrics_offset_sec.read();
+                                                let tr_id_key = tr.id.clone();
+                                                rsx! {
+                                                    div { class: "imm-clip-lyric-strip",
+                                                        for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
+                                                            {
+                                                                let seek_target = (ts - cur_offset).max(0.0);
+                                                                rsx! {
+                                                                    span {
+                                                                        key: "clyr-{tr_id_key}-{idx_l}",
+                                                                        class: "lyric-line imm-clip-lyric-item",
+                                                                        "data-ts": "{ts:.3}",
+                                                                        onclick: move |_| {
+                                                                            let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
+                                                                        },
+                                                                        "{text}"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
