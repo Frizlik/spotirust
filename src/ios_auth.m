@@ -282,6 +282,7 @@ static NSString *gNowPlayingCoverURL = nil;
 static UIImage *gNowPlayingArtworkImage = nil;
 static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
+static BOOL gAudioSessionActivatedOnce = NO;
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 
@@ -490,12 +491,11 @@ void spotirust_ios_media_set_metadata(
 void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Guarantee exclusive AVAudioSessionCategoryPlayback (NO mixWithOthers!) whenever playing,
-        // so iOS registers SpotiRust as the active Now Playing app in Dynamic Island & Control Center.
-        if (is_playing) {
-            spotirust_activate_playback_session(force_enforce != 0);
-        } else {
-            spotirust_activate_playback_session(NO);
+        // IMPORTANT: NEVER call AVAudioSession setCategory/setActive repeatedly during active playback!
+        // Re-configuring AVAudioSession while WKWebView <audio> is playing triggers an iOS interruption
+        // that pauses playback after ~1s. Only ensure it once at launch / after real OS interruption.
+        if (!gAudioSessionActivatedOnce) {
+            spotirust_activate_playback_session(YES);
         }
 
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
@@ -509,14 +509,13 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
         spotirust_ios_enforce_remote_commands_main(NO);
 
         if (force_enforce) {
-            // Re-apply after WKWebView's internal AVPlayer finishes updating Now Playing / AudioSession
+            // Re-apply ONLY MPNowPlayingInfoCenter metadata/rate + RemoteCommand check after WKWebView settles
+            // (never re-configuring AVAudioSession mid-playback!).
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_activate_playback_session(NO);
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_activate_playback_session(NO);
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
@@ -578,17 +577,18 @@ char * _Nullable spotirust_ios_media_pop_event(void) {
 static void spotirust_activate_playback_session(BOOL forceReactivate) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    // Strictly enforce .playback + .default + options: 0 (NO .mixWithOthers!).
-    // If WKWebView sets .mixWithOthers, iOS hides SpotiRust from Dynamic Island & Control Center.
+    // Check ONLY actual category mismatch or the MixWithOthers bit (NOT != 0, because iOS sets
+    // harmless bits like AllowAirPlay / AllowBluetoothA2DP which must not trigger reconfiguration mid-track!).
+    BOOL hasMixWithOthers = (session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) != 0;
     BOOL needsFix = ![session.category isEqualToString:AVAudioSessionCategoryPlayback]
-        || ![session.mode isEqualToString:AVAudioSessionModeDefault]
-        || (session.categoryOptions != 0);
-    if (forceReactivate || needsFix) {
+        || hasMixWithOthers;
+    if (forceReactivate || !gAudioSessionActivatedOnce || needsFix) {
         [session setCategory:AVAudioSessionCategoryPlayback
                         mode:AVAudioSessionModeDefault
                      options:0
                        error:&err];
         [session setActive:YES error:&err];
+        gAudioSessionActivatedOnce = YES;
     }
 }
 
@@ -660,20 +660,17 @@ void spotirust_ios_configure_audio(void) {
                             (void)note;
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
-                            spotirust_activate_playback_session(NO);
                             spotirust_ios_enforce_remote_commands_main(NO);
                         }];
-            // Keep AVAudioSession strictly active (without mixWithOthers) and refresh Now Playing
-            // when entering background so Dynamic Island immediately shows artwork + waveform.
+            // Refresh MPNowPlayingInfoCenter on background transition so Dynamic Island shows artwork + wave
+            // WITHOUT re-configuring AVAudioSession (which would pause active WKWebView audio).
             void (^onBackgroundTransition)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
                 (void)note;
                 NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
                 if (title && title.length > 0) {
-                    spotirust_activate_playback_session(NO);
                     spotirust_ios_apply_now_playing_main();
                     spotirust_ios_enforce_remote_commands_main(NO);
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        spotirust_activate_playback_session(NO);
                         spotirust_ios_apply_now_playing_main();
                     });
                 }
@@ -691,7 +688,6 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
-                            spotirust_activate_playback_session(NO);
                             spotirust_ios_enforce_remote_commands_main(NO);
                             spotirust_ios_apply_now_playing_main();
                         }];

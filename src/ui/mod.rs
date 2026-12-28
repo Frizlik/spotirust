@@ -2684,7 +2684,14 @@ impl AppState {
         lyr_off_sig.set(lyr_off);
         let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
         self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
-        self.sync_external_presence(0.0);
+        // При старте нового трека обновляем только метаданные (НЕ шлём playbackRate=0.0 в MPNowPlayingInfoCenter!)
+        media_controls::set_metadata(
+            &track.title,
+            &track.artist,
+            &track.album_name,
+            &track.cover_url,
+            track.duration_ms / 1000,
+        );
 
         let bg_clip_ui_on = { *self.bg_clip_ui_enabled.read() };
         if bg_clip_ui_on
