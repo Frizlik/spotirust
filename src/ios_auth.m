@@ -281,6 +281,9 @@ static NSMutableDictionary<NSString *, id> *gNowPlayingInfo = nil;
 static NSString *gNowPlayingCoverURL = nil;
 static UIImage *gNowPlayingArtworkImage = nil;
 static NSMutableArray *gRemoteCommandTokens = nil;
+static BOOL gRemoteCommandsBound = NO;
+
+static void spotirust_activate_playback_session(BOOL forceReactivate);
 
 static void spotirust_media_init_globals(void) {
     static dispatch_once_t once;
@@ -302,94 +305,122 @@ static void spotirust_enqueue_media_event(NSString *ev) {
     [gMediaLock unlock];
 }
 
-static void spotirust_ios_enforce_remote_commands_main(void) {
+static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
     spotirust_media_init_globals();
     MPRemoteCommandCenter *rcc = [MPRemoteCommandCenter sharedCommandCenter];
 
-    // 1. Explicitly disable ±10s skip and seek commands so Lock Screen shows |< and >| instead of ±10s
-    [rcc.skipBackwardCommand removeTarget:nil];
-    rcc.skipBackwardCommand.enabled = NO;
-    [rcc.skipForwardCommand removeTarget:nil];
-    rcc.skipForwardCommand.enabled = NO;
-    [rcc.seekBackwardCommand removeTarget:nil];
-    rcc.seekBackwardCommand.enabled = NO;
-    [rcc.seekForwardCommand removeTarget:nil];
-    rcc.seekForwardCommand.enabled = NO;
+    // 1. Always keep ±10s skip/seek disabled so Lock Screen & Dynamic Island show |< and >|
+    BOOL wkOverrodeSkip = rcc.skipBackwardCommand.enabled
+        || rcc.skipForwardCommand.enabled
+        || rcc.seekBackwardCommand.enabled
+        || rcc.seekForwardCommand.enabled;
 
-    // 2. Replace any WKWebView targets and bind SpotiRust handlers to previousTrack / nextTrack / play / pause / seek
-    [gRemoteCommandTokens removeAllObjects];
+    if (wkOverrodeSkip || !gRemoteCommandsBound || forceRebind) {
+        [rcc.skipBackwardCommand removeTarget:nil];
+        rcc.skipBackwardCommand.enabled = NO;
+        [rcc.skipForwardCommand removeTarget:nil];
+        rcc.skipForwardCommand.enabled = NO;
+        [rcc.seekBackwardCommand removeTarget:nil];
+        rcc.seekBackwardCommand.enabled = NO;
+        [rcc.seekForwardCommand removeTarget:nil];
+        rcc.seekForwardCommand.enabled = NO;
+    }
 
-    [rcc.previousTrackCommand removeTarget:nil];
-    rcc.previousTrackCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        (void)event;
-        spotirust_enqueue_media_event(@"prev");
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+    // 2. Bind play/pause/toggle/next/prev/seek handlers once (or when WKWebView hijacks commands),
+    //    NEVER tearing down targets every second during timeupdate (which causes iOS to drop Dynamic Island!).
+    if (!gRemoteCommandsBound || forceRebind || wkOverrodeSkip) {
+        [gRemoteCommandTokens removeAllObjects];
 
-    [rcc.nextTrackCommand removeTarget:nil];
-    rcc.nextTrackCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        (void)event;
-        spotirust_enqueue_media_event(@"next");
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+        [rcc.previousTrackCommand removeTarget:nil];
+        rcc.previousTrackCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            (void)event;
+            spotirust_enqueue_media_event(@"prev");
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
 
-    [rcc.playCommand removeTarget:nil];
-    rcc.playCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        (void)event;
-        spotirust_enqueue_media_event(@"play");
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+        [rcc.nextTrackCommand removeTarget:nil];
+        rcc.nextTrackCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            (void)event;
+            spotirust_enqueue_media_event(@"next");
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
 
-    [rcc.pauseCommand removeTarget:nil];
-    rcc.pauseCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        (void)event;
-        spotirust_enqueue_media_event(@"pause");
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+        [rcc.playCommand removeTarget:nil];
+        rcc.playCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            (void)event;
+            spotirust_activate_playback_session(YES);
+            spotirust_enqueue_media_event(@"play");
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
 
-    [rcc.togglePlayPauseCommand removeTarget:nil];
-    rcc.togglePlayPauseCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        (void)event;
-        spotirust_enqueue_media_event(@"toggle");
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+        [rcc.pauseCommand removeTarget:nil];
+        rcc.pauseCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            (void)event;
+            spotirust_enqueue_media_event(@"pause");
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
 
-    [rcc.changePlaybackPositionCommand removeTarget:nil];
-    rcc.changePlaybackPositionCommand.enabled = YES;
-    [gRemoteCommandTokens addObject:[rcc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
-        if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
-            MPChangePlaybackPositionCommandEvent *posEv = (MPChangePlaybackPositionCommandEvent *)event;
-            spotirust_enqueue_media_event([NSString stringWithFormat:@"seek:%.2f", posEv.positionTime]);
-        }
-        return MPRemoteCommandHandlerStatusSuccess;
-    }]];
+        [rcc.togglePlayPauseCommand removeTarget:nil];
+        rcc.togglePlayPauseCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            (void)event;
+            spotirust_enqueue_media_event(@"toggle");
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
 
-    [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
+        [rcc.changePlaybackPositionCommand removeTarget:nil];
+        rcc.changePlaybackPositionCommand.enabled = YES;
+        [gRemoteCommandTokens addObject:[rcc.changePlaybackPositionCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
+            if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
+                MPChangePlaybackPositionCommandEvent *posEv = (MPChangePlaybackPositionCommandEvent *)event;
+                spotirust_enqueue_media_event([NSString stringWithFormat:@"seek:%.2f", posEv.positionTime]);
+            }
+            return MPRemoteCommandHandlerStatusSuccess;
+        }]];
+
+        gRemoteCommandsBound = YES;
+        [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
+    } else {
+        rcc.previousTrackCommand.enabled = YES;
+        rcc.nextTrackCommand.enabled = YES;
+        rcc.playCommand.enabled = YES;
+        rcc.pauseCommand.enabled = YES;
+        rcc.togglePlayPauseCommand.enabled = YES;
+        rcc.changePlaybackPositionCommand.enabled = YES;
+    }
 }
 
-static void spotirust_ios_schedule_remote_command_enforce(BOOL withFollowup) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        spotirust_ios_enforce_remote_commands_main();
-        if (withFollowup) {
-            // Re-assert priority after WKWebView's AVPlayer attaches its own commands on new audio load
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_ios_enforce_remote_commands_main();
-            });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_ios_enforce_remote_commands_main();
-            });
-        }
-    });
+static void spotirust_ios_apply_now_playing_main(void) {
+    spotirust_media_init_globals();
+    NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+    if (!title || title.length == 0) {
+        return;
+    }
+    gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
+    gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
+    if (!gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate]) {
+        gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+    }
+    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    center.nowPlayingInfo = [gNowPlayingInfo copy];
+    if (@available(iOS 13.0, *)) {
+        NSNumber *rateNum = gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate];
+        BOOL playingNow = (rateNum != nil && rateNum.doubleValue > 0.01);
+        center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    }
 }
 
 void spotirust_ios_media_init(void) {
     spotirust_media_init_globals();
-    spotirust_ios_schedule_remote_command_enforce(YES);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        spotirust_activate_playback_session(YES);
+        [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
+        spotirust_ios_enforce_remote_commands_main(YES);
+    });
 }
 
 void spotirust_ios_media_set_metadata(
@@ -407,13 +438,14 @@ void spotirust_ios_media_set_metadata(
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (title.length > 0) gNowPlayingInfo[MPMediaItemPropertyTitle] = title;
-        else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyTitle];
         if (artist.length > 0) gNowPlayingInfo[MPMediaItemPropertyArtist] = artist;
         else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyArtist];
         if (album.length > 0) gNowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album;
         else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyAlbumTitle];
         if (duration_sec > 0.0) gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
 
         if (coverUrl.length > 8 && [coverUrl isEqualToString:gNowPlayingCoverURL] && gNowPlayingArtworkImage) {
             UIImage *cachedImg = gNowPlayingArtworkImage;
@@ -425,8 +457,8 @@ void spotirust_ios_media_set_metadata(
                     }];
         }
 
-        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = [gNowPlayingInfo copy];
-        spotirust_ios_enforce_remote_commands_main();
+        spotirust_ios_apply_now_playing_main();
+        spotirust_ios_enforce_remote_commands_main(NO);
 
         if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"]) &&
             ![coverUrl isEqualToString:gNowPlayingCoverURL]) {
@@ -447,28 +479,25 @@ void spotirust_ios_media_set_metadata(
                                     (void)size;
                                     return img;
                                 }];
-                        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = [gNowPlayingInfo copy];
+                        spotirust_ios_apply_now_playing_main();
                     });
                 }] resume];
             }
         }
     });
-    spotirust_ios_schedule_remote_command_enforce(YES);
-}
-
-static void spotirust_ios_apply_now_playing_main(void) {
-    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
-    center.nowPlayingInfo = [gNowPlayingInfo copy];
-    if (@available(iOS 13.0, *)) {
-        NSNumber *rateNum = gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate];
-        BOOL playingNow = (rateNum != nil && rateNum.doubleValue > 0.01);
-        center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
-    }
 }
 
 void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
+        // Guarantee exclusive AVAudioSessionCategoryPlayback (NO mixWithOthers!) whenever playing,
+        // so iOS registers SpotiRust as the active Now Playing app in Dynamic Island & Control Center.
+        if (is_playing) {
+            spotirust_activate_playback_session(force_enforce != 0);
+        } else {
+            spotirust_activate_playback_session(NO);
+        }
+
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
@@ -477,21 +506,19 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
             gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
         }
         spotirust_ios_apply_now_playing_main();
-        spotirust_ios_enforce_remote_commands_main();
+        spotirust_ios_enforce_remote_commands_main(NO);
 
         if (force_enforce) {
-            // Re-apply after WKWebView's internal AVPlayer finishes updating Now Playing / remote commands
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            // Re-apply after WKWebView's internal AVPlayer finishes updating Now Playing / AudioSession
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_activate_playback_session(NO);
                 spotirust_ios_apply_now_playing_main();
-                spotirust_ios_enforce_remote_commands_main();
+                spotirust_ios_enforce_remote_commands_main(NO);
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                spotirust_activate_playback_session(NO);
                 spotirust_ios_apply_now_playing_main();
-                spotirust_ios_enforce_remote_commands_main();
-            });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(650 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_ios_apply_now_playing_main();
-                spotirust_ios_enforce_remote_commands_main();
+                spotirust_ios_enforce_remote_commands_main(NO);
             });
         }
     });
@@ -551,7 +578,12 @@ char * _Nullable spotirust_ios_media_pop_event(void) {
 static void spotirust_activate_playback_session(BOOL forceReactivate) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    if (forceReactivate || ![session.category isEqualToString:AVAudioSessionCategoryPlayback]) {
+    // Strictly enforce .playback + .default + options: 0 (NO .mixWithOthers!).
+    // If WKWebView sets .mixWithOthers, iOS hides SpotiRust from Dynamic Island & Control Center.
+    BOOL needsFix = ![session.category isEqualToString:AVAudioSessionCategoryPlayback]
+        || ![session.mode isEqualToString:AVAudioSessionModeDefault]
+        || (session.categoryOptions != 0);
+    if (forceReactivate || needsFix) {
         [session setCategory:AVAudioSessionCategoryPlayback
                         mode:AVAudioSessionModeDefault
                      options:0
@@ -596,7 +628,8 @@ void spotirust_ios_configure_audio(void) {
             spotirust_activate_playback_session(YES);
             spotirust_widget_init_globals();
             spotirust_media_init_globals();
-            spotirust_ios_enforce_remote_commands_main();
+            [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
+            spotirust_ios_enforce_remote_commands_main(YES);
             spotirust_install_url_scheme_hook();
             spotirust_ingest_widget_command_file();
 
@@ -617,6 +650,7 @@ void spotirust_ios_configure_audio(void) {
                             NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
                             if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
                                 spotirust_activate_playback_session(YES);
+                                spotirust_ios_apply_now_playing_main();
                             }
                         }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -626,14 +660,40 @@ void spotirust_ios_configure_audio(void) {
                             (void)note;
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
-                            spotirust_ios_enforce_remote_commands_main();
+                            spotirust_activate_playback_session(NO);
+                            spotirust_ios_enforce_remote_commands_main(NO);
                         }];
+            // Keep AVAudioSession strictly active (without mixWithOthers) and refresh Now Playing
+            // when entering background so Dynamic Island immediately shows artwork + waveform.
+            void (^onBackgroundTransition)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
+                (void)note;
+                NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+                if (title && title.length > 0) {
+                    spotirust_activate_playback_session(NO);
+                    spotirust_ios_apply_now_playing_main();
+                    spotirust_ios_enforce_remote_commands_main(NO);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        spotirust_activate_playback_session(NO);
+                        spotirust_ios_apply_now_playing_main();
+                    });
+                }
+            };
+            [nc addObserverForName:UIApplicationWillResignActiveNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:onBackgroundTransition];
+            [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:onBackgroundTransition];
             [nc addObserverForName:AVAudioSessionRouteChangeNotification
                             object:[AVAudioSession sharedInstance]
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
-                            spotirust_ios_enforce_remote_commands_main();
+                            spotirust_activate_playback_session(NO);
+                            spotirust_ios_enforce_remote_commands_main(NO);
+                            spotirust_ios_apply_now_playing_main();
                         }];
         });
     });

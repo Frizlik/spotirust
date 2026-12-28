@@ -1572,8 +1572,9 @@ window.__spDeck = window.__spDeck || (function() {
                         pinp.dispatchEvent(new Event('input', { bubbles: true }));
                     }
                 }
-                // Переприменяем команды и статус через 150 мс и 300 мс поверх WKWebView AVPlayer
-                [150, 300].forEach((ms) => {
+                // Переприменяем Now Playing и Remote Commands через 200 мс и 450 мс поверх WKWebView AVPlayer,
+                // чтобы Dynamic Island и экран блокировки стабильно показывали обложку, волну и статус Play/Pause
+                [200, 450].forEach((ms) => {
                     setTimeout(() => {
                         if (idx !== activeDeck) return;
                         const s = el.getAttribute('src') || '';
@@ -3191,6 +3192,22 @@ if (!window.__spEscFsBound) {
                     let mut p = state.is_playing;
                     if *p.read() != playing {
                         p.set(playing);
+                    }
+                    if force_enforce {
+                        if let Some(tr) = state.current_track.read().clone() {
+                            let dur = if dur_sec.is_finite() && dur_sec > 0.0 {
+                                dur_sec as u64
+                            } else {
+                                tr.duration_ms / 1000
+                            };
+                            media_controls::set_metadata(
+                                &tr.title,
+                                &tr.artist,
+                                &tr.album_name,
+                                &tr.cover_url,
+                                dur,
+                            );
+                        }
                     }
                     media_controls::set_playback_ex(playing, pos_sec, dur_sec, force_enforce);
                 }
