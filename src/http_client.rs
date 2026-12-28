@@ -43,12 +43,17 @@ pub fn api_client() -> &'static Client {
 }
 
 /// Клиент для длительных аудио-стримов (Range-прокси, скачивание треков в кэш):
-/// без общего `timeout` (чтобы не рвать длинный трек), но с быстрым `connect_timeout = 3s`.
+/// без общего `timeout` (чтобы не рвать длинный трек), с быстрым `connect_timeout = 3s`
+/// и отключённым HTTP-сжатием (`no_gzip/no_deflate/no_brotli`), чтобы `Content-Length`
+/// всегда точно совпадал с байтами потока (фикс iOS HTML5 код 2).
 pub fn stream_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
             .user_agent(WEB_UA)
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90))

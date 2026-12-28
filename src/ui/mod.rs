@@ -2961,13 +2961,23 @@ impl AppState {
             let mut loading_sig = self.is_loading_track;
             loading_sig.set(false);
             state.sync_external_presence(0.0);
-            state.show_toast(
-                format!(
-                    "Не удалось воспроизвести «{}» (HTML5 код {err_code}): все источники недоступны.",
-                    track.title
-                ),
-                true,
+            let diag = audio_source::get_last_track_diag(&track.id);
+            eprintln!(
+                "[AUDIO][fatal] HTML5 code={err_code} track=\"{} - {}\" id=\"{}\" prev_prov=\"{}\" diag=\"{diag}\"",
+                track.artist, track.title, track.id, prev_src
             );
+            let toast_msg = if diag.is_empty() {
+                format!(
+                    "Не удалось воспроизвести «{} — {}» (код {err_code}): все источники недоступны.",
+                    track.artist, track.title
+                )
+            } else {
+                format!(
+                    "Не удалось воспроизвести «{} — {}» (код {err_code}: {diag}).",
+                    track.artist, track.title
+                )
+            };
+            state.show_toast(toast_msg, true);
             return;
         }
 

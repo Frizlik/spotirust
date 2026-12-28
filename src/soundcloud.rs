@@ -10,7 +10,7 @@ use crate::audio_source;
 use crate::auth::WEB_UA;
 use crate::spotify::Track;
 use regex::Regex;
-use reqwest::header::USER_AGENT;
+use reqwest::header::{ACCEPT_ENCODING, USER_AGENT};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -529,10 +529,16 @@ pub async fn search_tracks(query: &str, limit: usize) -> Vec<ScTrack> {
 pub async fn download_hls_stream(m3u8_url: &str) -> Option<(Vec<u8>, &'static str)> {
     let m3u8_bytes = tokio::time::timeout(
         Duration::from_secs(5),
-        http().get(m3u8_url).header(USER_AGENT, WEB_UA).send(),
+        crate::http_client::stream_client()
+            .get(m3u8_url)
+            .header(USER_AGENT, WEB_UA)
+            .header(ACCEPT_ENCODING, "identity")
+            .send(),
     )
     .await
     .ok()?
+    .ok()?
+    .error_for_status()
     .ok()?
     .bytes()
     .await
@@ -576,7 +582,11 @@ pub async fn download_hls_stream(m3u8_url: &str) -> Option<(Vec<u8>, &'static st
             set.spawn(async move {
                 let bytes = tokio::time::timeout(
                     Duration::from_secs(6),
-                    http().get(&url).header(USER_AGENT, WEB_UA).send(),
+                    crate::http_client::stream_client()
+                        .get(&url)
+                        .header(USER_AGENT, WEB_UA)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .send(),
                 )
                 .await
                 .ok()?
@@ -601,7 +611,11 @@ pub async fn download_hls_stream(m3u8_url: &str) -> Option<(Vec<u8>, &'static st
                     set.spawn(async move {
                         let bytes = tokio::time::timeout(
                             Duration::from_secs(6),
-                            http().get(&nurl).header(USER_AGENT, WEB_UA).send(),
+                            crate::http_client::stream_client()
+                                .get(&nurl)
+                                .header(USER_AGENT, WEB_UA)
+                                .header(ACCEPT_ENCODING, "identity")
+                                .send(),
                         )
                         .await
                         .ok()?
@@ -694,21 +708,82 @@ pub async fn resolve_track_stream_urls_with_status(
             match media_res {
                 Ok(media_url) => {
                     if track.is_progressive {
-                        if audio_source::validate_stream_url(&media_url, WEB_UA).await {
-                            let proxy_opt =
-                                audio_source::register_proxy_stream(media_url.clone(), WEB_UA.to_string()).await;
-                            return Ok(audio_source::select_direct_or_proxy(media_url, proxy_opt));
+                        match audio_source::preflight_audio_url(&media_url, WEB_UA).await {
+                            Ok(_ct) => {
+                                let proxy_opt = audio_source::register_proxy_stream(
+                                    media_url.clone(),
+                                    WEB_UA.to_string(),
+                                )
+                                .await;
+                                return Ok(audio_source::select_direct_or_proxy(
+                                    media_url, proxy_opt,
+                                ));
+                            }
+                            Err(e) => {
+                                eprintln!("[SpotiRust][SoundCloud] progressive preflight failed: {e}");
+                                last_err = e;
+                            }
                         }
-                        last_err = "403".to_string();
-                    } else if let Some((stitched, ct)) = download_hls_stream(&media_url).await {
-                        if let Some(proxy_url) =
-                            audio_source::register_buffered_stream(stitched, ct).await
-                        {
-                            return Ok((proxy_url, Vec::new()));
-                        }
-                        last_err = "proxy".to_string();
                     } else {
-                        last_err = "hls".to_string();
+                        #[cfg(target_os = "ios")]
+                        {
+                            // На iOS отдаём HLS `.m3u8` нативно в AVPlayer с точным
+                            // `Content-Type: application/vnd.apple.mpegurl` вместо склейки fMP4.
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                crate::http_client::stream_client()
+                                    .get(&media_url)
+                                    .header(USER_AGENT, WEB_UA)
+                                    .header(ACCEPT_ENCODING, "identity")
+                                    .send(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => {
+                                    let st = resp.status().as_u16();
+                                    if st == 200 || st == 206 {
+                                        if let Ok(bytes) = resp.bytes().await {
+                                            let txt = String::from_utf8_lossy(&bytes);
+                                            if txt.contains("#EXT-X-KEY") {
+                                                last_err = "drm".to_string();
+                                            } else if txt.contains("#EXTM3U") {
+                                                if let Some(proxy_url) =
+                                                    audio_source::register_buffered_stream(
+                                                        bytes.to_vec(),
+                                                        "application/vnd.apple.mpegurl",
+                                                    )
+                                                    .await
+                                                {
+                                                    return Ok((proxy_url, Vec::new()));
+                                                }
+                                                last_err = "proxy".to_string();
+                                            } else {
+                                                last_err = format!("{st} text/html");
+                                            }
+                                        } else {
+                                            last_err = "hls_read".to_string();
+                                        }
+                                    } else {
+                                        last_err = st.to_string();
+                                    }
+                                }
+                                Ok(Err(_)) => last_err = "hls_net".to_string(),
+                                Err(_) => last_err = "hls_timeout".to_string(),
+                            }
+                        }
+                        #[cfg(not(target_os = "ios"))]
+                        {
+                            if let Some((stitched, ct)) = download_hls_stream(&media_url).await {
+                                if let Some(proxy_url) =
+                                    audio_source::register_buffered_stream(stitched, ct).await
+                                {
+                                    return Ok((proxy_url, Vec::new()));
+                                }
+                                last_err = "proxy".to_string();
+                            } else {
+                                last_err = "hls".to_string();
+                            }
+                        }
                     }
                 }
                 Err(code) => {
