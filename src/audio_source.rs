@@ -5109,43 +5109,49 @@ pub async fn resolve_audio_url(
         "[AUDIO] start track_id=\"{clean_id}\" | \"{artist} - {title}\" ({duration_ms}ms)"
     );
 
-    // 2.5. В режиме ActiveProvider::Yandex для треков `ym:` сначала пробуем прямой аудиопоток Яндекса
-    // (чистый HTTPS MP3/AAC напрямую, минуя прокси), при неудаче — мгновенно идём во внешний резолвер.
+    // 2.5. В режиме ActiveProvider::Yandex для треков `ym:` сначала быстро пробуем прямой аудиопоток Яндекса
+    // (жёсткий таймаут 2.2с, чтобы не тормозить внешнюю гонку, если у аккаунта нет Плюса).
     if clean_id.starts_with("ym:") {
-        if let Some((ym_direct_url, _mime)) = crate::yandex::resolve_direct_audio_url(clean_id).await {
+        let ym_try = tokio::time::timeout(Duration::from_millis(2200), async {
+            let (ym_direct_url, _mime) = crate::yandex::resolve_direct_audio_url(clean_id).await?;
             if validate_stream_url(&ym_direct_url, WEB_UA).await {
                 let proxy_opt =
                     register_proxy_stream(ym_direct_url.clone(), WEB_UA.to_string()).await;
                 let (primary_url, fallbacks) = select_direct_or_proxy(ym_direct_url, proxy_opt);
-                let sourced = SourcedTrack {
-                    stream_url: primary_url,
-                    fallback_urls: fallbacks,
-                    provider: AudioProvider::Yandex.as_str().to_string(),
-                    matched_id: clean_id.to_string(),
-                    matched_title: title.to_string(),
-                    matched_artist: artist.to_string(),
-                    duration_sec: expected_duration_sec,
-                    score: 1000,
-                };
-                eprintln!(
-                    "[AUDIO] resolved in {} ms via Yandex Direct | \"{artist} - {title}\" -> id={clean_id}",
-                    t_total.elapsed().as_millis()
-                );
-                if let Some(ref key) = cache_key {
-                    memory_cache()
-                        .write()
-                        .await
-                        .insert(key.clone(), (sourced.clone(), Instant::now()));
-                }
-                return Ok(sourced);
+                Some((primary_url, fallbacks))
+            } else {
+                None
             }
+        })
+        .await;
+        if let Ok(Some((primary_url, fallbacks))) = ym_try {
+            let sourced = SourcedTrack {
+                stream_url: primary_url,
+                fallback_urls: fallbacks,
+                provider: AudioProvider::Yandex.as_str().to_string(),
+                matched_id: clean_id.to_string(),
+                matched_title: title.to_string(),
+                matched_artist: artist.to_string(),
+                duration_sec: expected_duration_sec,
+                score: 1000,
+            };
+            eprintln!(
+                "[AUDIO] resolved in {} ms via Yandex Direct | \"{artist} - {title}\" -> id={clean_id}",
+                t_total.elapsed().as_millis()
+            );
+            if let Some(ref key) = cache_key {
+                memory_cache()
+                    .write()
+                    .await
+                    .insert(key.clone(), (sourced.clone(), Instant::now()));
+            }
+            return Ok(sourced);
         }
     }
 
     // ------------------------------------------------------------------------
     // 3-СТОРОННЯЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn vs SoundCloud vs YouTube InnerTube
-    // Кто первый вернул валидный поток — сразу играет, остальные отменяются!
-    // Бюджет 9с нужен для 2-го прохода очистки названия и HLS-сегментов SoundCloud при недоступном YT.
+    // Жёсткий таймаут 4с на каждый источник + общий дедлайн 4.5с -> JoinSet никогда не зависает!
     // ------------------------------------------------------------------------
     let mut race = JoinSet::new();
     {
@@ -5153,7 +5159,7 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(9),
+                Duration::from_secs(4),
                 race_jiosaavn_fast(a, t, expected_duration_sec),
             )
             .await
@@ -5165,7 +5171,7 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(9),
+                Duration::from_secs(4),
                 race_soundcloud_fast(a, t, expected_duration_sec),
             )
             .await
@@ -5177,7 +5183,7 @@ pub async fn resolve_audio_url(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(9),
+                Duration::from_secs(4),
                 race_youtube_visionos_fast(a, t, expected_duration_sec),
             )
             .await
@@ -5190,7 +5196,17 @@ pub async fn resolve_audio_url(
     let mut yt_diag = "0".to_string();
     let mut js_diag = "0".to_string();
 
-    while let Some(joined) = race.join_next().await {
+    let race_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
+    while tokio::time::Instant::now() < race_deadline {
+        let rem = race_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let joined = match tokio::time::timeout(rem, race.join_next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                race.abort_all();
+                break;
+            }
+        };
         match joined {
             Ok(ParallelRaceOutcome::Ready(win)) => {
                 race.abort_all();
@@ -5241,78 +5257,94 @@ pub async fn resolve_audio_url(
             Err(_) => {}
         }
     }
+    race.abort_all();
 
     // ------------------------------------------------------------------------
     // КРАЙНИЙ РЕЗЕРВ (ТОЛЬКО если все 3 быстрых API не справились):
-    // Fallback YouTube (Piped / Invidious / yt-dlp)
+    // Fallback YouTube (Piped / Invidious / yt-dlp) — строго в рамках 4с!
     // ------------------------------------------------------------------------
     let t_fb = Instant::now();
     let mut fb_race = JoinSet::new();
     if !fallback_yt_cands.is_empty() {
         fb_race.spawn(async move {
-            for (cand, sc) in fallback_yt_cands.into_iter().take(2) {
-                if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(&cand.id).await {
-                    if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
-                        let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
-                        let sourced = SourcedTrack {
-                            stream_url: proxy_url,
-                            fallback_urls: Vec::new(),
-                            provider: prov.as_str().to_string(),
-                            matched_id: cand.id.clone(),
-                            matched_title: cand.title.clone(),
-                            matched_artist: cand.artist_or_channel.clone(),
-                            duration_sec: dur,
-                            score: sc,
-                        };
-                        let entry = DiskMatchEntry {
-                            schema_ver: DISK_CACHE_SCHEMA_VER,
-                            provider: prov,
-                            matched_id: cand.id,
-                            matched_title: cand.title,
-                            matched_artist: cand.artist_or_channel,
-                            duration_sec: dur,
-                            score: sc,
-                            audio_url: raw_url,
-                            user_agent: ua,
-                            cached_at_unix: now_unix_secs(),
-                        };
-                        return Some((sourced, Some(entry)));
+            tokio::time::timeout(Duration::from_secs(4), async move {
+                for (cand, sc) in fallback_yt_cands.into_iter().take(2) {
+                    if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(&cand.id).await {
+                        if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
+                            let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
+                            let sourced = SourcedTrack {
+                                stream_url: proxy_url,
+                                fallback_urls: Vec::new(),
+                                provider: prov.as_str().to_string(),
+                                matched_id: cand.id.clone(),
+                                matched_title: cand.title.clone(),
+                                matched_artist: cand.artist_or_channel.clone(),
+                                duration_sec: dur,
+                                score: sc,
+                            };
+                            let entry = DiskMatchEntry {
+                                schema_ver: DISK_CACHE_SCHEMA_VER,
+                                provider: prov,
+                                matched_id: cand.id,
+                                matched_title: cand.title,
+                                matched_artist: cand.artist_or_channel,
+                                duration_sec: dur,
+                                score: sc,
+                                audio_url: raw_url,
+                                user_agent: ua,
+                                cached_at_unix: now_unix_secs(),
+                            };
+                            return Some((sourced, Some(entry)));
+                        }
                     }
                 }
-            }
-            None
+                None
+            })
+            .await
+            .ok()
+            .flatten()
         });
     }
 
-    while let Some(joined) = fb_race.join_next().await {
-        if let Ok(Some((sourced, disk_opt))) = joined {
-            fb_race.abort_all();
-            eprintln!(
-                "[AUDIO] resolved in {} ms via {} (fallback={}ms) | \"{artist} - {title}\" -> id={} dur={}s score={}",
-                t_total.elapsed().as_millis(),
-                sourced.provider,
-                t_fb.elapsed().as_millis(),
-                sourced.matched_id,
-                sourced.duration_sec,
-                sourced.score
-            );
-            if let Some(entry) = disk_opt {
-                if !clean_id.is_empty() {
-                    let clean_id_owned = clean_id.to_string();
-                    tokio::spawn(async move {
-                        save_disk_match(&clean_id_owned, entry).await;
-                    });
+    let fb_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < fb_deadline {
+        let rem = fb_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, fb_race.join_next()).await {
+            Ok(Some(Ok(Some((sourced, disk_opt))))) => {
+                fb_race.abort_all();
+                eprintln!(
+                    "[AUDIO] resolved in {} ms via {} (fallback={}ms) | \"{artist} - {title}\" -> id={} dur={}s score={}",
+                    t_total.elapsed().as_millis(),
+                    sourced.provider,
+                    t_fb.elapsed().as_millis(),
+                    sourced.matched_id,
+                    sourced.duration_sec,
+                    sourced.score
+                );
+                if let Some(entry) = disk_opt {
+                    if !clean_id.is_empty() {
+                        let clean_id_owned = clean_id.to_string();
+                        tokio::spawn(async move {
+                            save_disk_match(&clean_id_owned, entry).await;
+                        });
+                    }
                 }
+                if let Some(key) = cache_key {
+                    memory_cache()
+                        .write()
+                        .await
+                        .insert(key, (sourced.clone(), Instant::now()));
+                }
+                return Ok(sourced);
             }
-            if let Some(key) = cache_key {
-                memory_cache()
-                    .write()
-                    .await
-                    .insert(key, (sourced.clone(), Instant::now()));
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                fb_race.abort_all();
+                break;
             }
-            return Ok(sourced);
         }
     }
+    fb_race.abort_all();
 
     let diag = format!("SC: {sc_diag}, YT: {yt_diag}, JS: {js_diag}");
     eprintln!(

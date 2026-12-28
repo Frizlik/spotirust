@@ -375,6 +375,8 @@ window.__spDeck = window.__spDeck || (function() {
     let perfResolveMs = 0;
     let perfFirstByteMs = null;
     let perfReported = false;
+    let stallTimer = null;
+    let loadingNotifiedReqId = -1;
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -911,26 +913,92 @@ window.__spDeck = window.__spDeck || (function() {
         });
     }
 
-    function safePlay(el) {
+    function clearStallWatchdog() {
+        if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+        }
+    }
+
+    function fallbackOrRetryActiveDeck(el, reqId, reason) {
+        if (reqId != null && reqId !== currentReqId) return;
+        const idx = activeDeck;
+        if (!el || el !== getAudio(idx)) return;
+        const nextFallback = (deckFallbacks[idx] || []).shift();
+        if (nextFallback) {
+            try { console.warn('[Audio] switching to fallback after ' + reason + ': ' + nextFallback); } catch (_) {}
+            el.src = nextFallback;
+            el.load();
+            applyRateToElement(el);
+            armStallWatchdog(el, currentReqId);
+            safePlay(el, currentReqId);
+            return;
+        }
+        const resumeSec = (isFinite(el.currentTime) && el.currentTime > 3) ? el.currentTime : 0;
+        resetAudioDeck(idx, IS_IOS);
+        triggerAudioRetry(2, currentReqId, resumeSec);
+    }
+
+    function armStallWatchdog(el, reqId) {
+        clearStallWatchdog();
         if (!el) return;
+        const startCur = Number(el.currentTime) || 0;
+        stallTimer = setTimeout(() => {
+            stallTimer = null;
+            if (reqId !== currentReqId || !shouldBePlaying) return;
+            if (el !== getAudio(activeDeck)) return;
+            const src = el.getAttribute('src') || '';
+            if (!src || src.startsWith('data:audio/wav')) return;
+            const cur = Number(el.currentTime) || 0;
+            const stuckZero = el.readyState === 0;
+            const stuckNoProgress = (cur <= startCur + 0.05) && (el.paused || el.readyState < 3);
+            if (stuckZero || stuckNoProgress) {
+                fallbackOrRetryActiveDeck(el, reqId, stuckZero ? 'readyState=0 (4s)' : 'stalled (4s)');
+            }
+        }, 4000);
+    }
+
+    function safePlay(el, reqId) {
+        if (!el) return;
+        const expectedReq = reqId != null ? reqId : currentReqId;
         try {
             const pr = el.play();
-            if (pr && typeof pr.catch === 'function') {
-                pr.catch((err) => {
+            if (pr && typeof pr.then === 'function') {
+                pr.then(() => {
+                    if (expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
+                    const src = el.getAttribute('src') || '';
+                    if (!src || src.startsWith('data:audio/wav')) return;
+                    if (!el.paused && !el.ended) {
+                        clearStallWatchdog();
+                        loadingNotifiedReqId = currentReqId;
+                        triggerState(true);
+                    }
+                }).catch((err) => {
+                    if (expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
+                    clearStallWatchdog();
                     if (!err) return;
                     const name = String(err.name || 'PlayError');
-                    if (name === 'AbortError') return;
                     const msg = String(err.message || err);
                     const src = String(el.currentSrc || el.getAttribute('src') || '');
                     const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
-                    if (IS_IOS || name === 'NotAllowedError' || name === 'NotSupportedError') {
-                        triggerError('Audio ' + name + ': ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
+                    if (name === 'AbortError') {
+                        // Если всё ещё ждём воспроизведения по этому же запросу — не оставляем спиннер крутиться вечно
+                        if (shouldBePlaying && el.paused) {
+                            triggerState(false);
+                        }
+                        return;
                     }
+                    if (name === 'NotSupportedError') {
+                        fallbackOrRetryActiveDeck(el, expectedReq, 'NotSupportedError');
+                        return;
+                    }
+                    triggerError('Audio ' + name + ' (этап: audio.play): ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
                 });
             }
         } catch (err) {
-            if (IS_IOS && err) {
-                triggerError('Audio play() error: ' + String(err.message || err));
+            clearStallWatchdog();
+            if (err) {
+                triggerError('Audio play() error (этап: audio.play): ' + String(err.message || err));
             }
         }
     }
@@ -1519,6 +1587,42 @@ window.__spDeck = window.__spDeck || (function() {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
             });
+            el.addEventListener('canplay', () => {
+                if (idx !== activeDeck) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
+                clearStallWatchdog();
+                if (shouldBePlaying) {
+                    if (!el.paused && !el.ended) {
+                        loadingNotifiedReqId = currentReqId;
+                        triggerState(true);
+                    } else {
+                        safePlay(el, currentReqId);
+                    }
+                }
+            });
+            el.addEventListener('stalled', () => {
+                if (idx !== activeDeck || !shouldBePlaying) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
+                if (!stallTimer) {
+                    armStallWatchdog(el, currentReqId);
+                }
+            });
+            el.addEventListener('waiting', () => {
+                if (idx !== activeDeck || !shouldBePlaying) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
+                if (!stallTimer) {
+                    armStallWatchdog(el, currentReqId);
+                }
+            });
+            el.addEventListener('abort', () => {
+                if (idx !== activeDeck) return;
+                if (!shouldBePlaying) {
+                    clearStallWatchdog();
+                }
+            });
             el.addEventListener('seeked', () => {
                 if (idx !== activeDeck) return;
                 syncMediaSessionPosition(true);
@@ -1556,6 +1660,8 @@ window.__spDeck = window.__spDeck || (function() {
                     setDeckGain(idx, masterVol / 100, true);
                 }
                 startTransitionMonitor();
+                clearStallWatchdog();
+                loadingNotifiedReqId = currentReqId;
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true);
                 pushNativeMediaSync(true);
@@ -1601,6 +1707,13 @@ window.__spDeck = window.__spDeck || (function() {
                 const dur = el.duration;
                 const cur = el.currentTime || 0;
                 if (!el.paused) {
+                    if (cur > 0.05) {
+                        clearStallWatchdog();
+                        if (loadingNotifiedReqId !== currentReqId) {
+                            loadingNotifiedReqId = currentReqId;
+                            triggerState(true);
+                        }
+                    }
                     const delta = cur - listenLastTime;
                     if (delta > 0 && delta < 2.2) {
                         listenAccumSec += delta;
@@ -1643,6 +1756,9 @@ window.__spDeck = window.__spDeck || (function() {
             });
             el.addEventListener('error', () => {
                 if (!el.getAttribute('src')) return;
+                if (idx === activeDeck) {
+                    clearStallWatchdog();
+                }
                 const nextFallback = (deckFallbacks[idx] || []).shift();
                 if (idx !== activeDeck) {
                     if (nextFallback) {
@@ -1659,7 +1775,8 @@ window.__spDeck = window.__spDeck || (function() {
                     el.src = nextFallback;
                     el.load();
                     applyRateToElement(el);
-                    safePlay(el);
+                    armStallWatchdog(el, currentReqId);
+                    safePlay(el, currentReqId);
                 } else {
                     const errCode = el.error ? el.error.code : 0;
                     const errNames = { 1: 'MEDIA_ERR_ABORTED', 2: 'MEDIA_ERR_NETWORK', 3: 'MEDIA_ERR_DECODE', 4: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
@@ -1670,9 +1787,6 @@ window.__spDeck = window.__spDeck || (function() {
                     const resumeSec = (isFinite(el.currentTime) && el.currentTime > 3) ? el.currentTime : 0;
                     resetAudioDeck(idx, IS_IOS);
                     if (errCode === 2 || errCode === 4) {
-                        if (IS_IOS) {
-                            triggerError(errLabel + (shortSrc ? ' [' + shortSrc + ']' : '') + ' — пробую другой источник...');
-                        }
                         triggerAudioRetry(errCode, currentReqId, resumeSec);
                     } else {
                         triggerError(errLabel + ' (код ' + errCode + ')' + (shortSrc ? ' [' + shortSrc + ']' : ''));
@@ -1696,6 +1810,8 @@ window.__spDeck = window.__spDeck || (function() {
             const id = Number(reqId) || (currentReqId + 1);
             if (id < currentReqId) return;
             currentReqId = id;
+            clearStallWatchdog();
+            loadingNotifiedReqId = -1;
             perfStartMs = performance.now();
             perfResolveMs = 0;
             perfFirstByteMs = null;
@@ -1731,6 +1847,8 @@ window.__spDeck = window.__spDeck || (function() {
             if (!nxt || !nxtSrc || nxtSrc.startsWith('data:audio/wav')) return false;
 
             currentReqId = id;
+            clearStallWatchdog();
+            loadingNotifiedReqId = -1;
             perfStartMs = performance.now();
             perfResolveMs = 0;
             perfFirstByteMs = nxt.readyState >= 2 ? 0 : null;
@@ -1764,7 +1882,8 @@ window.__spDeck = window.__spDeck || (function() {
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
             shouldBePlaying = true;
-            safePlay(nxt);
+            armStallWatchdog(nxt, currentReqId);
+            safePlay(nxt, currentReqId);
             return true;
         },
         playUrl(url, gen) {
@@ -1832,7 +1951,8 @@ window.__spDeck = window.__spDeck || (function() {
             }
             applyRateToElement(cur);
             shouldBePlaying = true;
-            safePlay(cur);
+            armStallWatchdog(cur, currentReqId);
+            safePlay(cur, currentReqId);
         },
         preloadNext(sourced, reqId, trackId) {
             ensureAudioListeners();
@@ -1847,21 +1967,26 @@ window.__spDeck = window.__spDeck || (function() {
             applyRateToElement(cur);
             setDeckGain(activeDeck, masterVol / 100, true);
             shouldBePlaying = true;
-            safePlay(cur);
+            armStallWatchdog(cur, currentReqId);
+            safePlay(cur, currentReqId);
         },
         pause() {
             ensureAudioListeners();
             shouldBePlaying = false;
+            clearStallWatchdog();
             if (fading) finishAudioFadeNow();
             stopTransitionMonitor();
             const cur = getAudio(activeDeck);
             if (cur) { try { cur.pause(); } catch (_) {} }
             syncMediaSessionPlaybackState(false);
             syncMediaSessionPosition(true);
+            triggerState(false);
         },
         stopAndReset() {
             currentReqId++;
             shouldBePlaying = false;
+            clearStallWatchdog();
+            loadingNotifiedReqId = -1;
             if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
             if (oldDeckResetTimer) { clearTimeout(oldDeckResetTimer); oldDeckResetTimer = null; }
             stopTransitionMonitor();
@@ -1900,13 +2025,16 @@ window.__spDeck = window.__spDeck || (function() {
                 applyRateToElement(cur);
                 setDeckGain(activeDeck, masterVol / 100, true);
                 shouldBePlaying = true;
-                safePlay(cur);
+                armStallWatchdog(cur, currentReqId);
+                safePlay(cur, currentReqId);
             } else {
                 shouldBePlaying = false;
+                clearStallWatchdog();
                 stopTransitionMonitor();
                 cur.pause();
                 syncMediaSessionPlaybackState(false);
                 syncMediaSessionPosition(true);
+                triggerState(false);
             }
         },
         seek(pct) {
@@ -3153,7 +3281,9 @@ if (!window.__spEscFsBound) {
                 style: "{HIDDEN_ENGINE_STYLE}",
                 onclick: move |_| {
                     let mut p = state.is_playing;
+                    let mut l = state.is_loading_track;
                     p.set(false);
+                    l.set(false);
                 }
             }
             input {
@@ -3192,6 +3322,12 @@ if (!window.__spEscFsBound) {
                     let mut p = state.is_playing;
                     if *p.read() != playing {
                         p.set(playing);
+                    }
+                    if playing || pos_sec > 0.05 {
+                        let mut l = state.is_loading_track;
+                        if *l.read() {
+                            l.set(false);
+                        }
                     }
                     if force_enforce {
                         if let Some(tr) = state.current_track.read().clone() {

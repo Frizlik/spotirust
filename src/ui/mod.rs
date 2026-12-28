@@ -2735,7 +2735,8 @@ impl AppState {
         });
         metadata_slot.set(meta_task);
 
-        // Если трек уже переключился мгновенно с предзагруженной деки — сразу греем следующие 2 трека!
+        // Если трек уже переключился мгновенно с предзагруженной деки — вешаем 4с watchdog
+        // (на случай если iOS сбросила неактивную деку), иначе сразу греем следующие 2 трека!
         if preloaded_id_match {
             current_audio_source.set(format!(
                 "{} • Preloaded",
@@ -2748,28 +2749,96 @@ impl AppState {
             is_playing.set(true);
             state.sync_external_presence(0.0);
             state.preload_upcoming_track();
+
+            let track_dur_ms = track.duration_ms;
+            let track_id_fb = track.id.clone();
+            let track_artist_fb = track.artist.clone();
+            let track_title_fb = track.title.clone();
+            let wd_task = spawn_forever(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
+                    return;
+                }
+                // Предзагруженная дека не стартанула за 4с -> подстраховываемся полноценным резолвом (таймаут 8с)
+                eprintln!("[AUDIO][watchdog] preloaded deck stalled 4s, re-resolving \"{track_artist_fb} - {track_title_fb}\"");
+                let _ = document::eval(&format!("window.__spDeck?.beginRequest({gen})"));
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    audio_source::resolve_audio_url(
+                        &track_id_fb,
+                        &track_artist_fb,
+                        &track_title_fb,
+                        track_dur_ms,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(sourced)) => {
+                        if { *play_gen.read() } != gen {
+                            return;
+                        }
+                        if let Ok(sjson) = serde_json::to_string(&sourced) {
+                            let badge = audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                            current_audio_badge.set(badge.to_string());
+                            current_audio_source.set(format!("{} • Direct", sourced.provider));
+                            current_matched_id.set(sourced.matched_id.clone());
+                            let _ = document::eval(&format!(
+                                "window.__spDeck?.playNow({sjson}, {gen}, 0, 0)"
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        if { *play_gen.read() } == gen && { *is_loading_track.read() } {
+                            is_loading_track.set(false);
+                            is_playing.set(false);
+                            state.show_toast("Таймаут запуска аудио (этап: audio.play).", true);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if { *play_gen.read() } != gen {
+                            return;
+                        }
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        state.show_toast(e, true);
+                    }
+                    Err(_) => {
+                        if { *play_gen.read() } != gen {
+                            return;
+                        }
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        state.show_toast("Таймаут поиска аудиопотока (8с, этап: resolve).", true);
+                    }
+                }
+            });
+            resolve_slot.set(wd_task);
             return;
         }
 
-        // Мгновенный запуск резолва БЕЗ искусственного 170 мс sleep!
+        // Мгновенный запуск резолва с жёстким таймаутом 8с + сторожевым таймером 8с на audio.play
         let track_dur_ms = track.duration_ms;
         let track_id_for_src = track.id.clone();
         let track_artist_src = track.artist.clone();
         let track_title_src = track.title.clone();
         let t_click = std::time::Instant::now();
         let res_task = spawn_forever(async move {
-            match audio_source::resolve_audio_url(
-                &track_id_for_src,
-                &track_artist_src,
-                &track_title_src,
-                track_dur_ms,
+            let resolve_outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                audio_source::resolve_audio_url(
+                    &track_id_for_src,
+                    &track_artist_src,
+                    &track_title_src,
+                    track_dur_ms,
+                ),
             )
-            .await
-            {
-                Ok(sourced) => {
-                    if { *play_gen.read() } != gen {
-                        return;
-                    }
+            .await;
+
+            if { *play_gen.read() } != gen {
+                return;
+            }
+
+            match resolve_outcome {
+                Ok(Ok(sourced)) => {
                     let resolve_ms = t_click.elapsed().as_millis() as u64;
                     if let Ok(sourced_json) = serde_json::to_string(&sourced) {
                         let badge =
@@ -2795,18 +2864,39 @@ impl AppState {
                                 st_ref.refresh_cached_ids();
                             });
                         }
+                    } else {
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        state.show_toast("Ошибка сериализации аудиопотока.", true);
+                        return;
                     }
 
                     // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне
                     state.preload_upcoming_track();
-                }
-                Err(e) => {
-                    if { *play_gen.read() } != gen {
-                        return;
+
+                    // Гарантированный сторожевой таймер 8с на этап audio.play: спиннер никогда не зависнет вечно!
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    if { *play_gen.read() } == gen && { *is_loading_track.read() } {
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        state.show_toast(
+                            "Таймаут запуска аудио (8с, этап: audio.play). Попробуй ещё раз.",
+                            true,
+                        );
                     }
+                }
+                Ok(Err(e)) => {
                     is_playing.set(false);
                     is_loading_track.set(false);
                     state.show_toast(e, true);
+                }
+                Err(_) => {
+                    is_playing.set(false);
+                    is_loading_track.set(false);
+                    state.show_toast(
+                        "Таймаут загрузки трека (8с, этап: resolve). Источники не ответили.",
+                        true,
+                    );
                 }
             }
         });
@@ -2887,22 +2977,27 @@ impl AppState {
         let tart = track.artist.clone();
         let ttitle = track.title.clone();
         let tdur = track.duration_ms;
+        let mut loading_sig = state.is_loading_track;
+        loading_sig.set(true);
 
         let task = spawn_forever(async move {
-            match audio_source::resolve_audio_url_retry(
-                &tid,
-                &tart,
-                &ttitle,
-                tdur,
-                &f_provs,
-                &f_ids,
+            let retry_res = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                audio_source::resolve_audio_url_retry(
+                    &tid,
+                    &tart,
+                    &ttitle,
+                    tdur,
+                    &f_provs,
+                    &f_ids,
+                ),
             )
-            .await
-            {
-                Ok(sourced) => {
-                    if { *play_gen.read() } != cur_gen {
-                        return;
-                    }
+            .await;
+            if { *play_gen.read() } != cur_gen {
+                return;
+            }
+            match retry_res {
+                Ok(Ok(sourced)) => {
                     if let Ok(sourced_json) = serde_json::to_string(&sourced) {
                         let badge =
                             audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
@@ -2910,22 +3005,30 @@ impl AppState {
                         current_audio_source.set(format!("{} • Direct", sourced.provider));
                         current_matched_id.set(sourced.matched_id.clone());
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1})"
+                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1}, 0)"
                         ));
                         is_playing.set(true);
                         state.sync_external_presence(resume_sec);
                     }
                     state.preload_upcoming_track();
-                }
-                Err(e) => {
-                    if { *play_gen.read() } != cur_gen {
-                        return;
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    if { *play_gen.read() } == cur_gen && { *loading_sig.read() } {
+                        loading_sig.set(false);
+                        is_playing.set(false);
+                        state.show_toast("Таймаут запуска аудио после смены источника (этап: audio.play).", true);
                     }
+                }
+                Ok(Err(e)) => {
                     is_playing.set(false);
-                    let mut loading_sig = state.is_loading_track;
                     loading_sig.set(false);
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
+                }
+                Err(_) => {
+                    is_playing.set(false);
+                    loading_sig.set(false);
+                    state.sync_external_presence(0.0);
+                    state.show_toast("Таймаут подбора запасного источника (8с, этап: resolve).", true);
                 }
             }
         });
