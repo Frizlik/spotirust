@@ -2793,13 +2793,14 @@ impl AppState {
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
         if preloaded_id_match {
             let _ = document::eval(&format!(
-                "window.__spDeck?.unlock();if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
+                "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
             ));
         } else {
-            // МГНОВЕННО глушим обе деки (`d0.pause(); d1.pause();` + очистка src), чтобы старый трек не играл пока грузится новый!
+            // МГНОВЕННО глушим активную деку, чтобы прошлый трек не играл пока грузится новый.
+            // Флаг `is_loading_track = true` показывает спиннер загрузки; не шлём лишний unlock() поверх stopAll.
             is_playing.set(false);
             let _ = document::eval(&format!(
-                "window.__spDeck?.stopAll({gen}, {tid_json});window.__spDeck?.unlock()"
+                "window.__spDeck?.stopAll({gen}, {tid_json})"
             ));
         }
 

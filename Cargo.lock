@@ -4868,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "spotirust"
-version = "1.20.15"
+version = "1.20.16"
 dependencies = [
  "aes-gcm",
  "arboard",
