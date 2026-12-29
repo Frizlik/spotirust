@@ -84,6 +84,12 @@ pub fn Topbar() -> Element {
                     onclick: move |_| state.navigate(Page::Home),
                     HomeIcon { size: 22, filled: cur_page == Page::Home }
                 }
+                button {
+                    class: if cur_page == Page::Cinema { "home-circle active" } else { "home-circle" },
+                    title: "Кино (каталог Netflix)",
+                    onclick: move |_| state.navigate(Page::Cinema),
+                    CinemaIcon { size: 20 }
+                }
                 div { class: "top-search-box",
                     div {
                         class: "top-search-wrap",

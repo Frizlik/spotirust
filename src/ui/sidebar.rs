@@ -224,6 +224,22 @@ pub fn Sidebar() -> Element {
             }
 
             div { class: "left-list",
+                // Нативная вкладка «Кино» (каталог Netflix без авторизации)
+                div {
+                    class: if cur_page == Page::Cinema { "row selected" } else { "row" },
+                    title: "Кино — каталог Netflix, фильмы и сериалы",
+                    onclick: move |_| state.navigate(Page::Cinema),
+                    div { class: "cinema-sb-box",
+                        CinemaIcon { size: 19 }
+                    }
+                    if !is_collapsed {
+                        div { class: "meta",
+                            div { class: "title", "Кино" }
+                            div { class: "sub", "Netflix каталог • Фильмы и сериалы" }
+                        }
+                    }
+                }
+
                 if cur_filter == LeftFilter::Playlists || is_collapsed {
                     if show_liked_row {
                         div {

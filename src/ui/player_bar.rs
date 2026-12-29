@@ -48,6 +48,7 @@ pub fn PlayerBar() -> Element {
     let rp_view = *right_view.read();
 
     let dsp_open = *show_dsp.read();
+    let norm_enabled = *state.audio_normalization_enabled.read();
     let eq_enabled = *state.eq_enabled.read();
     let eq_preset = state.eq_preset.read().clone();
     let eq_gains = *state.eq_gains.read();
@@ -140,8 +141,16 @@ pub fn PlayerBar() -> Element {
                     }
                 }
 
-                // 1. 10-полосный эквалайзер
+                // 1. 10-полосный эквалайзер и нормализация громкости
                 div { class: "dsp-section",
+                    div { class: "dsp-toggle-row", style: "margin-bottom:6px;",
+                        span { "Нормализация громкости" }
+                        button {
+                            class: if norm_enabled { "toggle-switch on" } else { "toggle-switch" },
+                            title: "Выравнивать громкость между YouTube, SoundCloud и JioSaavn",
+                            onclick: move |_| state.set_audio_normalization_enabled(!norm_enabled),
+                        }
+                    }
                     div { class: "dsp-sec-label",
                         span { "10-полосный эквалайзер" }
                         button {
@@ -328,7 +337,7 @@ pub fn PlayerBar() -> Element {
                         }
                     }
                     div { class: "sleep-pills",
-                        for mins in [15u64, 30, 45, 60] {
+                        for mins in [15u64, 30, 60] {
                             button {
                                 key: "sleep-{mins}",
                                 class: "dsp-chip",
@@ -339,15 +348,13 @@ pub fn PlayerBar() -> Element {
                         button {
                             class: if sleep_timer == SleepTimerMode::EndOfTrack { "dsp-chip active" } else { "dsp-chip" },
                             onclick: move |_| state.set_sleep_timer_end_of_track(),
-                            "В конце трека"
+                            "До конца трека"
                         }
-                        if sleep_timer != SleepTimerMode::Off {
-                            button {
-                                class: "dsp-chip",
-                                style: "color:var(--text-negative);",
-                                onclick: move |_| state.cancel_sleep_timer(),
-                                "Выкл"
-                            }
+                        button {
+                            class: if sleep_timer == SleepTimerMode::Off { "dsp-chip active" } else { "dsp-chip" },
+                            style: if sleep_timer != SleepTimerMode::Off { "color:var(--text-negative);" } else { "" },
+                            onclick: move |_| state.cancel_sleep_timer(),
+                            "Выкл"
                         }
                     }
                 }

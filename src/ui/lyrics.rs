@@ -1,6 +1,12 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, AppState, Page, RepeatMode};
+use crate::ui::{accent_color_for, AppState, Page, RepeatMode, SleepTimerMode};
 use dioxus::prelude::*;
+
+fn format_sleep_mm_ss(total_sec: u64) -> String {
+    let mins = total_sec / 60;
+    let secs = total_sec % 60;
+    format!("{mins:02}:{secs:02}")
+}
 
 #[component]
 pub fn LyricsView() -> Element {
@@ -10,6 +16,7 @@ pub fn LyricsView() -> Element {
     let mut lyrics_fs = state.lyrics_fullscreen;
     let mut forced_embed_for_track = use_signal(|| None::<String>);
     let mut mp4_retried_for_track = use_signal(|| None::<String>);
+    let mut show_sleep_menu = use_signal(|| false);
 
     let cur_opt = state.current_track.read().clone();
     let lyr_opt = state.current_lyrics.read().clone();
@@ -248,6 +255,69 @@ pub fn LyricsView() -> Element {
                                         state.open_artist(art_go.clone(), art_go_id.clone());
                                     },
                                     "К артисту"
+                                }
+                            }
+                        }
+                    }
+                    {
+                        let sleep_mode = *state.sleep_timer.read();
+                        let sleep_rem = *state.sleep_remaining_secs.read();
+                        let sleep_active = sleep_mode != SleepTimerMode::Off;
+                        let sleep_badge = match sleep_mode {
+                            SleepTimerMode::Off => String::new(),
+                            SleepTimerMode::UntilUnix(_) => format_sleep_mm_ss(sleep_rem),
+                            SleepTimerMode::EndOfTrack => "Трек".to_string(),
+                        };
+                        let menu_open = *show_sleep_menu.read();
+                        rsx! {
+                            div { style: "position:relative;display:inline-flex;align-items:center;",
+                                button {
+                                    class: if sleep_active { "imm-pill-btn strong" } else { "imm-icon-btn" },
+                                    style: if sleep_active { "border-color:var(--accent);color:var(--bright-accent);" } else { "" },
+                                    title: "Таймер сна",
+                                    onclick: move |_| {
+                                        let cur = *show_sleep_menu.read();
+                                        show_sleep_menu.set(!cur);
+                                    },
+                                    SleepTimerIcon { size: 15 }
+                                    if sleep_active {
+                                        span { "{sleep_badge}" }
+                                    }
+                                }
+                                if menu_open {
+                                    div {
+                                        class: "imm-sleep-popover",
+                                        style: "position:absolute;top:40px;right:0;z-index:120;min-width:190px;background:rgba(24,24,28,0.96);border:1px solid rgba(255,255,255,0.14);border-radius:12px;padding:8px;box-shadow:0 16px 36px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:4px;backdrop-filter:blur(16px);",
+                                        div { style: "font-size:11px;font-weight:700;color:#b3b3b3;padding:4px 8px;text-transform:uppercase;letter-spacing:0.6px;", "Таймер сна" }
+                                        for mins in [15u64, 30, 60] {
+                                            button {
+                                                key: "imm-sleep-{mins}",
+                                                class: "menu-item",
+                                                onclick: move |_| {
+                                                    state.set_sleep_timer_minutes(mins);
+                                                    show_sleep_menu.set(false);
+                                                },
+                                                span { "{mins} мин" }
+                                            }
+                                        }
+                                        button {
+                                            class: "menu-item",
+                                            onclick: move |_| {
+                                                state.set_sleep_timer_end_of_track();
+                                                show_sleep_menu.set(false);
+                                            },
+                                            span { "До конца трека" }
+                                        }
+                                        button {
+                                            class: "menu-item",
+                                            style: if sleep_active { "color:var(--text-negative);" } else { "opacity:0.65;" },
+                                            onclick: move |_| {
+                                                state.cancel_sleep_timer();
+                                                show_sleep_menu.set(false);
+                                            },
+                                            span { "Выкл" }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -701,7 +771,21 @@ pub fn LyricsView() -> Element {
                                     }
                                     div { class: "dur", "{tr.duration_str()}" }
                                 }
-                                div { style: "font-size:13px;font-weight:700;color:rgba(255,255,255,0.65);margin:16px 0 8px;", "Далее в очереди" }
+                                div { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin:16px 0 8px;",
+                                    div { style: "font-size:13px;font-weight:700;color:rgba(255,255,255,0.65);", "Далее в очереди" }
+                                    {
+                                        let auto_on = *state.autoplay_wave.read();
+                                        rsx! {
+                                            button {
+                                                class: if auto_on { "imm-pill-btn strong" } else { "imm-pill-btn" },
+                                                style: if auto_on { "border-color:var(--accent);color:var(--bright-accent);" } else { "" },
+                                                onclick: move |_| state.set_autoplay_wave(!auto_on),
+                                                WaveIcon { size: 13 }
+                                                span { "Радио по треку (Autoplay)" }
+                                            }
+                                        }
+                                    }
+                                }
                                 if upcoming.is_empty() {
                                     div { style: "font-size:14px;color:rgba(255,255,255,0.55);padding:12px 4px;", "Очередь пуста." }
                                 } else {

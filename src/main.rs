@@ -3,6 +3,7 @@
 mod artist;
 mod audio_source;
 mod auth;
+mod cinema;
 mod cookies;
 mod desktop_tray;
 mod discord_rpc;
@@ -29,6 +30,7 @@ use spotify::{Album, Playlist, Track};
 use std::collections::HashSet;
 use ui::album::AlbumView;
 use ui::artist::ArtistView;
+use ui::cinema::CinemaView;
 use ui::home::HomeView;
 use ui::icons::*;
 use ui::lyrics::LyricsView;
@@ -145,6 +147,7 @@ fn App() -> Element {
     let cfg_bg_clip_ui = initial_cfg.bg_clip_ui_enabled;
     let cfg_ui_trans = initial_cfg.ui_transparency_pct.min(85);
     let cfg_rpc = initial_cfg.discord_rpc_enabled;
+    let cfg_norm = initial_cfg.audio_normalization_enabled;
     let cfg_cache_limit = initial_cfg.audio_cache_limit_mb;
     let cfg_auto_cache = initial_cfg.auto_cache_audio;
     let cfg_eq_on = initial_cfg.eq_enabled;
@@ -154,6 +157,9 @@ fn App() -> Element {
     let cfg_pitch = initial_cfg.preserves_pitch;
     let cfg_reverb = initial_cfg.reverb_pct.min(100);
     let cfg_8d = initial_cfg.audio_8d_enabled;
+    let cfg_tmdb_key = initial_cfg.tmdb_api_key.clone();
+    let cfg_cinema_provider = initial_cfg.cinema_provider_url.clone();
+    let cfg_cinema_region = initial_cfg.cinema_region.clone();
     let cfg_tray = initial_cfg.minimize_to_tray;
     let cfg_hk_on = initial_cfg.global_hotkeys_enabled;
     let cfg_hk_pp = initial_cfg.hotkey_play_pause.clone();
@@ -220,6 +226,7 @@ fn App() -> Element {
         discord_rpc_enabled: use_signal(move || cfg_rpc),
 
         show_dsp_panel: use_signal(|| false),
+        audio_normalization_enabled: use_signal(move || cfg_norm),
         eq_enabled: use_signal(move || cfg_eq_on),
         eq_preset: use_signal(move || cfg_eq_preset.clone()),
         eq_gains: use_signal(move || cfg_eq_gains),
@@ -231,6 +238,10 @@ fn App() -> Element {
         loop_b_sec: use_signal(|| Option::<f64>::None),
         sleep_timer: use_signal(|| SleepTimerMode::Off),
         sleep_remaining_secs: use_signal(|| 0u64),
+
+        tmdb_api_key: use_signal(move || cfg_tmdb_key.clone()),
+        cinema_provider_url: use_signal(move || cfg_cinema_provider.clone()),
+        cinema_region: use_signal(move || cfg_cinema_region.clone()),
 
         minimize_to_tray: use_signal(move || cfg_tray),
         global_hotkeys_enabled: use_signal(move || cfg_hk_on),
@@ -266,6 +277,8 @@ fn App() -> Element {
         sync_task: use_signal(|| Option::<Task>::None),
         next_preloaded_badge: use_signal(String::new),
         preloaded_next_track_id: use_signal(String::new),
+        prev_preloaded_badge: use_signal(String::new),
+        preloaded_prev_track_id: use_signal(String::new),
         audio_retry_count: use_signal(|| 0u8),
         audio_failed_providers: use_signal(Vec::<String>::new),
         audio_failed_ids: use_signal(Vec::<String>::new),
@@ -346,10 +359,13 @@ window.__spDeck = window.__spDeck || (function() {
     let lastDurSec = 0;
     let lastPlaying = false;
 
-    // 10-полосный EQ, Speed/Pitch, A-B повтор, трекер прослушивания 30с, ручной скролл текстов
+    // 10-полосный EQ, нормализация громкости, Speed/Pitch, A-B повтор, таймер сна (3с fade-out)
     const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
     let eqEnabled = false;
+    let normEnabled = true;
     let eqGains = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let sleepFadeTimer = null;
+    let sleepSavedVol = null;
     let playbackRate = 1.0;
     let preservesPitch = true;
     let loopA = null;
@@ -378,6 +394,10 @@ window.__spDeck = window.__spDeck || (function() {
     let deckTrackIds = ['', ''];
     let preloadedTrackId = '';
     let preloadedNextSourced = null;
+    let preloadedPrevTrackId = '';
+    let preloadedPrevSourced = null;
+    let prevAudioReady = false;
+    let postPlayPreloadTimer = null;
     let perfStartMs = 0;
     let perfResolveMs = 0;
     let perfFirstByteMs = null;
@@ -576,10 +596,18 @@ window.__spDeck = window.__spDeck || (function() {
     } catch (_) {}
 
     // Web Audio API граф (создаётся строго один раз!):
-    // MediaElementSource(0/1) -> deckGains[0/1] -> eqFilters[0..9] -> panner8d -> (dryGain + convolver->wetGain) -> analyser -> destination
+    // MediaElementSource(0/1) -> deckGains[0/1] -> preEqGain
+    //   -> [eqFilters[0..9] ИЛИ true bypass] -> postEqGain
+    //   -> [normCompressor -> normMakeupGain ИЛИ true bypass] -> postNormGain
+    //   -> panner8d -> (dryGain + convolver->wetGain) -> analyser -> destination
     let audioGraphInitialized = false;
     let audioCtx = null;
     let deckGains = [null, null];
+    let preEqGain = null;
+    let postEqGain = null;
+    let normCompressor = null;
+    let normMakeupGain = null;
+    let postNormGain = null;
     let eqFilters = [];
     let panner8d = null;
     let dryGain = null;
@@ -594,11 +622,52 @@ window.__spDeck = window.__spDeck || (function() {
     let analyserBins = null;
     const wiredDecks = [false, false];
 
+    function rewireDspGraph() {
+        if (!audioCtx || !preEqGain || !postEqGain || !postNormGain || !eqFilters.length) return;
+        try { preEqGain.disconnect(); } catch (_) {}
+        try { eqFilters[eqFilters.length - 1].disconnect(); } catch (_) {}
+        try { postEqGain.disconnect(); } catch (_) {}
+        if (normMakeupGain) {
+            try { normMakeupGain.disconnect(); } catch (_) {}
+        }
+        try {
+            if (eqEnabled) {
+                preEqGain.connect(eqFilters[0]);
+                eqFilters[eqFilters.length - 1].connect(postEqGain);
+            } else {
+                // Истинный обход (true bypass) когда эквалайзер выключен
+                preEqGain.connect(postEqGain);
+            }
+            if (normEnabled && normCompressor && normMakeupGain) {
+                postEqGain.connect(normCompressor);
+                normMakeupGain.connect(postNormGain);
+            } else {
+                // Истинный обход когда нормализация громкости выключена
+                postEqGain.connect(postNormGain);
+            }
+        } catch (_) {}
+    }
+
     function applyEqNodes() {
         if (!eqFilters.length) return;
         for (let i = 0; i < eqFilters.length; i++) {
             const g = eqEnabled ? (Number(eqGains[i]) || 0) : 0;
             try { eqFilters[i].gain.value = Math.max(-12, Math.min(12, g)); } catch (_) {}
+        }
+        rewireDspGraph();
+    }
+
+    function cancelSleepFade(restoreVol) {
+        if (sleepFadeTimer) {
+            clearInterval(sleepFadeTimer);
+            sleepFadeTimer = null;
+        }
+        if (restoreVol && sleepSavedVol !== null) {
+            masterVol = sleepSavedVol;
+            sleepSavedVol = null;
+            if (!fading) {
+                setDeckGain(activeDeck, masterVol / 100, true);
+            }
         }
     }
 
@@ -653,6 +722,10 @@ window.__spDeck = window.__spDeck || (function() {
         }
         try {
             audioCtx = new Ctx();
+            preEqGain = audioCtx.createGain();
+            postEqGain = audioCtx.createGain();
+            postNormGain = audioCtx.createGain();
+
             eqFilters = EQ_FREQS.map((freq, i) => {
                 const f = audioCtx.createBiquadFilter();
                 f.type = i === 0 ? 'lowshelf' : (i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking');
@@ -664,6 +737,17 @@ window.__spDeck = window.__spDeck || (function() {
             for (let i = 0; i < eqFilters.length - 1; i++) {
                 eqFilters[i].connect(eqFilters[i + 1]);
             }
+
+            // Мягкая нормализация громкости (DynamicsCompressorNode + makeup gain) между YouTube / SoundCloud / JioSaavn
+            normCompressor = audioCtx.createDynamicsCompressor();
+            normCompressor.threshold.value = -18;
+            normCompressor.knee.value = 24;
+            normCompressor.ratio.value = 4;
+            normCompressor.attack.value = 0.008;
+            normCompressor.release.value = 0.25;
+            normMakeupGain = audioCtx.createGain();
+            normMakeupGain.gain.value = 1.18;
+            normCompressor.connect(normMakeupGain);
 
             // 8D StereoPanner + программный стерео Impulse Response для ConvolverNode (Reverb)
             panner8d = (typeof audioCtx.createStereoPanner === 'function') ? audioCtx.createStereoPanner() : null;
@@ -689,10 +773,9 @@ window.__spDeck = window.__spDeck || (function() {
             analyser.fftSize = 256;
             analyser.smoothingTimeConstant = 0.82;
 
-            const eqOut = eqFilters[eqFilters.length - 1];
-            const fxIn = panner8d ? panner8d : eqOut;
+            const fxIn = panner8d ? panner8d : postNormGain;
             if (panner8d) {
-                eqOut.connect(panner8d);
+                postNormGain.connect(panner8d);
             }
             fxIn.connect(dryGain);
             fxIn.connect(convolver);
@@ -712,7 +795,7 @@ window.__spDeck = window.__spDeck || (function() {
                     g.gain.value = idx === activeDeck ? (masterVol / 100) : 0;
                     const src = audioCtx.createMediaElementSource(el);
                     src.connect(g);
-                    g.connect(eqFilters[0]);
+                    g.connect(preEqGain);
                     deckGains[idx] = g;
                     wiredDecks[idx] = true;
                     el.volume = 1;
@@ -1050,11 +1133,13 @@ window.__spDeck = window.__spDeck || (function() {
         bind('play', () => window.__spDeck?.play());
         bind('pause', () => window.__spDeck?.pause());
         bind('previoustrack', () => {
+            postIosBridge({ type: 'beginBgTask' });
             window.__spDeck?.prepareSwitch?.();
             const b = document.getElementById('sp-ms-prev');
             if (b) b.click();
         });
         bind('nexttrack', () => {
+            postIosBridge({ type: 'beginBgTask' });
             window.__spDeck?.prepareSwitch?.();
             const b = document.getElementById('sp-ms-next');
             if (b) b.click();
@@ -2134,7 +2219,23 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
+                postIosBridge({ type: 'endBgTask' });
                 triggerState(true);
+                // Мгновенная фоновая предзагрузка next (и prev) через 2 секунды после старта трека,
+                // чтобы скип с экрана блокировки на iOS отрабатывал мгновенно без сетевых запросов в фоне!
+                if (postPlayPreloadTimer) { clearTimeout(postPlayPreloadTimer); postPlayPreloadTimer = null; }
+                const expectedPreloadEpoch = listenTrackEpoch;
+                const expectedPreloadGen = currentReqId;
+                postPlayPreloadTimer = setTimeout(() => {
+                    postPlayPreloadTimer = null;
+                    if (expectedPreloadEpoch !== listenTrackEpoch || expectedPreloadGen !== currentReqId) return;
+                    if (switchingTrack || fading) return;
+                    if (!nextAudioReady || !prevAudioReady) {
+                        preloadAskedEpoch = listenTrackEpoch;
+                        const preBtn = document.getElementById('sp-preload-next-trigger');
+                        if (preBtn) preBtn.click();
+                    }
+                }, 2000);
                 if (!perfReported && perfStartMs > 0) {
                     perfReported = true;
                     const playingMs = Math.max(0, Math.round(performance.now() - perfStartMs));
@@ -2404,11 +2505,23 @@ window.__spDeck = window.__spDeck || (function() {
             preloadedTrackId = '';
             preloadedNextSourced = null;
             nextAudioReady = false;
+            preloadedPrevTrackId = '';
+            preloadedPrevSourced = null;
+            prevAudioReady = false;
             pendingPreload = null;
             // На iOS вторая дека не используется — НИКОГДА не вызываем resetAudioDeck(1) / load()!
             if (!IS_IOS && !fading) {
                 resetAudioDeck(1 - activeDeck, false);
             }
+        },
+        preloadPrev(sourced, reqId, trackId) {
+            if (reqId != null && Number(reqId) !== currentReqId) return;
+            if (!sourced || !sourced.streamUrl) return;
+            const tid = String(trackId || sourced.trackId || '');
+            if (!tid || (activeTrackId && tid === activeTrackId)) return;
+            preloadedPrevSourced = sourced;
+            preloadedPrevTrackId = tid;
+            prevAudioReady = true;
         },
         stopAll(reqId, expectedTrackId) {
             ensureAudioListeners();
@@ -2424,6 +2537,10 @@ window.__spDeck = window.__spDeck || (function() {
             perfReported = false;
             preloadedTrackId = '';
             preloadedNextSourced = null;
+            preloadedPrevTrackId = '';
+            preloadedPrevSourced = null;
+            prevAudioReady = false;
+            if (postPlayPreloadTimer) { clearTimeout(postPlayPreloadTimer); postPlayPreloadTimer = null; }
             // При смене трека (activeTrackId задан) НЕ сбрасываем userPaused/shouldBePlaying
             // и на iOS НЕ вызываем d0.pause() — только глушим d0.muted = true до прихода нового src!
             if (activeTrackId) {
@@ -2501,21 +2618,23 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             const id = Number(reqId) || (currentReqId + 1);
             const reqTid = String(requestedTrackId || '');
-            // Жёсткая проверка: переключаться на предзагруженную деку можно ТОЛЬКО при точном совпадении trackId!
-            if (!nextAudioReady || !reqTid || !preloadedTrackId || preloadedTrackId !== reqTid) {
+            const matchesNext = !!(nextAudioReady && reqTid && preloadedTrackId && preloadedTrackId === reqTid);
+            const matchesPrev = !!(prevAudioReady && reqTid && preloadedPrevTrackId && preloadedPrevTrackId === reqTid);
+            // Жёсткая проверка: переключаться на предзагруженный трек можно ТОЛЬКО при точном совпадении trackId (next или prev)!
+            if (!matchesNext && !matchesPrev) {
                 this.stopAll(id, reqTid);
                 return false;
             }
-            if (IS_IOS) {
+            if (IS_IOS || matchesPrev) {
+                const srcObj = matchesNext ? preloadedNextSourced : preloadedPrevSourced;
                 if (
-                    !preloadedNextSourced
-                    || !preloadedNextSourced.streamUrl
-                    || (preloadedNextSourced.trackId && preloadedNextSourced.trackId !== reqTid)
+                    !srcObj
+                    || !srcObj.streamUrl
+                    || (srcObj.trackId && srcObj.trackId !== reqTid)
                 ) {
                     this.stopAll(id, reqTid);
                     return false;
                 }
-                const srcObj = preloadedNextSourced;
                 currentReqId = id;
                 activeTrackId = reqTid;
                 this.playNow(srcObj, id, 0, 0, reqTid);
@@ -2593,6 +2712,10 @@ window.__spDeck = window.__spDeck || (function() {
             perfReported = false;
             preloadedTrackId = '';
             preloadedNextSourced = null;
+            preloadedPrevTrackId = '';
+            preloadedPrevSourced = null;
+            prevAudioReady = false;
+            if (postPlayPreloadTimer) { clearTimeout(postPlayPreloadTimer); postPlayPreloadTimer = null; }
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
@@ -2726,6 +2849,7 @@ window.__spDeck = window.__spDeck || (function() {
         },
         play() {
             ensureAudioListeners();
+            cancelSleepFade(true);
             const cur = getAudio(activeDeck);
             const src = cur ? (cur.getAttribute('src') || '') : '';
             if (!cur || !src || src.startsWith('data:audio/wav')) return;
@@ -2743,6 +2867,7 @@ window.__spDeck = window.__spDeck || (function() {
         },
         pause() {
             ensureAudioListeners();
+            cancelSleepFade(true);
             userPaused = true;
             shouldBePlaying = false;
             notePauseReason('user_pause');
@@ -2755,6 +2880,52 @@ window.__spDeck = window.__spDeck || (function() {
             syncMediaSessionPosition(true, false);
             pushNativeMediaSync(false, false);
             triggerState(false);
+        },
+        sleepFadeOutAndPause() {
+            ensureAudioListeners();
+            cancelSleepFade(true);
+            const cur = getAudio(activeDeck);
+            const src = cur ? (cur.getAttribute('src') || '') : '';
+            if (!cur || !src || cur.paused || cur.ended) {
+                this.pause();
+                return;
+            }
+            const origVol = masterVol;
+            sleepSavedVol = origVol;
+            const steps = 30;
+            let step = 0;
+            sleepFadeTimer = setInterval(() => {
+                step++;
+                const frac = Math.max(0, 1 - step / steps);
+                const curV = origVol * frac;
+                if (IS_IOS) {
+                    try { cur.volume = Math.max(0, Math.min(1, curV / 100)); } catch (_) {}
+                } else {
+                    setDeckGain(activeDeck, curV / 100, true);
+                }
+                if (step >= steps) {
+                    clearInterval(sleepFadeTimer);
+                    sleepFadeTimer = null;
+                    userPaused = true;
+                    shouldBePlaying = false;
+                    notePauseReason('sleep_timer_fade');
+                    clearStallWatchdog();
+                    if (fading) finishAudioFadeNow();
+                    stopTransitionMonitor();
+                    try { cur.pause(); } catch (_) {}
+                    masterVol = origVol;
+                    sleepSavedVol = null;
+                    if (IS_IOS) {
+                        try { cur.volume = 1; } catch (_) {}
+                    } else {
+                        setDeckGain(activeDeck, masterVol / 100, true);
+                    }
+                    syncMediaSessionPlaybackState(false);
+                    syncMediaSessionPosition(true, false);
+                    pushNativeMediaSync(true, false);
+                    triggerState(false);
+                }
+            }, 100);
         },
         stopAndReset() {
             currentReqId++;
@@ -2832,6 +3003,7 @@ window.__spDeck = window.__spDeck || (function() {
                 cur.currentTime = (p / 100) * cur.duration;
                 syncClipVideo(cur.currentTime, !cur.paused);
                 syncMediaSessionPosition(true);
+                pushNativeMediaSync(true, !cur.paused);
                 checkAutoTransition();
             }
         },
@@ -2871,19 +3043,27 @@ window.__spDeck = window.__spDeck || (function() {
             updateSyncedLyrics(lastCurSec);
         },
         setVolume(vol) {
+            cancelSleepFade(false);
+            sleepSavedVol = null;
             masterVol = Math.max(0, Math.min(100, Number(vol)));
             if (!fading) {
                 setDeckGain(activeDeck, masterVol / 100, false);
             }
         },
         setCrossfade(sec) {
-            crossfadeSec = Math.max(0, Math.min(12, Number(sec) | 0));
+            crossfadeSec = IS_IOS ? 0 : Math.max(0, Math.min(12, Number(sec) | 0));
         },
         setGapless(enabled) {
             gaplessEnabled = !!enabled;
         },
         setSuppressAutoAdvance(flag) {
             suppressAutoAdvance = !!flag;
+        },
+        setNormalization(enabled) {
+            normEnabled = !!enabled;
+            const cur = getAudio(activeDeck);
+            if (cur && cur.getAttribute('src')) initAudioGraphOnce();
+            rewireDspGraph();
         },
         setEq(enabled, gainsArr) {
             eqEnabled = !!enabled;
@@ -3387,6 +3567,172 @@ window.__spShareCard = window.__spShareCard || {
     }
 };
 
+window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
+    let hlsInst = null;
+    let activeVideo = null;
+    let progressTimer = null;
+    let hlsScriptPromise = null;
+    const IS_IOS_C = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
+        || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+
+    function loadHlsJs() {
+        if (window.Hls) return Promise.resolve(window.Hls);
+        if (hlsScriptPromise) return hlsScriptPromise;
+        hlsScriptPromise = new Promise((resolve) => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
+            s.async = true;
+            s.onload = () => resolve(window.Hls || null);
+            s.onerror = () => resolve(null);
+            document.head.appendChild(s);
+        });
+        return hlsScriptPromise;
+    }
+
+    function reportProgress(v) {
+        if (!v || !isFinite(v.currentTime) || v.currentTime < 2) return;
+        const inp = document.getElementById('sp-cinema-progress-input');
+        if (!inp) return;
+        const dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+        inp.value = v.currentTime.toFixed(1) + '|' + dur.toFixed(1);
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function reportHlsLevels(levels) {
+        const inp = document.getElementById('sp-cinema-hls-levels');
+        if (!inp) return;
+        try {
+            const mapped = (levels || []).map((l, idx) => {
+                const h = Number(l && l.height) || 0;
+                const label = h >= 2160 ? '4K' : (h > 0 ? (h + 'p') : ('Качество ' + (idx + 1)));
+                return [idx, label];
+            });
+            inp.value = JSON.stringify(mapped);
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch (_) {}
+    }
+
+    function cleanupHls() {
+        if (progressTimer) {
+            clearInterval(progressTimer);
+            progressTimer = null;
+        }
+        if (hlsInst) {
+            try { hlsInst.destroy(); } catch (_) {}
+            hlsInst = null;
+        }
+    }
+
+    function attachSource(video, url, isHls, seekSec) {
+        cleanupHls();
+        if (!video || !url) return;
+        activeVideo = video;
+        const startAt = (isFinite(Number(seekSec)) && Number(seekSec) > 2) ? Number(seekSec) : 0;
+
+        // Всегда ставим музыкальный плеер на паузу (`userPaused = true`), не сбрасывая очередь
+        try { window.__spDeck?.pause(); } catch (_) {}
+
+        const applyStartAndPlay = () => {
+            if (startAt > 2) {
+                try {
+                    if (!isFinite(video.duration) || startAt < video.duration - 5) {
+                        video.currentTime = startAt;
+                    }
+                } catch (_) {}
+            }
+            try {
+                const pr = video.play();
+                if (pr && pr.catch) pr.catch(() => {});
+            } catch (_) {}
+        };
+
+        video.onplay = () => {
+            try {
+                if (window.__spDeck && window.__spDeck.isPlaying && window.__spDeck.isPlaying()) {
+                    window.__spDeck.pause();
+                }
+            } catch (_) {}
+        };
+        video.onpause = () => reportProgress(video);
+        progressTimer = setInterval(() => {
+            if (activeVideo && !activeVideo.paused && !activeVideo.ended) {
+                reportProgress(activeVideo);
+            }
+        }, 5000);
+
+        const wantsHls = !!isHls || /\.m3u8(\?|$)/i.test(url);
+        const nativeHls = !!(video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl'));
+
+        if (wantsHls && !IS_IOS_C && !nativeHls) {
+            loadHlsJs().then((HlsLib) => {
+                if (activeVideo !== video) return;
+                if (HlsLib && HlsLib.isSupported()) {
+                    const hls = new HlsLib({ enableWorker: true, lowLatencyMode: false });
+                    hlsInst = hls;
+                    hls.loadSource(url);
+                    hls.attachMedia(video);
+                    hls.on(HlsLib.Events.MANIFEST_PARSED, (_ev, data) => {
+                        reportHlsLevels((data && data.levels) || hls.levels || []);
+                        applyStartAndPlay();
+                    });
+                } else {
+                    video.src = url;
+                    video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
+                }
+            });
+        } else {
+            // iOS нативно играет .m3u8 в <video>, а Desktop/Android играют прямой .mp4
+            video.src = url;
+            video.load();
+            video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
+        }
+    }
+
+    return {
+        attach(elId, url, isHls, seekSec) {
+            const v = document.getElementById(elId || 'sp-cinema-video');
+            if (!v) return;
+            attachSource(v, String(url || ''), !!isHls, seekSec || 0);
+        },
+        switchSource(url, isHls) {
+            const v = activeVideo || document.getElementById('sp-cinema-video');
+            if (!v) return;
+            const curPos = isFinite(v.currentTime) ? v.currentTime : 0;
+            attachSource(v, String(url || ''), !!isHls, curPos);
+        },
+        setHlsLevel(idx) {
+            if (hlsInst) {
+                try { hlsInst.currentLevel = Number(idx); } catch (_) {}
+            }
+        },
+        setAudioTrack(idx) {
+            if (hlsInst && hlsInst.audioTracks && hlsInst.audioTracks.length > idx) {
+                try { hlsInst.audioTrack = Number(idx); } catch (_) {}
+            }
+        },
+        setSubtitleTrack(idx) {
+            const v = activeVideo || document.getElementById('sp-cinema-video');
+            if (!v || !v.textTracks) return;
+            const target = Number(idx);
+            for (let i = 0; i < v.textTracks.length; i++) {
+                try { v.textTracks[i].mode = (i === target) ? 'showing' : 'disabled'; } catch (_) {}
+            }
+        },
+        detach() {
+            if (activeVideo) {
+                reportProgress(activeVideo);
+                try {
+                    activeVideo.pause();
+                    activeVideo.removeAttribute('src');
+                    activeVideo.load();
+                } catch (_) {}
+                activeVideo = null;
+            }
+            cleanupHls();
+        }
+    };
+})();
+
 if (!window.__spEscFsBound) {
     window.__spEscFsBound = true;
     document.addEventListener('keydown', (e) => {
@@ -3399,6 +3745,14 @@ if (!window.__spEscFsBound) {
             return;
         }
         if ((e.code === 'Space' || e.key === ' ') && !isTyping && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            const cv = document.getElementById('sp-cinema-video');
+            if (cv) {
+                if (tag !== 'BUTTON' && tag !== 'A' && tag !== 'VIDEO') {
+                    e.preventDefault();
+                    if (cv.paused) { cv.play().catch(() => {}); } else { cv.pause(); }
+                }
+                return;
+            }
             // Если фокус на обычной кнопке/ссылке — не перехватываем, а в полях ввода Space всегда печатает пробел!
             if (tag !== 'BUTTON' && tag !== 'A') {
                 e.preventDefault();
@@ -3500,10 +3854,10 @@ if (!window.__spEscFsBound) {
                             state.toggle_play();
                         }
                         media_controls::MediaKeyEvent::Next => {
-                            state.play_next_track();
+                            state.play_next_from_lock_screen();
                         }
                         media_controls::MediaKeyEvent::Previous => {
-                            state.play_prev_track();
+                            state.play_prev_from_lock_screen();
                         }
                         media_controls::MediaKeyEvent::SeekTo(sec) => {
                             let _ = document::eval(&format!("window.__spDeck?.seekToSec({sec:.2})"));
@@ -3539,9 +3893,9 @@ if (!window.__spEscFsBound) {
                         sleep_sig.set(SleepTimerMode::Off);
                         rem_sig.set(0);
                         playing_sig.set(false);
-                        let _ = document::eval("window.__spDeck?.pause()");
+                        let _ = document::eval("window.__spDeck?.sleepFadeOutAndPause()");
                         state.sync_external_presence(0.0);
-                        state.show_toast("Таймер сна: воспроизведение остановлено", false);
+                        state.show_toast("Таймер сна: плавная остановка воспроизведения", false);
                     } else {
                         let left = deadline - now;
                         if *rem_sig.read() != left {
@@ -3838,6 +4192,7 @@ if (!window.__spEscFsBound) {
                         Page::Home => rsx! { HomeView {} },
                         Page::Search => rsx! { SearchView {} },
                         Page::Library => rsx! { MobileLibraryView {} },
+                        Page::Cinema => rsx! { CinemaView {} },
                         Page::Playlist => rsx! { PlaylistView {} },
                         Page::Artist => rsx! { ArtistView {} },
                         Page::Album => rsx! { AlbumView {} },
@@ -4123,7 +4478,8 @@ if (!window.__spEscFsBound) {
                     let dur_sec = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                     let force_enforce = parts.next().map(|s| s == "1").unwrap_or(false);
                     let mut p = state.is_playing;
-                    if *p.read() != playing {
+                    let prev_playing = { *p.read() };
+                    if prev_playing != playing {
                         p.set(playing);
                     }
                     if playing || pos_sec > 0.05 {
@@ -4132,20 +4488,33 @@ if (!window.__spEscFsBound) {
                             l.set(false);
                         }
                     }
-                    if force_enforce {
+                    if force_enforce || prev_playing != playing {
                         if let Some(tr) = state.current_track.read().clone() {
                             let dur = if dur_sec.is_finite() && dur_sec > 0.0 {
                                 dur_sec as u64
                             } else {
                                 tr.duration_ms / 1000
                             };
-                            media_controls::set_metadata(
-                                &tr.title,
-                                &tr.artist,
-                                &tr.album_name,
-                                &tr.cover_url,
-                                dur,
-                            );
+                            if force_enforce {
+                                media_controls::set_metadata(
+                                    &tr.title,
+                                    &tr.artist,
+                                    &tr.album_name,
+                                    &tr.cover_url,
+                                    dur,
+                                );
+                            }
+                            if *state.discord_rpc_enabled.read() {
+                                discord_rpc::update_track(discord_rpc::RpcTrackInfo {
+                                    title: tr.title,
+                                    artist: tr.artist,
+                                    album: tr.album_name,
+                                    cover_url: tr.cover_url,
+                                    duration_sec: dur,
+                                    elapsed_sec: pos_sec.max(0.0) as u64,
+                                    is_playing: playing,
+                                });
+                            }
                         }
                     }
                     media_controls::set_playback_ex(playing, pos_sec, dur_sec, force_enforce);
@@ -4374,12 +4743,12 @@ if (!window.__spEscFsBound) {
             button {
                 id: "sp-ms-next",
                 style: "{HIDDEN_ENGINE_STYLE}",
-                onclick: move |_| state.play_next_track(),
+                onclick: move |_| state.play_next_from_lock_screen(),
             }
             button {
                 id: "sp-ms-prev",
                 style: "{HIDDEN_ENGINE_STYLE}",
-                onclick: move |_| state.play_prev_track(),
+                onclick: move |_| state.play_prev_from_lock_screen(),
             }
             button {
                 id: "sp-exit-lyrics-fs",

@@ -189,6 +189,165 @@ pub async fn get_radio_for_track(track: &Track, sess: &Session) -> Result<Vec<Tr
     }
 }
 
+/// Фолбэк «Радио по треку» через публичный Deezer API (`/artist/{id}/radio` и `/artist/{id}/top`),
+/// работает даже без авторизации и когда основной провайдер вернул пустой список.
+pub async fn get_deezer_related_tracks(track: &Track) -> Vec<Track> {
+    let client = crate::http_client::fast_search_client();
+    let artist_name = crate::artist::primary_artist_name(&track.artist);
+    let q_base = if !artist_name.trim().is_empty() {
+        artist_name.trim().to_string()
+    } else {
+        track.title.trim().to_string()
+    };
+    if q_base.is_empty() {
+        return Vec::new();
+    }
+
+    let search_url = format!(
+        "https://api.deezer.com/search/artist?q={}&limit=3",
+        urlencoding::encode(&q_base)
+    );
+    let artist_id: Option<u64> = async {
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.get(&search_url).send())
+            .await
+            .ok()?
+            .ok()?;
+        let val: serde_json::Value = resp.json().await.ok()?;
+        val.get("data")?
+            .as_array()?
+            .first()?
+            .get("id")?
+            .as_u64()
+    }
+    .await;
+
+    let mut raw_items: Vec<serde_json::Value> = Vec::new();
+    if let Some(aid) = artist_id {
+        let radio_url = format!("https://api.deezer.com/artist/{aid}/radio?limit=20");
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(6), client.get(&radio_url).send()).await
+        {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                    raw_items.extend(arr.iter().cloned());
+                }
+            }
+        }
+        if raw_items.len() < 6 {
+            let top_url = format!("https://api.deezer.com/artist/{aid}/top?limit=15");
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_secs(6), client.get(&top_url).send()).await
+            {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                        raw_items.extend(arr.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_items.is_empty() {
+        let fallback_q = format!("{} {}", artist_name.trim(), track.title.trim());
+        let tr_url = format!(
+            "https://api.deezer.com/search?q={}&limit=15",
+            urlencoding::encode(fallback_q.trim())
+        );
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(5), client.get(&tr_url).send()).await
+        {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+                    raw_items.extend(arr.iter().cloned());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw_items {
+        let Some(id_num) = item.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = item
+            .pointer("/artist/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&track.artist)
+            .trim()
+            .to_string();
+        let dz_id = format!("dz:{id_num}");
+        if !seen.insert(dz_id.clone()) {
+            continue;
+        }
+        let album_name = item
+            .pointer("/album/title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let album_id = item
+            .pointer("/album/id")
+            .and_then(|v| v.as_u64())
+            .map(|n| format!("dz:{n}"))
+            .unwrap_or_default();
+        let cover_url = item
+            .pointer("/album/cover_big")
+            .or_else(|| item.pointer("/album/cover_medium"))
+            .or_else(|| item.pointer("/artist/picture_medium"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let dur_sec = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(180);
+        out.push(Track {
+            id: dz_id,
+            title,
+            artist,
+            artist_id: String::new(),
+            album_id,
+            album_name,
+            duration_ms: dur_sec.saturating_mul(1000),
+            cover_url,
+        });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Единый подбор похожих треков для «Радио по треку» (Autoplay):
+/// сначала активный провайдер (Spotify / Яндекс Музыка), затем фолбэк Deezer related tracks.
+pub async fn get_autoplay_recommendations(
+    seed: &Track,
+    sess_opt: Option<&Session>,
+    is_wave_pl: bool,
+    existing: &[Track],
+) -> Vec<Track> {
+    if let Some(tok) = sess_opt {
+        let fetched = match tok {
+            Session::Yandex(ys) if is_wave_pl => yandex::generate_my_wave_next(ys, existing).await,
+            _ => get_radio_for_track(seed, tok).await,
+        };
+        if let Ok(list) = fetched {
+            let unique = yandex::dedup_tracks_against(list, existing);
+            if !unique.is_empty() {
+                return unique;
+            }
+        }
+    }
+    let dz = get_deezer_related_tracks(seed).await;
+    yandex::dedup_tracks_against(dz, existing)
+}
+
 pub async fn generate_my_wave(seed_pool: &[Track], sess: &Session) -> Result<Vec<Track>, String> {
     if let Some(y) = sess.yandex() {
         return yandex::generate_my_wave(y, seed_pool).await;

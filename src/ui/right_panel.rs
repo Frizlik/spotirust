@@ -83,15 +83,30 @@ pub fn RightPanel() -> Element {
                     }
                 }
 
-                div { class: "rp-queue-actions", style: "margin-top:4px;",
+                div { class: "rp-queue-actions", style: "margin-top:4px;gap:6px;flex-wrap:wrap;",
                     span { style: "font-size:12px;font-weight:700;color:var(--text-subdued);", "Далее в очереди" }
-                    if upcoming.len() > 1 {
-                        button {
-                            class: "rp-shuffle-btn",
-                            title: "Перемешать оставшуюся очередь",
-                            onclick: move |_| state.shuffle_remaining_queue(),
-                            ShuffleIcon { size: 13 }
-                            span { "Перемешать" }
+                    div { style: "display:flex;align-items:center;gap:6px;",
+                        {
+                            let auto_on = *state.autoplay_wave.read();
+                            rsx! {
+                                button {
+                                    class: if auto_on { "rp-shuffle-btn active" } else { "rp-shuffle-btn" },
+                                    style: if auto_on { "border-color:var(--accent);color:var(--bright-accent);" } else { "" },
+                                    title: "Радио по треку (Autoplay): автоматически добавлять похожие треки в конец очереди",
+                                    onclick: move |_| state.set_autoplay_wave(!auto_on),
+                                    WaveIcon { size: 13 }
+                                    span { "Autoplay" }
+                                }
+                            }
+                        }
+                        if upcoming.len() > 1 {
+                            button {
+                                class: "rp-shuffle-btn",
+                                title: "Перемешать оставшуюся очередь",
+                                onclick: move |_| state.shuffle_remaining_queue(),
+                                ShuffleIcon { size: 13 }
+                                span { "Перемешать" }
+                            }
                         }
                     }
                 }

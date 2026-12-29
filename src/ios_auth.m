@@ -286,6 +286,64 @@ static BOOL gAudioSessionActivatedOnce = NO;
 static BOOL gLastKnownPlaying = NO;
 static double gNowPlayingUpdatedAt = 0.0;
 static __weak WKWebView *gMainWebView = nil;
+static UIBackgroundTaskIdentifier gBgResolveTaskId = 0;
+static BOOL gBgResolveTaskActive = NO;
+static uint64_t gBgResolveTaskGen = 0;
+
+static void spotirust_ios_end_bg_resolve_task_main(void) {
+    if (gBgResolveTaskActive) {
+        UIBackgroundTaskIdentifier tid = gBgResolveTaskId;
+        gBgResolveTaskActive = NO;
+        gBgResolveTaskId = UIBackgroundTaskInvalid;
+        if (tid != UIBackgroundTaskInvalid) {
+            [[UIApplication sharedApplication] endBackgroundTask:tid];
+        }
+    }
+}
+
+static void spotirust_ios_begin_bg_resolve_task_main(void) {
+    spotirust_ios_end_bg_resolve_task_main();
+    uint64_t myGen = ++gBgResolveTaskGen;
+    UIApplication *app = [UIApplication sharedApplication];
+    UIBackgroundTaskIdentifier tid = [app beginBackgroundTaskWithName:@"SpotiRustBgResolve"
+                                                    expirationHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gBgResolveTaskGen == myGen) {
+                spotirust_ios_end_bg_resolve_task_main();
+            }
+        });
+    }];
+    if (tid != UIBackgroundTaskInvalid) {
+        gBgResolveTaskId = tid;
+        gBgResolveTaskActive = YES;
+        // Автоматически закрываем фоновую задачу по страховочному таймауту 20с, чтобы iOS не ругался
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gBgResolveTaskGen == myGen) {
+                spotirust_ios_end_bg_resolve_task_main();
+            }
+        });
+    }
+}
+
+void spotirust_ios_begin_bg_resolve_task(void) {
+    if ([NSThread isMainThread]) {
+        spotirust_ios_begin_bg_resolve_task_main();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            spotirust_ios_begin_bg_resolve_task_main();
+        });
+    }
+}
+
+void spotirust_ios_end_bg_resolve_task(void) {
+    if ([NSThread isMainThread]) {
+        spotirust_ios_end_bg_resolve_task_main();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            spotirust_ios_end_bg_resolve_task_main();
+        });
+    }
+}
 
 static UIColor *spotirust_bg_color(void) {
     return [UIColor colorWithRed:0.0706 green:0.0706 blue:0.0706 alpha:1.0]; // #121212
@@ -359,6 +417,8 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.previousTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
+            // Открываем фоновую задачу SpotiRustBgResolve, чтобы iOS не задушил резолвер при скипах с экрана блокировки
+            spotirust_ios_begin_bg_resolve_task();
             spotirust_enqueue_media_event(@"prev");
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
@@ -367,6 +427,7 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.nextTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
+            spotirust_ios_begin_bg_resolve_task();
             spotirust_enqueue_media_event(@"next");
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
@@ -709,6 +770,13 @@ void spotirust_ios_configure_audio(void) {
             }
         }
         spotirust_ios_media_set_playback_ex(playing, pos, dur, force);
+        if (playing && (pos > 0.05 || force)) {
+            spotirust_ios_end_bg_resolve_task_main();
+        }
+    } else if ([type isEqualToString:@"beginBgTask"]) {
+        spotirust_ios_begin_bg_resolve_task_main();
+    } else if ([type isEqualToString:@"endBgTask"]) {
+        spotirust_ios_end_bg_resolve_task_main();
     } else if ([type isEqualToString:@"haptic"]) {
         int style = [dict[@"style"] respondsToSelector:@selector(intValue)] ? [dict[@"style"] intValue] : 0;
         spotirust_ios_haptic(style);

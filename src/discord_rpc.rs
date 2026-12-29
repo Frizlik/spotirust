@@ -1,4 +1,4 @@
-//! Discord Rich Presence integration (desktop only; clean no-op stubs on Android).
+//! Discord Rich Presence integration (Windows only; clean no-op stubs on other platforms).
 
 /// Metadata snapshot describing the currently playing or paused track for Discord RPC.
 #[derive(Clone, Debug)]
@@ -34,7 +34,7 @@ pub fn clear() {
     imp::clear();
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(target_os = "windows")]
 mod imp {
     use std::sync::{mpsc, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -275,7 +275,7 @@ mod imp {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(target_os = "windows"))]
 mod imp {
     use super::RpcTrackInfo;
 

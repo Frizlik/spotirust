@@ -1084,4 +1084,91 @@ body.dynamic-theme .home-grad,
   .stats-page { padding: calc(56px + env(safe-area-inset-top)) 14px calc(136px + env(safe-area-inset-bottom)); }
   .stats-grid-2 { grid-template-columns: 1fr; }
 }
+
+/* ================= НАТИВНАЯ ВКЛАДКА «КИНО» (NETFLIX КАТАЛОГ + ВИДЕОПЛЕЕР) ================= */
+.cinema-sb-box { width: 48px; height: 48px; border-radius: 6px; flex-shrink: 0; background: linear-gradient(135deg, #e50914 0%, #831010 100%); display: flex; align-items: center; justify-content: center; color: #fff; box-shadow: 0 4px 12px rgba(229,9,20,0.28); }
+.cinema-home { display: flex; flex-direction: column; gap: 18px; padding-bottom: 42px; }
+.cinema-header-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.cinema-logo-badge { width: 40px; height: 40px; border-radius: 10px; background: linear-gradient(135deg, #e50914 0%, #991118 100%); display: flex; align-items: center; justify-content: center; color: #fff; flex-shrink: 0; }
+.cinema-header-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cinema-search-wrap { display: flex; align-items: center; gap: 8px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.1); border-radius: 9999px; padding: 6px 12px; min-width: 220px; }
+.cinema-search-input { background: transparent; border: none; outline: none; color: #fff; font-size: 13px; width: 100%; }
+.cinema-hint-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: rgba(229,9,20,0.12); border: 1px solid rgba(229,9,20,0.3); border-radius: 12px; padding: 10px 14px; font-size: 12.5px; color: #f0e6e7; }
+.cinema-hero-banner { border-radius: 14px; background-size: cover; background-position: center; min-height: 270px; padding: 28px 28px; display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; border: 1px solid rgba(255,255,255,0.08); }
+.cinema-hero-title { font-size: 32px; font-weight: 900; letter-spacing: -0.7px; max-width: 720px; line-height: 1.12; }
+.cinema-hero-desc { font-size: 13.5px; color: rgba(255,255,255,0.82); max-width: 640px; line-height: 1.48; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.cinema-badges-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cinema-badge { font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 6px; background: rgba(255,255,255,0.14); color: #fff; letter-spacing: 0.4px; }
+.cinema-badge.netflix { background: #e50914; color: #fff; }
+.cinema-badge.rating { background: rgba(255,204,0,0.18); color: #ffd43b; border: 1px solid rgba(255,204,0,0.35); }
+.cinema-watch-btn { display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 9999px; background: #e50914; color: #fff; font-weight: 800; font-size: 14px; padding: 11px 22px; cursor: pointer; transition: transform 0.14s ease, filter 0.14s ease; }
+.cinema-watch-btn:hover { transform: scale(1.03); filter: brightness(1.08); }
+.cinema-watch-btn:disabled { opacity: 0.6; cursor: default; transform: none; }
+.cinema-row { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 8px; scrollbar-width: thin; }
+.cinema-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 16px; }
+.cinema-card { width: 158px; flex-shrink: 0; cursor: pointer; display: flex; flex-direction: column; gap: 6px; transition: transform 0.16s ease; }
+.cinema-card:hover { transform: translateY(-4px); }
+.cinema-poster-wrap { position: relative; width: 100%; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden; background: #1e1e24; border: 1px solid rgba(255,255,255,0.08); }
+.cinema-poster { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cinema-poster.placeholder { display: flex; align-items: center; justify-content: center; color: #666; }
+.cinema-card-rating { position: absolute; top: 8px; left: 8px; font-size: 11px; font-weight: 800; background: rgba(0,0,0,0.75); color: #ffd43b; padding: 2px 7px; border-radius: 6px; backdrop-filter: blur(6px); }
+.cinema-card-type { position: absolute; bottom: 8px; right: 8px; font-size: 10px; font-weight: 700; background: rgba(0,0,0,0.75); color: #e5e5e5; padding: 2px 7px; border-radius: 6px; }
+.cinema-prog-track { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(255,255,255,0.22); }
+.cinema-prog-fill { height: 100%; background: #e50914; }
+.cinema-card-title { font-size: 13.5px; font-weight: 700; color: var(--text-base); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cinema-card-sub { font-size: 12px; color: var(--text-subdued); }
+.cinema-detail-wrap { display: flex; flex-direction: column; padding-bottom: 48px; }
+.cinema-detail-hero { background-size: cover; background-position: center; padding: 24px 28px 28px; }
+.cinema-detail-main { display: flex; gap: 24px; align-items: flex-start; }
+.cinema-detail-poster { width: 200px; height: 300px; object-fit: cover; border-radius: 12px; box-shadow: 0 18px 40px rgba(0,0,0,0.55); flex-shrink: 0; }
+.cinema-detail-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.cinema-detail-title { font-size: 34px; font-weight: 900; letter-spacing: -0.8px; line-height: 1.1; }
+.cinema-detail-orig { font-size: 14px; color: rgba(255,255,255,0.65); }
+.cinema-genres { display: flex; gap: 6px; flex-wrap: wrap; }
+.cinema-genre-chip { font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 9999px; background: rgba(255,255,255,0.1); color: #e2e2e2; }
+.cinema-overview { font-size: 14px; line-height: 1.55; color: rgba(255,255,255,0.88); max-width: 760px; margin: 4px 0; }
+.cinema-actions-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.cinema-direct-box { display: flex; flex-direction: column; gap: 8px; max-width: 560px; margin-top: 10px; padding: 12px; border-radius: 12px; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.12); }
+.cinema-seasons-section { padding: 18px 28px; display: flex; flex-direction: column; gap: 14px; }
+.cinema-seasons-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.cinema-episodes-list { display: flex; flex-direction: column; gap: 10px; }
+.cinema-episode-row { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06); cursor: pointer; transition: background 0.14s ease; }
+.cinema-episode-row:hover { background: rgba(255,255,255,0.1); }
+.cinema-ep-num { width: 28px; text-align: center; font-size: 15px; font-weight: 800; color: var(--text-subdued); flex-shrink: 0; }
+.cinema-ep-still { width: 140px; height: 80px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #1e1e24; }
+.cinema-ep-still.placeholder { display: flex; align-items: center; justify-content: center; color: #666; }
+.cinema-ep-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.cinema-ep-title { font-size: 14px; font-weight: 700; color: #fff; }
+.cinema-ep-dur { font-size: 12px; font-weight: 500; color: var(--text-subdued); }
+.cinema-ep-desc { font-size: 12.5px; color: var(--text-subdued); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cinema-ep-play { width: 34px; height: 34px; border-radius: 50%; background: rgba(229,9,20,0.88); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.cinema-player-overlay { position: fixed; inset: 0; z-index: 950; background: #050507; display: flex; flex-direction: column; }
+.cinema-player-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; background: rgba(10,10,14,0.92); border-bottom: 1px solid rgba(255,255,255,0.08); }
+.cinema-player-title-wrap { flex: 1; min-width: 0; text-align: center; }
+.cinema-player-title { font-size: 15px; font-weight: 800; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cinema-player-sub { font-size: 11.5px; color: var(--text-subdued); }
+.cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
+.cinema-video-el { width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; }
+.cinema-player-controls-bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 10px 18px; background: rgba(12,12,16,0.95); border-top: 1px solid rgba(255,255,255,0.08); }
+.cinema-ctrl-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cinema-ctrl-label { font-size: 12px; font-weight: 700; color: var(--text-subdued); margin-right: 2px; }
+
+@media (max-width: 900px) {
+  .cinema-header-bar { flex-direction: column; align-items: stretch; }
+  .cinema-header-controls { width: 100%; flex-wrap: wrap; }
+  .cinema-search-wrap { flex: 1; min-width: 160px; }
+  .cinema-hero-banner { min-height: 220px; padding: 20px 16px; }
+  .cinema-hero-title { font-size: 24px; }
+  .cinema-detail-hero { padding: calc(56px + env(safe-area-inset-top)) 16px 22px; }
+  .cinema-detail-main { flex-direction: column; align-items: flex-start; }
+  .cinema-detail-poster { width: 150px; height: 225px; margin: 0 auto; }
+  .cinema-detail-title { font-size: 26px; }
+  .cinema-seasons-section { padding: 14px 16px calc(130px + env(safe-area-inset-bottom)); }
+  .cinema-card { width: 132px; }
+  .cinema-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cinema-grid .cinema-card { width: 100%; }
+  .cinema-player-topbar { flex-wrap: wrap; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; }
+  .cinema-player-controls-bar { padding: 10px 12px calc(16px + env(safe-area-inset-bottom)); }
+  .cinema-ep-still { width: 106px; height: 62px; }
+}
 "#;

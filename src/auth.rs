@@ -97,6 +97,8 @@ pub struct AppConfig {
     pub ui_transparency_pct: u32,
     #[serde(default = "default_true")]
     pub discord_rpc_enabled: bool,
+    #[serde(default = "default_true")]
+    pub audio_normalization_enabled: bool,
     #[serde(default = "default_cache_limit_mb")]
     pub audio_cache_limit_mb: u64,
     #[serde(default = "default_true")]
@@ -138,6 +140,13 @@ pub struct AppConfig {
     pub local_files_enabled: bool,
     #[serde(default)]
     pub local_files_dirs: Vec<String>,
+    // Вкладка «Кино» (TMDB каталог + настраиваемый провайдер видеопотоков)
+    #[serde(default)]
+    pub tmdb_api_key: String,
+    #[serde(default)]
+    pub cinema_provider_url: String,
+    #[serde(default = "default_cinema_region")]
+    pub cinema_region: String,
 }
 
 impl Default for AppConfig {
@@ -159,6 +168,7 @@ impl Default for AppConfig {
             bg_clip_ui_enabled: false,
             ui_transparency_pct: 0,
             discord_rpc_enabled: true,
+            audio_normalization_enabled: true,
             audio_cache_limit_mb: default_cache_limit_mb(),
             auto_cache_audio: true,
             eq_enabled: false,
@@ -179,6 +189,9 @@ impl Default for AppConfig {
             audio_8d_enabled: false,
             local_files_enabled: false,
             local_files_dirs: Vec::new(),
+            tmdb_api_key: String::new(),
+            cinema_provider_url: String::new(),
+            cinema_region: default_cinema_region(),
         }
     }
 }
@@ -204,7 +217,11 @@ fn default_cache_limit_mb() -> u64 {
 }
 
 fn default_eq_preset() -> String {
-    "Flat".to_string()
+    "По умолчанию (Flat)".to_string()
+}
+
+fn default_cinema_region() -> String {
+    "RU".to_string()
 }
 
 fn default_eq_gains() -> [f32; 10] {

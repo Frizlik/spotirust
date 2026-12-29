@@ -621,6 +621,15 @@ pub fn FolderMusicIcon(#[props(default = 16)] size: u32) -> Element {
 }
 
 #[component]
+pub fn CinemaIcon(#[props(default = 18)] size: u32) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M4 4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2H4zm0 2h2v2H4V6zm14 0h2v2h-2V6zM4 11h2v2H4v-2zm14 0h2v2h-2v-2zM4 16h2v2H4v-2zm14 0h2v2h-2v-2zM9.5 8.6l6.2 3.4-6.2 3.4V8.6z" }
+        }
+    }
+}
+
+#[component]
 pub fn Audio8dIcon(#[props(default = 16)] size: u32) -> Element {
     rsx! {
         svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "currentColor",

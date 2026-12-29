@@ -1,5 +1,6 @@
 pub mod album;
 pub mod artist;
+pub mod cinema;
 pub mod home;
 pub mod icons;
 pub mod lyrics;
@@ -39,6 +40,7 @@ pub enum Page {
     Home,
     Search,
     Library,
+    Cinema,
     Playlist,
     Artist,
     Album,
@@ -62,13 +64,20 @@ pub enum SleepTimerMode {
 }
 
 pub const EQ_BAND_LABELS: [&str; 10] = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
-pub const EQ_PRESET_NAMES: [&str; 5] = ["Flat", "Bass Boost", "Rock", "Vocal", "Electronic"];
+pub const EQ_PRESET_NAMES: [&str; 5] = [
+    "По умолчанию (Flat)",
+    "Авто",
+    "Бас",
+    "Вокал",
+    "Свой пресет",
+];
 
 pub fn eq_preset_gains(name: &str) -> [f32; 10] {
     match name {
-        "Bass Boost" => [6.5, 5.5, 4.0, 2.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0],
+        "Авто" => [2.5, 2.0, 1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.0, 1.5],
+        "Бас" | "Bass Boost" => [6.5, 5.5, 4.0, 2.0, 0.0, 0.0, 0.5, 1.0, 1.5, 2.0],
+        "Вокал" | "Vocal" => [-2.0, -1.5, 0.0, 2.5, 4.0, 4.5, 3.0, 1.5, 0.0, -1.0],
         "Rock" => [4.5, 3.0, 1.5, 0.0, -1.0, 0.5, 2.5, 3.5, 4.0, 3.5],
-        "Vocal" => [-2.0, -1.5, 0.0, 2.5, 4.0, 4.5, 3.0, 1.5, 0.0, -1.0],
         "Electronic" => [5.0, 4.0, 1.5, 0.0, -1.5, 1.0, 2.0, 3.5, 4.5, 5.0],
         _ => [0.0; 10],
     }
@@ -252,8 +261,9 @@ pub struct AppState {
     pub lyrics_fullscreen: Signal<bool>,
     pub discord_rpc_enabled: Signal<bool>,
 
-    // Звуковой комбайн (10-полосный EQ, скорость/pitch, A-B повтор, таймер сна)
+    // Звуковой комбайн (10-полосный EQ, нормализация, скорость/pitch, A-B повтор, таймер сна)
     pub show_dsp_panel: Signal<bool>,
+    pub audio_normalization_enabled: Signal<bool>,
     pub eq_enabled: Signal<bool>,
     pub eq_preset: Signal<String>,
     pub eq_gains: Signal<[f32; 10]>,
@@ -265,6 +275,11 @@ pub struct AppState {
     pub loop_b_sec: Signal<Option<f64>>,
     pub sleep_timer: Signal<SleepTimerMode>,
     pub sleep_remaining_secs: Signal<u64>,
+
+    // Вкладка «Кино» (TMDB каталог Netflix + настраиваемый провайдер видеопотоков)
+    pub tmdb_api_key: Signal<String>,
+    pub cinema_provider_url: Signal<String>,
+    pub cinema_region: Signal<String>,
 
     // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, перевод текста, локальные файлы
     pub minimize_to_tray: Signal<bool>,
@@ -304,6 +319,8 @@ pub struct AppState {
     pub sync_task: Signal<Option<Task>>,
     pub next_preloaded_badge: Signal<String>,
     pub preloaded_next_track_id: Signal<String>,
+    pub prev_preloaded_badge: Signal<String>,
+    pub preloaded_prev_track_id: Signal<String>,
     pub audio_retry_count: Signal<u8>,
     pub audio_failed_providers: Signal<Vec<String>>,
     pub audio_failed_ids: Signal<Vec<String>>,
@@ -481,6 +498,7 @@ impl AppState {
             Page::Home => "Home",
             Page::Search => "Search",
             Page::Library => "Library",
+            Page::Cinema => "Cinema",
             Page::Playlist => "Playlist",
             Page::Artist => "Artist",
             Page::Album => "Album",
@@ -600,6 +618,7 @@ impl AppState {
         cfg.bg_clip_ui_enabled = *self.bg_clip_ui_enabled.read();
         cfg.ui_transparency_pct = (*self.ui_transparency_pct.read()).min(85);
         cfg.discord_rpc_enabled = *self.discord_rpc_enabled.read();
+        cfg.audio_normalization_enabled = *self.audio_normalization_enabled.read();
         cfg.audio_cache_limit_mb = *self.audio_cache_limit_mb.read();
         cfg.auto_cache_audio = *self.auto_cache_audio.read();
         cfg.eq_enabled = *self.eq_enabled.read();
@@ -620,6 +639,9 @@ impl AppState {
         cfg.visualizer_mode = self.visualizer_mode.read().clone();
         cfg.local_files_enabled = *self.local_files_enabled.read();
         cfg.local_files_dirs = self.local_files_dirs.read().clone();
+        cfg.tmdb_api_key = self.tmdb_api_key.read().clone();
+        cfg.cinema_provider_url = self.cinema_provider_url.read().clone();
+        cfg.cinema_region = self.cinema_region.read().clone();
         auth::save_config(&cfg);
     }
 
@@ -784,6 +806,73 @@ impl AppState {
         }
     }
 
+    /// Скип вперёд с экрана блокировки / Пункта управления: всегда читает актуальную очередь/индекс
+    /// и логирует `[LockSkip]` для диагностики мгновенного фонового переключения на iOS.
+    pub fn play_next_from_lock_screen(&self) {
+        let cur_opt = { *self.current_idx.read() };
+        let q_snap = { self.queue.read().clone() };
+        let q_len = q_snap.len();
+        if q_len == 0 {
+            eprintln!("[LockSkip] dir=next track=<empty_queue> cached=false result=empty");
+            return;
+        }
+        if let Some(idx) = cur_opt {
+            if idx + 1 < q_len {
+                let target = &q_snap[idx + 1];
+                let cached = self.is_track_cached(&target.id);
+                let preloaded = {
+                    let pid = self.preloaded_next_track_id.read();
+                    !pid.is_empty() && *pid == target.id
+                };
+                eprintln!(
+                    "[LockSkip] dir=next track=\"{} - {}\" id={} idx={}/{} cached={} preloaded={} result=dispatch",
+                    target.artist, target.title, target.id, idx + 1, q_len, cached, preloaded
+                );
+                self.play_from_queue_verified(idx + 1, Some(target.id.as_str()));
+            } else {
+                eprintln!("[LockSkip] dir=next track=<end_of_queue> idx={}/{} cached=false result=on_track_ended", idx, q_len);
+                self.on_track_ended();
+            }
+        } else {
+            let target = &q_snap[0];
+            let cached = self.is_track_cached(&target.id);
+            eprintln!(
+                "[LockSkip] dir=next track=\"{} - {}\" id={} idx=0/{} cached={} preloaded=false result=dispatch_first",
+                target.artist, target.title, target.id, q_len, cached
+            );
+            self.play_from_queue_verified(0, Some(target.id.as_str()));
+        }
+    }
+
+    /// Скип назад с экрана блокировки / Пункта управления (использует предзагруженный `prev` при наличии).
+    pub fn play_prev_from_lock_screen(&self) {
+        let cur_opt = { *self.current_idx.read() };
+        let q_snap = { self.queue.read().clone() };
+        let q_len = q_snap.len();
+        if q_len == 0 {
+            eprintln!("[LockSkip] dir=prev track=<empty_queue> cached=false result=empty");
+            return;
+        }
+        if let Some(idx) = cur_opt {
+            if idx > 0 && idx - 1 < q_len {
+                let target = &q_snap[idx - 1];
+                let cached = self.is_track_cached(&target.id);
+                let preloaded = {
+                    let pid = self.preloaded_prev_track_id.read();
+                    !pid.is_empty() && *pid == target.id
+                };
+                eprintln!(
+                    "[LockSkip] dir=prev track=\"{} - {}\" id={} idx={}/{} cached={} preloaded={} result=dispatch",
+                    target.artist, target.title, target.id, idx - 1, q_len, cached, preloaded
+                );
+                self.play_from_queue_verified(idx - 1, Some(target.id.as_str()));
+            } else {
+                eprintln!("[LockSkip] dir=prev idx=0/{} result=seek_0", q_len);
+                let _ = document::eval("window.__spDeck?.seekToSec(0)");
+            }
+        }
+    }
+
     /// Безопасный переход на следующий трек без удержания Signal guard
     pub fn play_next_track(&self) {
         let cur_opt = { *self.current_idx.read() };
@@ -848,19 +937,67 @@ impl AppState {
             return;
         };
         let gen = { *self.play_gen.read() };
-        let (next_tr, next_tr_2) = {
+        let (prev_tr, next_tr, next_tr_2) = {
             let q = self.queue.read();
-            (q.get(idx + 1).cloned(), q.get(idx + 2).cloned())
+            let prev = if idx > 0 { q.get(idx - 1).cloned() } else { None };
+            (prev, q.get(idx + 1).cloned(), q.get(idx + 2).cloned())
         };
         let play_gen = self.play_gen;
         let mut next_badge_sig = self.next_preloaded_badge;
         let mut preloaded_id_sig = self.preloaded_next_track_id;
+        let mut prev_badge_sig = self.prev_preloaded_badge;
+        let mut preloaded_prev_id_sig = self.preloaded_prev_track_id;
         let mut preload_slot = self.preload_task;
         next_badge_sig.set(String::new());
         preloaded_id_sig.set(String::new());
+        prev_badge_sig.set(String::new());
+        preloaded_prev_id_sig.set(String::new());
         let _ = document::eval("window.__spDeck?.clearPreload()");
 
+        // Параллельно предзагружаем предыдущий трек (`idx - 1`) для мгновенного скипа назад с экрана блокировки
+        if let Some(ptr) = prev_tr {
+            let play_gen_prev = play_gen;
+            spawn_forever(async move {
+                if let Some(prev_sourced) = audio_source::pre_resolve_track(
+                    &ptr.id,
+                    &ptr.artist,
+                    &ptr.title,
+                    ptr.duration_ms,
+                )
+                .await
+                {
+                    if { *play_gen_prev.read() } != gen {
+                        return;
+                    }
+                    let badge =
+                        audio_source::AudioProvider::badge_label_from_str(&prev_sourced.provider);
+                    prev_badge_sig.set(badge.to_string());
+                    preloaded_prev_id_sig.set(ptr.id.clone());
+                    if let (Ok(pjson), Ok(ptid_json)) = (
+                        serde_json::to_string(&prev_sourced),
+                        serde_json::to_string(&ptr.id),
+                    ) {
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.preloadPrev({pjson}, {gen}, {ptid_json})"
+                        ));
+                    }
+                }
+            });
+        }
+
         if let Some(tr) = next_tr {
+            let need_autoplay_tail = next_tr_2.is_none() && *self.autoplay_wave.read();
+            let cur_for_tail = if need_autoplay_tail {
+                Some(tr.clone())
+            } else {
+                None
+            };
+            let tok_for_tail = { self.token.read().clone() };
+            let is_wave_tail = { self.active_playlist_id.read().as_str() == "wave" };
+            let provider_gen_tail = self.provider_gen;
+            let pgen_tail = { *provider_gen_tail.read() };
+            let mut queue_sig_tail = self.queue;
+
             let task = spawn_forever(async move {
                 // Параллельно в фоне сразу прогреваем трек `idx + 2` в кэше (45 мин TTL)
                 if let Some(tr2) = next_tr_2 {
@@ -899,6 +1036,30 @@ impl AppState {
                         ));
                     }
                 }
+
+                // Когда очередь подходит к последнему треку и включено «Радио по треку» (Autoplay),
+                // заранее подтягиваем похожие треки (провайдер или Deezer related tracks) в хвост очереди.
+                if let Some(seed_tr) = cur_for_tail {
+                    let existing_snap = { queue_sig_tail.read().clone() };
+                    let more = library::get_autoplay_recommendations(
+                        &seed_tr,
+                        tok_for_tail.as_ref(),
+                        is_wave_tail,
+                        &existing_snap,
+                    )
+                    .await;
+                    if { *play_gen.read() } == gen
+                        && { *provider_gen_tail.read() } == pgen_tail
+                        && !more.is_empty()
+                    {
+                        let mut q = { queue_sig_tail.read().clone() };
+                        let unique_more = yandex::dedup_tracks_against(more, &q);
+                        if !unique_more.is_empty() {
+                            q.extend(unique_more);
+                            queue_sig_tail.set(q);
+                        }
+                    }
+                }
             });
             preload_slot.set(task);
         } else if *self.autoplay_wave.read() {
@@ -907,66 +1068,65 @@ impl AppState {
             let is_wave_pl = { self.active_playlist_id.read().as_str() == "wave" };
             let provider_gen = self.provider_gen;
             let pgen = { *provider_gen.read() };
-            if let (Some(cur_tr), Some(tok)) = (cur_tr_opt, tok_opt) {
+            if let Some(cur_tr) = cur_tr_opt {
                 let mut queue_sig = self.queue;
                 let existing_snap = { queue_sig.read().clone() };
                 let task = spawn_forever(async move {
-                    let fetched = match &tok {
-                        library::Session::Yandex(ys) if is_wave_pl => {
-                            yandex::generate_my_wave_next(ys, &existing_snap).await
-                        }
-                        _ => library::get_radio_for_track(&cur_tr, &tok).await,
+                    let more = library::get_autoplay_recommendations(
+                        &cur_tr,
+                        tok_opt.as_ref(),
+                        is_wave_pl,
+                        &existing_snap,
+                    )
+                    .await;
+                    if { *play_gen.read() } != gen
+                        || { *provider_gen.read() } != pgen
+                        || more.is_empty()
+                    {
+                        return;
+                    }
+                    let mut q = { queue_sig.read().clone() };
+                    let unique_more = yandex::dedup_tracks_against(more, &q);
+                    let Some(first_more) = unique_more.first().cloned() else {
+                        return;
                     };
-                    if let Ok(more) = fetched {
-                        if { *play_gen.read() } != gen
-                            || { *provider_gen.read() } != pgen
-                            || more.is_empty()
-                        {
+                    let second_more = unique_more.get(1).cloned();
+                    q.extend(unique_more);
+                    queue_sig.set(q);
+                    if let Some(tr2) = second_more {
+                        tokio::spawn(async move {
+                            let _ = audio_source::pre_resolve_track(
+                                &tr2.id,
+                                &tr2.artist,
+                                &tr2.title,
+                                tr2.duration_ms,
+                            )
+                            .await;
+                        });
+                    }
+                    if let Some(next_sourced) = audio_source::pre_resolve_track(
+                        &first_more.id,
+                        &first_more.artist,
+                        &first_more.title,
+                        first_more.duration_ms,
+                    )
+                    .await
+                    {
+                        if { *play_gen.read() } != gen || { *provider_gen.read() } != pgen {
                             return;
                         }
-                        let mut q = { queue_sig.read().clone() };
-                        let unique_more = yandex::dedup_tracks_against(more, &q);
-                        let Some(first_more) = unique_more.first().cloned() else {
-                            return;
-                        };
-                        let second_more = unique_more.get(1).cloned();
-                        q.extend(unique_more);
-                        queue_sig.set(q);
-                        if let Some(tr2) = second_more {
-                            tokio::spawn(async move {
-                                let _ = audio_source::pre_resolve_track(
-                                    &tr2.id,
-                                    &tr2.artist,
-                                    &tr2.title,
-                                    tr2.duration_ms,
-                                )
-                                .await;
-                            });
-                        }
-                        if let Some(next_sourced) = audio_source::pre_resolve_track(
-                            &first_more.id,
-                            &first_more.artist,
-                            &first_more.title,
-                            first_more.duration_ms,
-                        )
-                        .await
-                        {
-                            if { *play_gen.read() } != gen || { *provider_gen.read() } != pgen {
-                                return;
-                            }
-                            let badge = audio_source::AudioProvider::badge_label_from_str(
-                                &next_sourced.provider,
-                            );
-                            next_badge_sig.set(badge.to_string());
-                            preloaded_id_sig.set(first_more.id.clone());
-                            if let (Ok(njson), Ok(tid_json)) = (
-                                serde_json::to_string(&next_sourced),
-                                serde_json::to_string(&first_more.id),
-                            ) {
-                                let _ = document::eval(&format!(
-                                    "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
-                                ));
-                            }
+                        let badge = audio_source::AudioProvider::badge_label_from_str(
+                            &next_sourced.provider,
+                        );
+                        next_badge_sig.set(badge.to_string());
+                        preloaded_id_sig.set(first_more.id.clone());
+                        if let (Ok(njson), Ok(tid_json)) = (
+                            serde_json::to_string(&next_sourced),
+                            serde_json::to_string(&first_more.id),
+                        ) {
+                            let _ = document::eval(&format!(
+                                "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
+                            ));
                         }
                     }
                 });
@@ -1435,9 +1595,14 @@ impl AppState {
         }
     }
 
-    /// Фича 4: Web Audio API звуковой комбайн (10-полосный EQ, скорость/pitch, A-B повтор, таймер сна)
+    /// Фича 4: Web Audio API звуковой комбайн (10-полосный EQ, нормализация, скорость/pitch, A-B повтор, таймер сна)
     pub fn apply_dsp_to_js(&self) {
         let eq_on = if *self.eq_enabled.read() { "true" } else { "false" };
+        let norm_on = if *self.audio_normalization_enabled.read() {
+            "true"
+        } else {
+            "false"
+        };
         let gains = *self.eq_gains.read();
         let gains_json = serde_json::to_string(&gains).unwrap_or_else(|_| "[0,0,0,0,0,0,0,0,0,0]".into());
         let rate = *self.playback_rate.read();
@@ -1451,8 +1616,42 @@ impl AppState {
         let rev = (*self.reverb_pct.read()).min(100);
         let a8d = if *self.audio_8d_enabled.read() { "true" } else { "false" };
         let _ = document::eval(&format!(
-            "window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
+            "window.__spDeck?.setNormalization({norm_on}); window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
         ));
+    }
+
+    pub fn set_audio_normalization_enabled(&self, enabled: bool) {
+        let mut sig = self.audio_normalization_enabled;
+        sig.set(enabled);
+        self.apply_dsp_to_js();
+        self.persist_config();
+    }
+
+    pub fn set_autoplay_wave(&self, enabled: bool) {
+        let mut sig = self.autoplay_wave;
+        sig.set(enabled);
+        self.persist_config();
+        if enabled {
+            self.preload_upcoming_track();
+            self.show_toast("Радио по треку (Autoplay) включено", false);
+        } else {
+            self.show_toast("Радио по треку (Autoplay) выключено", false);
+        }
+    }
+
+    pub fn set_cinema_config(&self, tmdb_key: String, provider_url: String, region: String) {
+        let mut k = self.tmdb_api_key;
+        let mut p = self.cinema_provider_url;
+        let mut r = self.cinema_region;
+        k.set(tmdb_key.trim().to_string());
+        p.set(provider_url.trim().to_string());
+        let norm_reg = if region.eq_ignore_ascii_case("US") {
+            "US".to_string()
+        } else {
+            "RU".to_string()
+        };
+        r.set(norm_reg);
+        self.persist_config();
     }
 
     pub fn set_reverb_pct(&self, pct: u32) {
@@ -1776,10 +1975,20 @@ impl AppState {
         let mut p_sig = self.eq_preset;
         let mut g_sig = self.eq_gains;
         let mut on_sig = self.eq_enabled;
-        p_sig.set(preset.to_string());
-        g_sig.set(eq_preset_gains(preset));
-        if preset != "Flat" {
-            on_sig.set(true);
+        match preset {
+            "Свой пресет" | "Custom" => {
+                p_sig.set("Свой пресет".to_string());
+                on_sig.set(true);
+            }
+            "По умолчанию (Flat)" | "Flat" => {
+                p_sig.set("По умолчанию (Flat)".to_string());
+                g_sig.set([0.0; 10]);
+            }
+            _ => {
+                p_sig.set(preset.to_string());
+                g_sig.set(eq_preset_gains(preset));
+                on_sig.set(true);
+            }
         }
         self.apply_dsp_to_js();
         self.persist_config();
@@ -1795,7 +2004,7 @@ impl AppState {
         let mut gains = *g_sig.read();
         gains[band_idx] = gain_db.clamp(-12.0, 12.0);
         g_sig.set(gains);
-        p_sig.set("Custom".to_string());
+        p_sig.set("Свой пресет".to_string());
         on_sig.set(true);
         self.apply_dsp_to_js();
         self.persist_config();
@@ -1972,7 +2181,12 @@ impl AppState {
     }
 
     pub fn download_track(&self, track: Track) {
-        if self.is_track_cached(&track.id) || self.is_track_downloading(&track.id) {
+        if self.is_track_downloading(&track.id) {
+            return;
+        }
+        if self.is_track_cached(&track.id) {
+            audio_source::mark_track_pinned(&track.id);
+            self.show_toast(format!("Закреплено офлайн (защищено от LRU): {}", track.title), false);
             return;
         }
         let mut dl_sig = self.downloading_track_ids;
@@ -2003,12 +2217,28 @@ impl AppState {
     }
 
     pub fn download_tracks_batch(&self, tracks: Vec<Track>) {
-        let uncached: Vec<Track> = tracks
-            .into_iter()
-            .filter(|t| !t.id.is_empty() && !self.is_track_cached(&t.id))
-            .collect();
+        let mut pinned_existing = 0usize;
+        let mut uncached: Vec<Track> = Vec::new();
+        for t in tracks {
+            if t.id.is_empty() {
+                continue;
+            }
+            if self.is_track_cached(&t.id) {
+                audio_source::mark_track_pinned(&t.id);
+                pinned_existing += 1;
+            } else {
+                uncached.push(t);
+            }
+        }
         if uncached.is_empty() {
-            self.show_toast("Все треки уже сохранены офлайн", false);
+            if pinned_existing > 0 {
+                self.show_toast(
+                    format!("Все {pinned_existing} треков закреплены офлайн (защищены от LRU)"),
+                    false,
+                );
+            } else {
+                self.show_toast("Все треки уже сохранены офлайн", false);
+            }
             return;
         }
         let total = uncached.len();
@@ -2713,6 +2943,8 @@ impl AppState {
         let mut current_audio_badge = self.current_audio_badge;
         let mut next_preloaded_badge = self.next_preloaded_badge;
         let mut preloaded_next_track_id = self.preloaded_next_track_id;
+        let mut prev_preloaded_badge = self.prev_preloaded_badge;
+        let mut preloaded_prev_track_id = self.preloaded_prev_track_id;
         let mut audio_retry_count = self.audio_retry_count;
         let mut audio_failed_providers = self.audio_failed_providers;
         let mut audio_failed_ids = self.audio_failed_ids;
@@ -2750,12 +2982,18 @@ impl AppState {
             return;
         };
 
-        // Проверяем: если именно этот track.id предзагружен в неактивной деке — мгновенный старт за 0 мс!
-        let preloaded_id_match = {
-            let pid = preloaded_next_track_id.read().clone();
-            !pid.is_empty() && !track.id.is_empty() && pid == track.id
+        // Проверяем: если именно этот track.id уже предзагружен (как next ИЛИ как prev) — мгновенный старт за 0 мс!
+        let (preloaded_id_match, preloaded_badge_snap) = {
+            let npid = preloaded_next_track_id.read().clone();
+            let ppid = preloaded_prev_track_id.read().clone();
+            if !npid.is_empty() && !track.id.is_empty() && npid == track.id {
+                (true, next_preloaded_badge.read().clone())
+            } else if !ppid.is_empty() && !track.id.is_empty() && ppid == track.id {
+                (true, prev_preloaded_badge.read().clone())
+            } else {
+                (false, String::new())
+            }
         };
-        let preloaded_badge_snap = { next_preloaded_badge.read().clone() };
 
         // Мгновенно отменяем предыдущие фоновые задачи (резолв, preloadNext, метаданные)
         self.cancel_playback_tasks();
@@ -2783,6 +3021,8 @@ impl AppState {
         });
         next_preloaded_badge.set(String::new());
         preloaded_next_track_id.set(String::new());
+        prev_preloaded_badge.set(String::new());
+        preloaded_prev_track_id.set(String::new());
         audio_retry_count.set(0);
         audio_failed_providers.set(Vec::new());
         audio_failed_ids.set(Vec::new());
@@ -4297,7 +4537,7 @@ impl AppState {
     }
 
     pub fn on_track_ended(&self) {
-        // Таймер сна «В конце трека»
+        // Таймер сна «До конца трека»
         if { *self.sleep_timer.read() } == SleepTimerMode::EndOfTrack {
             let mut st = self.sleep_timer;
             let mut rem = self.sleep_remaining_secs;
@@ -4306,7 +4546,7 @@ impl AppState {
             rem.set(0);
             playing.set(false);
             self.sync_auto_advance_guard();
-            let _ = document::eval("window.__spDeck?.pause()");
+            let _ = document::eval("window.__spDeck?.sleepFadeOutAndPause()");
             self.sync_external_presence(0.0);
             self.show_toast("Таймер сна: воспроизведение остановлено", false);
             return;
@@ -4343,26 +4583,25 @@ impl AppState {
                 let provider_gen = self.provider_gen;
                 let pgen = { *provider_gen.read() };
                 let existing_snap = { queue.read().clone() };
-                if let (Some(last), Some(tok)) = (last_opt, tok_opt) {
+                if let Some(last) = last_opt {
                     spawn_forever(async move {
-                        let fetched = match &tok {
-                            library::Session::Yandex(ys) if is_wave_pl => {
-                                yandex::generate_my_wave_next(ys, &existing_snap).await
-                            }
-                            _ => library::get_radio_for_track(&last, &tok).await,
-                        };
-                        if let Ok(more) = fetched {
-                            if { *provider_gen.read() } != pgen || more.is_empty() {
-                                return;
-                            }
-                            let mut q = { queue.read().clone() };
-                            let unique_more = yandex::dedup_tracks_against(more, &q);
-                            if !unique_more.is_empty() {
-                                let next_start = q.len();
-                                q.extend(unique_more);
-                                queue.set(q);
-                                state.play_from_queue(next_start);
-                            }
+                        let more = library::get_autoplay_recommendations(
+                            &last,
+                            tok_opt.as_ref(),
+                            is_wave_pl,
+                            &existing_snap,
+                        )
+                        .await;
+                        if { *provider_gen.read() } != pgen || more.is_empty() {
+                            return;
+                        }
+                        let mut q = { queue.read().clone() };
+                        let unique_more = yandex::dedup_tracks_against(more, &q);
+                        if !unique_more.is_empty() {
+                            let next_start = q.len();
+                            q.extend(unique_more);
+                            queue.set(q);
+                            state.play_from_queue(next_start);
                         }
                     });
                 }

@@ -9,6 +9,7 @@ const CACHE_LIMIT_PRESETS: &[(&str, u64)] = &[
     ("512 МБ", 512),
     ("1 ГБ", 1024),
     ("2 ГБ", 2048),
+    ("3 ГБ", 3072),
     ("5 ГБ", 5120),
     ("10 ГБ", 10240),
 ];
@@ -214,7 +215,11 @@ pub fn SettingsView() -> Element {
     let cf_pct = (cf * 100) / 12;
     let viz_pct = *state.viz_intensity.read();
     let gapless = *state.gapless_enabled.read();
+    let norm_on = *state.audio_normalization_enabled.read();
     let wave = *autoplay_wave.read();
+    let mut tmdb_key_input = use_signal(move || state.tmdb_api_key.read().clone());
+    let mut cinema_prov_input = use_signal(move || state.cinema_provider_url.read().clone());
+    let cinema_reg = state.cinema_region.read().clone();
 
     let music_only = *state.music_only_mode.read();
     let cur_theme = state.ui_theme.read().clone();
@@ -227,6 +232,7 @@ pub fn SettingsView() -> Element {
     let _cached_sub = state.cached_track_ids.read().len();
     let _tick = *cache_tick.read();
     let cache_stats = audio_source::get_cache_stats(limit_mb);
+    let pinned_cnt = audio_source::pinned_track_count();
     let cache_mb = cache_stats.total_bytes as f64 / (1024.0 * 1024.0);
     let cache_fill_pct = if cache_stats.limit_bytes > 0 {
         ((cache_stats.total_bytes.saturating_mul(100)) / cache_stats.limit_bytes).min(100)
@@ -251,8 +257,14 @@ pub fn SettingsView() -> Element {
 
                     div { class: "settings-row",
                         div {
-                            div { class: "settings-label", "Плавный переход между треками: {cf} с" }
-                            div { class: "settings-desc", "Плавное наложение конца текущего трека на начало следующего (0–12 сек)." }
+                            div { class: "settings-label", "Плавный переход (Crossfade): {cf} с" }
+                            div { class: "settings-desc",
+                                if cfg!(target_os = "ios") {
+                                    "На iOS используется стабильный режим одной деки (Crossfade активен на ПК / Windows)."
+                                } else {
+                                    "Плавное затухание и наложение треков между деками d0 и d1 (0–12 сек)."
+                                }
+                            }
                         }
                         div { style: "display:flex;align-items:center;gap:10px;",
                             span { style: "font-size:12px;color:#b3b3b3;", "0с" }
@@ -262,6 +274,7 @@ pub fn SettingsView() -> Element {
                                 r#type: "range",
                                 min: "0",
                                 max: "12",
+                                disabled: cfg!(target_os = "ios"),
                                 value: "{cf}",
                                 oninput: move |e| {
                                     if let Ok(v) = e.value().parse::<u32>() {
@@ -275,8 +288,19 @@ pub fn SettingsView() -> Element {
 
                     div { class: "settings-row",
                         div {
+                            div { class: "settings-label", "Нормализация громкости" }
+                            div { class: "settings-desc", "Мягкий компрессор (DynamicsCompressorNode) выравнивает громкость между YouTube, SoundCloud и JioSaavn." }
+                        }
+                        button {
+                            class: if norm_on { "toggle-switch on" } else { "toggle-switch" },
+                            onclick: move |_| state.set_audio_normalization_enabled(!norm_on),
+                        }
+                    }
+
+                    div { class: "settings-row",
+                        div {
                             div { class: "settings-label", "Без пауз" }
-                            div { class: "settings-desc", "Фоновая предзагрузка следующего трека на вторую деку для мгновенного перехода." }
+                            div { class: "settings-desc", "Фоновая предзагрузка следующего трека для мгновенного перехода." }
                         }
                         button {
                             class: if gapless { "toggle-switch on" } else { "toggle-switch" },
@@ -286,14 +310,14 @@ pub fn SettingsView() -> Element {
 
                     div { class: "settings-row",
                         div {
-                            div { class: "settings-label", "Автопродолжение (Моя волна)" }
-                            div { class: "settings-desc", "Автоматически добавлять похожие треки, когда очередь заканчивается." }
+                            div { class: "settings-label", "Радио по треку (Autoplay)" }
+                            div { class: "settings-desc", "Когда очередь подходит к концу, автоматически добавляет похожие треки (Spotify / Яндекс или Deezer)." }
                         }
                         button {
                             class: if wave { "toggle-switch on" } else { "toggle-switch" },
                             onclick: move |_| {
-                                autoplay_wave.set(!wave);
-                                state.persist_config();
+                                let _ = &mut autoplay_wave;
+                                state.set_autoplay_wave(!wave);
                             },
                         }
                     }
@@ -453,8 +477,8 @@ pub fn SettingsView() -> Element {
                     div { style: "display:flex;flex-direction:column;gap:8px;",
                         div { class: "settings-row",
                             div {
-                                div { class: "settings-label", "{cache_stats.file_count} треков • {cache_mb:.1} МБ / {limit_mb} МБ" }
-                                div { class: "settings-desc", "Локально сохранённые треки воспроизводятся мгновенно без сети." }
+                                div { class: "settings-label", "{cache_stats.file_count} треков • {cache_mb:.1} МБ / {limit_mb} МБ (скачано вручную: {pinned_cnt})" }
+                                div { class: "settings-desc", "Локально сохранённые треки отдаются сразу с диска без интернета. Скачанные вручную защищены от LRU-очистки." }
                             }
                             button {
                                 class: "action-pill-btn",
@@ -510,6 +534,67 @@ pub fn SettingsView() -> Element {
 
                 // 3.5. Локальные файлы (MP3 / FLAC / WAV / M4A / OGG) — скрыто на iOS и Android
                 {render_local_files_card(state)}
+
+                // 3.8. Настройки вкладки «Кино» (TMDB API + свой провайдер потоков)
+                div { class: "settings-card",
+                    div { style: "font-size:16px;font-weight:800;margin-bottom:4px;", "Вкладка «Кино» (TMDB и видеопотоки)" }
+                    div { class: "settings-desc", "Введи бесплатный TMDB API Key (themoviedb.org/settings/api) для полного каталога Netflix по региону RU/US. Опционально можно указать URL собственного JSON-провайдера прямых .m3u8/.mp4 потоков." }
+                    div { style: "display:flex;flex-direction:column;gap:8px;margin-top:6px;",
+                        input {
+                            class: "modal-input",
+                            placeholder: "TMDB API Key (v3 auth, опционально)",
+                            value: "{tmdb_key_input}",
+                            oninput: move |e| tmdb_key_input.set(e.value()),
+                        }
+                        input {
+                            class: "modal-input",
+                            placeholder: "URL своего JSON-провайдера потоков (опционально, например https://.../resolve)",
+                            value: "{cinema_prov_input}",
+                            oninput: move |e| cinema_prov_input.set(e.value()),
+                        }
+                        div { class: "settings-row",
+                            div { style: "display:flex;gap:8px;align-items:center;",
+                                span { class: "settings-label", "Регион каталога:" }
+                                button {
+                                    class: if cinema_reg == "RU" { "pill active" } else { "pill" },
+                                    onclick: move |_| {
+                                        state.set_cinema_config(
+                                            tmdb_key_input.read().clone(),
+                                            cinema_prov_input.read().clone(),
+                                            "RU".to_string(),
+                                        );
+                                        state.show_toast("Регион «Кино»: RU", false);
+                                    },
+                                    "RU"
+                                }
+                                button {
+                                    class: if cinema_reg == "US" { "pill active" } else { "pill" },
+                                    onclick: move |_| {
+                                        state.set_cinema_config(
+                                            tmdb_key_input.read().clone(),
+                                            cinema_prov_input.read().clone(),
+                                            "US".to_string(),
+                                        );
+                                        state.show_toast("Регион «Кино»: US", false);
+                                    },
+                                    "US"
+                                }
+                            }
+                            button {
+                                class: "green-pill-btn",
+                                onclick: move |_| {
+                                    state.set_cinema_config(
+                                        tmdb_key_input.read().clone(),
+                                        cinema_prov_input.read().clone(),
+                                        state.cinema_region.read().clone(),
+                                    );
+                                    state.show_toast("Настройки «Кино» сохранены", false);
+                                },
+                                "Сохранить"
+                            }
+                        }
+                    }
+                }
 
                 // 4. Интеграции (ПК) — скрыто на iOS и Android
                 {render_desktop_integrations(state)}

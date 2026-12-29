@@ -10,7 +10,7 @@
 use crate::auth::WEB_UA;
 use futures_util::StreamExt;
 use regex::Regex;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ORIGIN, RANGE, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, ORIGIN, RANGE, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -158,7 +158,14 @@ enum ProxyStreamTarget {
     Upstream {
         url: String,
         ua: String,
+        referer: Option<String>,
         head_cache: Arc<RwLock<Option<UpstreamHeadCache>>>,
+        created: Instant,
+    },
+    HlsManifest {
+        url: String,
+        ua: String,
+        referer: Option<String>,
         created: Instant,
     },
     Buffered {
@@ -177,6 +184,7 @@ impl ProxyStreamTarget {
     fn created(&self) -> Instant {
         match self {
             ProxyStreamTarget::Upstream { created, .. } => *created,
+            ProxyStreamTarget::HlsManifest { created, .. } => *created,
             ProxyStreamTarget::Buffered { created, .. } => *created,
             ProxyStreamTarget::LocalFile { created, .. } => *created,
         }
@@ -432,7 +440,7 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
                     match listener.accept().await {
                         Ok((socket, _)) => {
                             let _ = socket.set_nodelay(true);
-                            tokio::spawn(handle_proxy_http(socket));
+                            tokio::spawn(handle_proxy_http(socket, port));
                         }
                         Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                     }
@@ -447,7 +455,7 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
                 match listener.accept().await {
                     Ok((socket, _)) => {
                         let _ = socket.set_nodelay(true);
-                        tokio::spawn(handle_proxy_http(socket));
+                        tokio::spawn(handle_proxy_http(socket, port));
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
@@ -547,11 +555,19 @@ pub(crate) fn attach_track_id_to_sourced(mut sourced: SourcedTrack, track_id: &s
 }
 
 pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<String> {
+    register_proxy_stream_with_referer(url, ua, None).await
+}
+
+pub(crate) async fn register_proxy_stream_with_referer(
+    url: String,
+    ua: String,
+    referer: Option<String>,
+) -> Option<String> {
     let port = ensure_proxy_server_port().await.ok()?;
     let key = make_proxy_key('s', &url, &ua);
     {
         let mut map = proxy_stream_map().write().await;
-        if map.len() > 250 {
+        if map.len() > 1200 {
             let cutoff = Duration::from_secs(90 * 60);
             map.retain(|_, v| v.created().elapsed() < cutoff);
         }
@@ -560,12 +576,51 @@ pub(crate) async fn register_proxy_stream(url: String, ua: String) -> Option<Str
             ProxyStreamTarget::Upstream {
                 url,
                 ua,
+                referer,
                 head_cache: Arc::new(RwLock::new(None)),
                 created: Instant::now(),
             },
         );
     }
     Some(format!("http://127.0.0.1:{port}/stream?key={key}"))
+}
+
+/// Регистрирует видеопоток вкладки «Кино» (HLS `.m3u8` с переписыванием сегментов или прямой `.mp4`/`.vtt`)
+/// в локальном HTTP-прокси `127.0.0.1` с нужными `Referer`/`User-Agent` и поддержкой `206 Partial Content`.
+pub async fn register_cinema_proxy_stream(
+    url: String,
+    ua: String,
+    referer: Option<String>,
+    is_hls_hint: bool,
+) -> Option<String> {
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let port = ensure_proxy_server_port().await.ok()?;
+    let looks_hls = is_hls_hint || trimmed.to_ascii_lowercase().contains(".m3u8");
+    if looks_hls {
+        let key = make_proxy_key('m', &trimmed, &ua);
+        {
+            let mut map = proxy_stream_map().write().await;
+            if map.len() > 1200 {
+                let cutoff = Duration::from_secs(90 * 60);
+                map.retain(|_, v| v.created().elapsed() < cutoff);
+            }
+            map.insert(
+                key.clone(),
+                ProxyStreamTarget::HlsManifest {
+                    url: trimmed,
+                    ua,
+                    referer,
+                    created: Instant::now(),
+                },
+            );
+        }
+        Some(format!("http://127.0.0.1:{port}/stream.m3u8?key={key}"))
+    } else {
+        register_proxy_stream_with_referer(trimmed, ua, referer).await
+    }
 }
 
 /// Тихий фоновый прогрев первых `64 KB` + `Content-Length` для прокси-потока `127.0.0.1/stream?key=...`,
@@ -583,6 +638,7 @@ pub async fn warm_proxy_head(stream_url: &str) {
     let Some(ProxyStreamTarget::Upstream {
         url,
         ua,
+        referer,
         head_cache,
         ..
     }) = target
@@ -592,7 +648,7 @@ pub async fn warm_proxy_head(stream_url: &str) {
     if head_cache.read().await.is_some() {
         return;
     }
-    let _ = fetch_and_cache_upstream_head(&url, &ua, &head_cache).await;
+    let _ = fetch_and_cache_upstream_head(&url, &ua, referer.as_deref(), &head_cache).await;
 }
 
 pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
@@ -859,7 +915,7 @@ async fn serve_buffered_to_socket(
     }
 }
 
-async fn handle_proxy_http(mut socket: TcpStream) {
+async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
     let mut buf = [0u8; 4096];
     let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut buf)).await else {
         return;
@@ -928,6 +984,13 @@ async fn handle_proxy_http(mut socket: TcpStream) {
         .map(|s| s.into_owned())
         .unwrap_or_default();
 
+    let tid = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("tid="))
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map(|s| s.into_owned())
+        .unwrap_or_default();
+
     let range_hdr = req.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         if k.eq_ignore_ascii_case("range") {
@@ -936,6 +999,16 @@ async fn handle_proxy_http(mut socket: TcpStream) {
             None
         }
     });
+
+    // Офлайн-приоритет: если в запросе передан `tid` и файл трека уже есть в локальном дисковом кэше,
+    // отдаём его мгновенно прямо с диска (`206 Partial Content`) без обращения к сети!
+    if !tid.is_empty() {
+        if let Some(cached_path) = existing_cached_audio_path(&tid) {
+            touch_file_mtime(&cached_path);
+            serve_file_to_socket(socket, cached_path, "audio/mp4", range_hdr, head_only).await;
+            return;
+        }
+    }
 
     let target = proxy_stream_map().read().await.get(&key).cloned();
     let Some(t) = target else {
@@ -949,10 +1022,33 @@ async fn handle_proxy_http(mut socket: TcpStream) {
         ProxyStreamTarget::Upstream {
             url,
             ua,
+            referer,
             head_cache,
             ..
         } => {
-            stream_upstream_to_socket(socket, &url, &ua, &head_cache, range_hdr, head_only).await;
+            stream_upstream_to_socket(
+                socket,
+                &url,
+                &ua,
+                referer.as_deref(),
+                &head_cache,
+                range_hdr,
+                head_only,
+            )
+            .await;
+        }
+        ProxyStreamTarget::HlsManifest {
+            url, ua, referer, ..
+        } => {
+            serve_hls_manifest_to_socket(
+                socket,
+                proxy_port,
+                &url,
+                &ua,
+                referer.as_deref(),
+                head_only,
+            )
+            .await;
         }
         ProxyStreamTarget::Buffered {
             data, content_type, ..
@@ -967,11 +1063,184 @@ async fn handle_proxy_http(mut socket: TcpStream) {
     }
 }
 
+/// Разрешает относительный URL внутри HLS `.m3u8` манифеста относительно `base_url`.
+pub(crate) fn resolve_hls_uri(base_url: &str, raw_uri: &str) -> String {
+    let uri = raw_uri.trim();
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        return uri.to_string();
+    }
+    if uri.starts_with("//") {
+        let scheme = if base_url.starts_with("http://") {
+            "http:"
+        } else {
+            "https:"
+        };
+        return format!("{scheme}{uri}");
+    }
+    let base_no_q = base_url.split('?').next().unwrap_or(base_url);
+    if uri.starts_with('/') {
+        if let Some(scheme_pos) = base_no_q.find("://") {
+            let rest = &base_no_q[(scheme_pos + 3)..];
+            let host_end = rest.find('/').map(|i| scheme_pos + 3 + i).unwrap_or(base_no_q.len());
+            return format!("{}{}", &base_no_q[..host_end], uri);
+        }
+        return uri.to_string();
+    }
+    if let Some(last_slash) = base_no_q.rfind('/') {
+        format!("{}{}", &base_no_q[..=last_slash], uri)
+    } else {
+        uri.to_string()
+    }
+}
+
+/// Переписывает все URL сегментов, вложенных плейлистов и `URI="..."` атрибутов в HLS `.m3u8`
+/// с помощью переданной функции `rewrite_fn(absolute_url, is_manifest)`.
+pub(crate) fn rewrite_hls_manifest_text<F>(
+    manifest: &str,
+    base_url: &str,
+    mut rewrite_fn: F,
+) -> String
+where
+    F: FnMut(String, bool) -> String,
+{
+    let mut out = String::with_capacity(manifest.len() + 512);
+    let mut prev_was_stream_inf = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            prev_was_stream_inf = trimmed.starts_with("#EXT-X-STREAM-INF")
+                || trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF");
+            if let Some(uri_idx) = trimmed.find("URI=\"") {
+                let after = &trimmed[(uri_idx + 5)..];
+                if let Some(end_q) = after.find('"') {
+                    let raw_uri = &after[..end_q];
+                    let abs = resolve_hls_uri(base_url, raw_uri);
+                    let is_sub_m3u8 = trimmed.starts_with("#EXT-X-MEDIA")
+                        || trimmed.starts_with("#EXT-X-I-FRAME-STREAM-INF")
+                        || abs.to_ascii_lowercase().contains(".m3u8");
+                    let proxied = rewrite_fn(abs, is_sub_m3u8);
+                    out.push_str(&trimmed[..(uri_idx + 5)]);
+                    out.push_str(&proxied);
+                    out.push_str(&after[end_q..]);
+                    out.push('\n');
+                    continue;
+                }
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        } else {
+            let abs = resolve_hls_uri(base_url, trimmed);
+            let is_sub_m3u8 = prev_was_stream_inf || abs.to_ascii_lowercase().contains(".m3u8");
+            prev_was_stream_inf = false;
+            let proxied = rewrite_fn(abs, is_sub_m3u8);
+            out.push_str(&proxied);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn serve_hls_manifest_to_socket(
+    mut socket: TcpStream,
+    port: u16,
+    manifest_url: &str,
+    ua: &str,
+    referer: Option<&str>,
+    head_only: bool,
+) {
+    let mut req = stream_client()
+        .get(manifest_url)
+        .header(USER_AGENT, ua)
+        .header(ACCEPT_ENCODING, "identity");
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        req = req.header(REFERER, r);
+    }
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(12), req.send()).await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    if !resp.status().is_success() {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    let final_url = resp.url().as_str().to_string();
+    let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(12), resp.text()).await else {
+        let _ = socket
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let mut pending_inserts: Vec<(String, ProxyStreamTarget)> = Vec::new();
+    let ua_owned = ua.to_string();
+    let ref_owned = referer.map(ToString::to_string);
+    let rewritten = rewrite_hls_manifest_text(&body, &final_url, |abs_url, is_sub_m3u8| {
+        if port == 0 {
+            return abs_url;
+        }
+        if is_sub_m3u8 {
+            let sub_key = make_proxy_key('m', &abs_url, &ua_owned);
+            pending_inserts.push((
+                sub_key.clone(),
+                ProxyStreamTarget::HlsManifest {
+                    url: abs_url,
+                    ua: ua_owned.clone(),
+                    referer: ref_owned.clone(),
+                    created: Instant::now(),
+                },
+            ));
+            format!("http://127.0.0.1:{port}/stream.m3u8?key={sub_key}")
+        } else {
+            let sub_key = make_proxy_key('v', &abs_url, &ua_owned);
+            pending_inserts.push((
+                sub_key.clone(),
+                ProxyStreamTarget::Upstream {
+                    url: abs_url,
+                    ua: ua_owned.clone(),
+                    referer: ref_owned.clone(),
+                    head_cache: Arc::new(RwLock::new(None)),
+                    created: Instant::now(),
+                },
+            ));
+            format!("http://127.0.0.1:{port}/stream?key={sub_key}")
+        }
+    });
+    if !pending_inserts.is_empty() {
+        let mut map = proxy_stream_map().write().await;
+        if map.len() + pending_inserts.len() > 2400 {
+            let cutoff = Duration::from_secs(60 * 60);
+            map.retain(|_, v| v.created().elapsed() < cutoff);
+        }
+        for (k, v) in pending_inserts {
+            map.insert(k, v);
+        }
+    }
+    let bytes = rewritten.as_bytes();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    if socket.write_all(header.as_bytes()).await.is_ok() && !head_only {
+        let _ = socket.write_all(bytes).await;
+    }
+    let _ = socket.flush().await;
+}
+
 fn is_invalid_upstream_content_type(raw: Option<&str>) -> bool {
     let Some(ct) = raw else {
         return false;
     };
     let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if base == "text/vtt" {
+        return false;
+    }
     base.starts_with("text/")
         || base.contains("html")
         || base.contains("json")
@@ -1047,6 +1316,12 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
         {
             return "application/vnd.apple.mpegurl".to_string();
         }
+        if base == "text/vtt" {
+            return "text/vtt; charset=utf-8".to_string();
+        }
+        if base == "video/mp2t" || base == "video/iso.segment" {
+            return base;
+        }
         if base == "video/mp4" || base == "video/m4v" {
             return "video/mp4".to_string();
         }
@@ -1076,6 +1351,12 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
     let u = url.to_ascii_lowercase();
     if u.contains(".m3u8") {
         "application/vnd.apple.mpegurl".to_string()
+    } else if u.contains(".vtt") {
+        "text/vtt; charset=utf-8".to_string()
+    } else if u.contains(".ts") && !u.contains(".mp4") && !u.contains(".m4a") {
+        "video/mp2t".to_string()
+    } else if u.contains(".m4s") {
+        "video/iso.segment".to_string()
     } else if u.contains("mime=video%2fmp4")
         || u.contains("mime=video/mp4")
         || u.contains("itag=18")
@@ -1131,9 +1412,21 @@ fn parse_content_range_start(header_val: &str) -> Option<u64> {
     start_str.trim().parse::<u64>().ok()
 }
 
+fn apply_optional_referer(
+    req: reqwest::RequestBuilder,
+    referer: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(r) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        req.header(REFERER, r)
+    } else {
+        req
+    }
+}
+
 async fn fetch_and_cache_upstream_head(
     audio_url: &str,
     ua: &str,
+    referer: Option<&str>,
     head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
 ) -> Option<UpstreamHeadCache> {
     if let Some(existing) = head_cache.read().await.clone() {
@@ -1142,12 +1435,15 @@ async fn fetch_and_cache_upstream_head(
     let range_req = format!("bytes=0-{}", PROXY_HEAD_CACHE_BYTES - 1);
     let resp = tokio::time::timeout(
         Duration::from_secs(8),
-        stream_client()
-            .get(audio_url)
-            .header(USER_AGENT, ua)
-            .header(ACCEPT_ENCODING, "identity")
-            .header(RANGE, &range_req)
-            .send(),
+        apply_optional_referer(
+            stream_client()
+                .get(audio_url)
+                .header(USER_AGENT, ua)
+                .header(ACCEPT_ENCODING, "identity")
+                .header(RANGE, &range_req),
+            referer,
+        )
+        .send(),
     )
     .await
     .ok()?
@@ -1226,12 +1522,15 @@ async fn fetch_and_cache_upstream_head(
             let r_hdr = format!("bytes={}-{}", prefix.len(), want - 1);
             let Ok(Ok(r2)) = tokio::time::timeout(
                 Duration::from_secs(6),
-                stream_client()
-                    .get(audio_url)
-                    .header(USER_AGENT, ua)
-                    .header(ACCEPT_ENCODING, "identity")
-                    .header(RANGE, &r_hdr)
-                    .send(),
+                apply_optional_referer(
+                    stream_client()
+                        .get(audio_url)
+                        .header(USER_AGENT, ua)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .header(RANGE, &r_hdr),
+                    referer,
+                )
+                .send(),
             )
             .await
             else {
@@ -1282,6 +1581,7 @@ async fn stream_upstream_to_socket(
     mut socket: TcpStream,
     audio_url: &str,
     ua: &str,
+    referer: Option<&str>,
     head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
     range_hdr: Option<String>,
     head_only: bool,
@@ -1296,7 +1596,7 @@ async fn stream_upstream_to_socket(
                 if existing.is_some() {
                     existing
                 } else {
-                    fetch_and_cache_upstream_head(audio_url, ua, head_cache).await
+                    fetch_and_cache_upstream_head(audio_url, ua, referer, head_cache).await
                 }
             };
             if let Some(hc) = cached_opt {
@@ -1361,12 +1661,15 @@ async fn stream_upstream_to_socket(
                 let mut reconnect_attempts = 0u8;
                 while offset < total {
                     let tail_range = format!("bytes={offset}-{}", total - 1);
-                    let tail_req = stream_client()
-                        .get(audio_url)
-                        .header(USER_AGENT, ua)
-                        .header(ACCEPT_ENCODING, "identity")
-                        .header(RANGE, &tail_range)
-                        .send();
+                    let tail_req = apply_optional_referer(
+                        stream_client()
+                            .get(audio_url)
+                            .header(USER_AGENT, ua)
+                            .header(ACCEPT_ENCODING, "identity")
+                            .header(RANGE, &tail_range),
+                        referer,
+                    )
+                    .send();
                     let mut resp = match tokio::time::timeout(Duration::from_secs(12), tail_req).await {
                         Ok(Ok(r)) => r,
                         _ => {
@@ -1386,12 +1689,15 @@ async fn stream_upstream_to_socket(
                             format!("bytes={offset}-{}", (offset + 1_048_575).min(total - 1));
                         match tokio::time::timeout(
                             Duration::from_secs(12),
-                            stream_client()
-                                .get(audio_url)
-                                .header(USER_AGENT, ua)
-                                .header(ACCEPT_ENCODING, "identity")
-                                .header(RANGE, &bounded)
-                                .send(),
+                            apply_optional_referer(
+                                stream_client()
+                                    .get(audio_url)
+                                    .header(USER_AGENT, ua)
+                                    .header(ACCEPT_ENCODING, "identity")
+                                    .header(RANGE, &bounded),
+                                referer,
+                            )
+                            .send(),
                         )
                         .await
                         {
@@ -1502,6 +1808,7 @@ async fn stream_upstream_to_socket(
                 .header(USER_AGENT, ua)
                 .header(ACCEPT_ENCODING, "identity")
         };
+        req = apply_optional_referer(req, referer);
         if let Some(ref r) = range_opt {
             req = req.header(RANGE, r);
         }
@@ -1935,12 +2242,15 @@ async fn stream_upstream_to_socket(
             tokio::time::sleep(Duration::from_millis(150)).await;
             let Ok(Ok(r2)) = tokio::time::timeout(
                 Duration::from_secs(12),
-                stream_client()
-                    .get(audio_url)
-                    .header(USER_AGENT, ua)
-                    .header(ACCEPT_ENCODING, "identity")
-                    .header(RANGE, &reconnect_range)
-                    .send(),
+                apply_optional_referer(
+                    stream_client()
+                        .get(audio_url)
+                        .header(USER_AGENT, ua)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .header(RANGE, &reconnect_range),
+                    referer,
+                )
+                .send(),
             )
             .await
             else {
@@ -4369,6 +4679,69 @@ pub fn get_cache_stats(limit_mb: u64) -> AudioCacheStats {
     }
 }
 
+fn pinned_tracks_path() -> PathBuf {
+    audio_cache_dir().join("pinned_tracks.json")
+}
+
+fn pinned_stems_mem() -> &'static std::sync::RwLock<Option<HashSet<String>>> {
+    static PINNED: OnceLock<std::sync::RwLock<Option<HashSet<String>>>> = OnceLock::new();
+    PINNED.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn load_pinned_stems() -> HashSet<String> {
+    if let Ok(guard) = pinned_stems_mem().read() {
+        if let Some(ref set) = *guard {
+            return set.clone();
+        }
+    }
+    let set = std::fs::read_to_string(pinned_tracks_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashSet<String>>(&raw).ok())
+        .unwrap_or_default();
+    if let Ok(mut guard) = pinned_stems_mem().write() {
+        *guard = Some(set.clone());
+    }
+    set
+}
+
+fn save_pinned_stems(set: &HashSet<String>) {
+    if let Ok(mut guard) = pinned_stems_mem().write() {
+        *guard = Some(set.clone());
+    }
+    let dir = audio_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string_pretty(set) {
+        let _ = std::fs::write(pinned_tracks_path(), json);
+    }
+}
+
+/// Помечает скачанный вручную трек как защищённый от автоматической LRU-очистки.
+pub fn mark_track_pinned(track_id: &str) {
+    let clean = track_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let stem = cached_audio_stem(clean);
+    let mut set = load_pinned_stems();
+    if set.insert(stem) {
+        save_pinned_stems(&set);
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_track_pinned(track_id: &str) -> bool {
+    let clean = track_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let stem = cached_audio_stem(clean);
+    load_pinned_stems().contains(&stem)
+}
+
+pub fn pinned_track_count() -> usize {
+    load_pinned_stems().len()
+}
+
 pub fn clear_audio_cache() -> Result<(), String> {
     let dir = audio_cache_dir();
     if !dir.exists() {
@@ -4390,6 +4763,7 @@ pub fn clear_audio_cache() -> Result<(), String> {
             }
         }
     }
+    save_pinned_stems(&HashSet::new());
     if let Ok(mut map) = proxy_stream_map().try_write() {
         map.retain(|_, v| !matches!(v, ProxyStreamTarget::LocalFile { .. }));
     }
@@ -4405,32 +4779,41 @@ pub fn enforce_cache_lru(limit_mb: u64) {
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return;
     };
-    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-    let mut total_bytes = 0u64;
+    let pinned = load_pinned_stems();
+    let mut evictable: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_evictable_bytes = 0u64;
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("m4a") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        // Скачанные вручную треки (pinned) защищены от автоматической LRU-очистки кэша!
+        if pinned.contains(stem) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 let len = meta.len();
                 let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                total_bytes = total_bytes.saturating_add(len);
-                entries.push((path, len, mtime));
+                total_evictable_bytes = total_evictable_bytes.saturating_add(len);
+                evictable.push((path, len, mtime));
             }
         }
     }
-    if total_bytes <= limit_bytes {
+    if total_evictable_bytes <= limit_bytes {
         return;
     }
-    entries.sort_by_key(|(_, _, mtime)| *mtime);
-    for (path, len, _) in entries {
-        if total_bytes <= limit_bytes {
+    evictable.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in evictable {
+        if total_evictable_bytes <= limit_bytes {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
+            total_evictable_bytes = total_evictable_bytes.saturating_sub(len);
         }
     }
 }
@@ -4639,46 +5022,50 @@ pub async fn download_track_to_cache(
     if clean_id.is_empty() {
         return Err("Пустой идентификатор трека для кэширования".to_string());
     }
-    let path = cached_audio_path(clean_id);
-    if is_track_cached(clean_id) {
-        touch_file_mtime(&path);
-        return Ok(path);
+    let stem = cached_audio_stem(clean_id);
+    if let Some(existing) = existing_cached_audio_path(clean_id) {
+        touch_file_mtime(&existing);
+        mark_track_pinned(clean_id);
+        return Ok(existing);
     }
 
-    let safe_id = sanitize_cache_id(clean_id);
     let mut acquired = false;
     for _ in 0..100 {
         let inserted = cache_inflight()
             .lock()
-            .map(|mut set| set.insert(safe_id.clone()))
+            .map(|mut set| set.insert(stem.clone()))
             .unwrap_or(false);
         if inserted {
             acquired = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
-        if is_track_cached(clean_id) {
-            touch_file_mtime(&path);
-            return Ok(path);
+        if let Some(existing) = existing_cached_audio_path(clean_id) {
+            touch_file_mtime(&existing);
+            mark_track_pinned(clean_id);
+            return Ok(existing);
         }
     }
     if !acquired {
         return Err("Трек уже скачивается, попробуй через пару секунд".to_string());
     }
-    let _guard = CacheInflightGuard(safe_id.clone());
+    let _guard = CacheInflightGuard(stem.clone());
 
-    if is_track_cached(clean_id) {
-        touch_file_mtime(&path);
-        return Ok(path);
+    if let Some(existing) = existing_cached_audio_path(clean_id) {
+        touch_file_mtime(&existing);
+        mark_track_pinned(clean_id);
+        return Ok(existing);
     }
 
     let sourced = resolve_audio_url(clean_id, artist, title, duration_ms).await?;
-    if is_track_cached(clean_id) {
-        touch_file_mtime(&path);
-        return Ok(path);
+    if let Some(existing) = existing_cached_audio_path(clean_id) {
+        touch_file_mtime(&existing);
+        mark_track_pinned(clean_id);
+        return Ok(existing);
     }
 
-    let saved = download_url_to_cache_file(&safe_id, &sourced.stream_url).await?;
+    let saved = download_url_to_cache_file(&stem, &sourced.stream_url).await?;
+    mark_track_pinned(clean_id);
     if limit_mb > 0 {
         enforce_cache_lru(limit_mb);
     }
@@ -4693,16 +5080,16 @@ pub fn spawn_background_cache(track_id: String, stream_url: String, limit_mb: u6
     if is_track_cached(clean_id) {
         return;
     }
-    let safe_id = sanitize_cache_id(clean_id);
+    let stem = cached_audio_stem(clean_id);
     {
         let Ok(mut set) = cache_inflight().lock() else {
             return;
         };
-        if !set.insert(safe_id.clone()) {
+        if !set.insert(stem.clone()) {
             return;
         }
     }
-    let guard = CacheInflightGuard(safe_id.clone());
+    let guard = CacheInflightGuard(stem.clone());
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         drop(guard);
         return;
@@ -4712,14 +5099,14 @@ pub fn spawn_background_cache(track_id: String, stream_url: String, limit_mb: u6
         if is_track_cached(&track_id) {
             return;
         }
-        match download_url_to_cache_file(&safe_id, &stream_url).await {
+        match download_url_to_cache_file(&stem, &stream_url).await {
             Ok(path) => {
                 let kb = std::fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0);
-                eprintln!("[AUDIO][cache] cached {safe_id} ({kb} KB)");
+                eprintln!("[AUDIO][cache] cached {stem} ({kb} KB)");
                 enforce_cache_lru(limit_mb);
             }
             Err(e) => {
-                eprintln!("[AUDIO][cache] background cache failed for {safe_id}: {e}");
+                eprintln!("[AUDIO][cache] background cache failed for {stem}: {e}");
             }
         }
     });

@@ -1,5 +1,8 @@
 use crate::ui::icons::*;
-use crate::ui::{accent_color_for, extract_library_artists, thumb_cover_url, AppState, Page, RepeatMode};
+use crate::ui::{
+    accent_color_for, extract_library_artists, thumb_cover_url, AppState, Page, RepeatMode,
+    SleepTimerMode,
+};
 use dioxus::prelude::*;
 
 /// Экран «Моя медиатека» для мобильной версии (< 900px)
@@ -122,18 +125,27 @@ pub fn MobileChrome() -> Element {
     let mut show_np = state.show_mobile_now_playing;
     let mut show_profile_menu = state.show_profile_menu;
     let mut show_login_modal = state.show_login_modal;
-    let mut autoplay_wave = state.autoplay_wave;
+    let mut show_mob_sleep = use_signal(|| false);
 
     let cur_page = state.current_page();
     let can_back = state.can_go_back()
-        && !matches!(cur_page, Page::Home | Page::Search | Page::Library | Page::Lyrics);
+        && !matches!(cur_page, Page::Home | Page::Search | Page::Library | Page::Cinema | Page::Lyrics);
     let cur_track = state.current_track.read().clone();
     let is_playing = *state.is_playing.read();
     let is_loading_track = *state.is_loading_track.read();
     let shuffle_on = *state.shuffle_enabled.read();
     let repeat_mode = *state.repeat_mode.read();
     let repeat_on = repeat_mode != RepeatMode::Off;
-    let wave_on = *autoplay_wave.read();
+    let wave_on = *state.autoplay_wave.read();
+    let sleep_mode = *state.sleep_timer.read();
+    let sleep_rem = *state.sleep_remaining_secs.read();
+    let sleep_active = sleep_mode != SleepTimerMode::Off;
+    let sleep_label = match sleep_mode {
+        SleepTimerMode::Off => "Таймер сна".to_string(),
+        SleepTimerMode::UntilUnix(_) => format!("{:02}:{:02}", sleep_rem / 60, sleep_rem % 60),
+        SleepTimerMode::EndOfTrack => "До конца трека".to_string(),
+    };
+    let mob_sleep_open = *show_mob_sleep.read();
     let source_badge = state.current_audio_badge.read().clone();
     let np_open = *show_np.read();
     let profile_open = *show_profile_menu.read();
@@ -327,7 +339,16 @@ pub fn MobileChrome() -> Element {
                     state.navigate(Page::Library);
                 },
                 LibraryIcon { size: 22, filled: cur_page == Page::Library || cur_page == Page::Playlist }
-                span { "Моя медиатека" }
+                span { "Медиатека" }
+            }
+            button {
+                class: if cur_page == Page::Cinema { "nav-item active" } else { "nav-item" },
+                onclick: move |_| {
+                    crate::media_controls::trigger_haptic(0);
+                    state.navigate(Page::Cinema);
+                },
+                CinemaIcon { size: 22 }
+                span { "Кино" }
             }
         }
 
@@ -482,18 +503,24 @@ pub fn MobileChrome() -> Element {
                                 }
                             }
 
-                            // Удобные доп. действия (Волна + Источник)
-                            div { style: "display:flex;align-items:center;justify-content:center;gap:10px;max-width:360px;width:100%;margin:-4px auto 0;flex-wrap:wrap;",
+                            // Удобные доп. действия (Радио по треку + Таймер сна + Источник)
+                            div { style: "display:flex;align-items:center;justify-content:center;gap:8px;max-width:360px;width:100%;margin:-4px auto 0;flex-wrap:wrap;",
                                 button {
                                     class: if wave_on { "action-pill-btn on" } else { "action-pill-btn" },
                                     style: "min-height:36px;",
-                                    onclick: move |_| {
-                                        let cur = *autoplay_wave.read();
-                                        autoplay_wave.set(!cur);
-                                        state.persist_config();
-                                    },
+                                    onclick: move |_| state.set_autoplay_wave(!wave_on),
                                     WaveIcon { size: 15 }
-                                    span { "Моя волна" }
+                                    span { "Autoplay" }
+                                }
+                                button {
+                                    class: if sleep_active { "action-pill-btn on" } else { "action-pill-btn" },
+                                    style: "min-height:36px;",
+                                    onclick: move |_| {
+                                        let cur = *show_mob_sleep.read();
+                                        show_mob_sleep.set(!cur);
+                                    },
+                                    SleepTimerIcon { size: 15 }
+                                    span { "{sleep_label}" }
                                 }
                                 button {
                                     class: "action-pill-btn",
@@ -506,6 +533,40 @@ pub fn MobileChrome() -> Element {
                                         } else {
                                             "Источник"
                                         }
+                                    }
+                                }
+                            }
+
+                            if mob_sleep_open {
+                                div {
+                                    style: "display:flex;flex-wrap:wrap;justify-content:center;gap:6px;max-width:360px;width:100%;margin:4px auto 0;padding:10px;border-radius:12px;background:rgba(0,0,0,0.34);border:1px solid rgba(255,255,255,0.12);",
+                                    for mins in [15u64, 30, 60] {
+                                        button {
+                                            key: "mob-sleep-{mins}",
+                                            class: "pill",
+                                            onclick: move |_| {
+                                                state.set_sleep_timer_minutes(mins);
+                                                show_mob_sleep.set(false);
+                                            },
+                                            "{mins} мин"
+                                        }
+                                    }
+                                    button {
+                                        class: if sleep_mode == SleepTimerMode::EndOfTrack { "pill active" } else { "pill" },
+                                        onclick: move |_| {
+                                            state.set_sleep_timer_end_of_track();
+                                            show_mob_sleep.set(false);
+                                        },
+                                        "До конца трека"
+                                    }
+                                    button {
+                                        class: "pill",
+                                        style: if sleep_active { "color:var(--text-negative);" } else { "" },
+                                        onclick: move |_| {
+                                            state.cancel_sleep_timer();
+                                            show_mob_sleep.set(false);
+                                        },
+                                        "Выкл"
                                     }
                                 }
                             }
