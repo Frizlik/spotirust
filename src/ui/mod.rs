@@ -473,13 +473,32 @@ impl AppState {
         let new_pos = hist.len().saturating_sub(1);
         hist_sig.set(hist);
         pos_sig.set(new_pos);
+        Self::notify_js_active_tab(next);
+    }
+
+    fn notify_js_active_tab(page: Page) {
+        let name = match page {
+            Page::Home => "Home",
+            Page::Search => "Search",
+            Page::Library => "Library",
+            Page::Playlist => "Playlist",
+            Page::Artist => "Artist",
+            Page::Album => "Album",
+            Page::Lyrics => "Lyrics",
+            Page::Settings => "Settings",
+            Page::Stats => "Stats",
+        };
+        let _ = document::eval(&format!("window.__spDeck?.setActiveTab('{name}')"));
     }
 
     pub fn go_back(&self) {
         let mut pos_sig = self.nav_pos;
         let pos = *pos_sig.read();
         if pos > 0 {
-            pos_sig.set(pos - 1);
+            let next_pos = pos - 1;
+            pos_sig.set(next_pos);
+            let page = self.nav_history.read().get(next_pos).copied().unwrap_or(Page::Home);
+            Self::notify_js_active_tab(page);
         }
     }
 
@@ -488,7 +507,10 @@ impl AppState {
         let pos = *pos_sig.read();
         let len = self.nav_history.read().len();
         if pos + 1 < len {
-            pos_sig.set(pos + 1);
+            let next_pos = pos + 1;
+            pos_sig.set(next_pos);
+            let page = self.nav_history.read().get(next_pos).copied().unwrap_or(Page::Home);
+            Self::notify_js_active_tab(page);
         }
     }
 
@@ -4385,11 +4407,55 @@ impl AppState {
     }
 
     pub fn reload_current_clip(&self) {
+        let track_opt = self.current_track.read().clone();
         let mut current_clip = self.current_clip;
         let mut clip_loading = self.clip_loading;
         current_clip.set(None);
         clip_loading.set(false);
-        self.load_current_clip();
+        let state = *self;
+        if let Some(tr) = track_opt {
+            spawn_forever(async move {
+                audio_source::invalidate_clip_cache(&tr.id, &tr.artist, &tr.title).await;
+                state.load_current_clip();
+            });
+        } else {
+            self.load_current_clip();
+        }
+    }
+
+    /// Авто-фолбэк: 1 автоматический повтор загрузки прямого MP4 с запасного источника
+    /// (Piped / Invidious / альтернативные InnerTube-клиенты), если первый MP4 не завёлся.
+    pub fn retry_clip_mp4_fallback(&self, video_id: String) {
+        let vid = video_id.trim().to_string();
+        if vid.is_empty() {
+            return;
+        }
+        let mut current_clip = self.current_clip;
+        let mut clip_loading = self.clip_loading;
+        let play_gen = self.play_gen;
+        let gen = *play_gen.read();
+        clip_loading.set(true);
+
+        spawn_forever(async move {
+            let backup_url = tokio::time::timeout(
+                std::time::Duration::from_secs(7),
+                audio_source::resolve_music_video_fallback_mp4(&vid),
+            )
+            .await
+            .ok()
+            .flatten();
+
+            if *play_gen.read() == gen {
+                let mut cur = current_clip.read().clone();
+                if let Some(ref mut info) = cur {
+                    if info.video_id == vid {
+                        info.stream_url = backup_url;
+                    }
+                }
+                current_clip.set(cur);
+                clip_loading.set(false);
+            }
+        });
     }
 
     pub fn open_clip_view(&self) {

@@ -283,6 +283,8 @@ static UIImage *gNowPlayingArtworkImage = nil;
 static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
 static BOOL gAudioSessionActivatedOnce = NO;
+static double gNowPlayingUpdatedAt = 0.0;
+static __weak WKWebView *gMainWebView = nil;
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 
@@ -397,21 +399,42 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
 
 static void spotirust_ios_apply_now_playing_main(void) {
     spotirust_media_init_globals();
-    NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    // Никогда не перезаписываем nowPlayingInfo пустым словарём — обновляем существующий!
+    NSMutableDictionary<NSString *, id> *info = [NSMutableDictionary dictionaryWithDictionary:(center.nowPlayingInfo ?: @{})];
+    [info addEntriesFromDictionary:gNowPlayingInfo];
+    NSString *title = info[MPMediaItemPropertyTitle];
     if (!title || title.length == 0) {
         return;
     }
-    gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
-    gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
-    if (!gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate]) {
-        gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
-    }
-    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
-    center.nowPlayingInfo = [gNowPlayingInfo copy];
-    if (@available(iOS 13.0, *)) {
-        NSNumber *rateNum = gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate];
-        BOOL playingNow = (rateNum != nil && rateNum.doubleValue > 0.01);
-        center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    info[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
+    info[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
+    info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+
+    NSNumber *rateNum = info[MPNowPlayingInfoPropertyPlaybackRate];
+    if (rateNum != nil) {
+        BOOL playingNow = (rateNum.doubleValue > 0.01);
+        info[MPNowPlayingInfoPropertyPlaybackRate] = playingNow ? @(1.0) : @(0.0);
+        if (playingNow && gNowPlayingUpdatedAt > 0.0) {
+            NSNumber *elNum = gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+            if (elNum != nil) {
+                double dt = CFAbsoluteTimeGetCurrent() - gNowPlayingUpdatedAt;
+                if (dt > 0.0 && dt < 5.0) {
+                    double adjusted = elNum.doubleValue + dt;
+                    NSNumber *durNum = info[MPMediaItemPropertyPlaybackDuration];
+                    if (durNum != nil && durNum.doubleValue > 0.0 && adjusted > durNum.doubleValue) {
+                        adjusted = durNum.doubleValue;
+                    }
+                    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(adjusted);
+                }
+            }
+        }
+        center.nowPlayingInfo = [info copy];
+        if (@available(iOS 13.0, *)) {
+            center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+        }
+    } else {
+        center.nowPlayingInfo = [info copy];
     }
 }
 
@@ -500,6 +523,7 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
 
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
+        gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = is_playing ? @(1.0) : @(0.0);
         if (isfinite(duration_sec) && duration_sec > 0.0) {
@@ -515,10 +539,16 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(550 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
+            if (is_playing) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    spotirust_ios_apply_now_playing_main();
+                    spotirust_ios_enforce_remote_commands_main(NO);
+                });
+            }
         }
     });
 }
@@ -550,6 +580,7 @@ void spotirust_ios_media_set_stopped(void) {
         [gNowPlayingInfo removeAllObjects];
         gNowPlayingCoverURL = nil;
         gNowPlayingArtworkImage = nil;
+        gNowPlayingUpdatedAt = 0.0;
         MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
         center.nowPlayingInfo = nil;
         if (@available(iOS 13.0, *)) {
@@ -580,13 +611,15 @@ static void spotirust_activate_playback_session(BOOL forceReactivate) {
     // Check ONLY actual category mismatch or the MixWithOthers bit (NOT != 0, because iOS sets
     // harmless bits like AllowAirPlay / AllowBluetoothA2DP which must not trigger reconfiguration mid-track!).
     BOOL hasMixWithOthers = (session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) != 0;
-    BOOL needsFix = ![session.category isEqualToString:AVAudioSessionCategoryPlayback]
+    BOOL needsCategoryFix = ![session.category isEqualToString:AVAudioSessionCategoryPlayback]
         || hasMixWithOthers;
-    if (forceReactivate || !gAudioSessionActivatedOnce || needsFix) {
+    if (!gAudioSessionActivatedOnce || needsCategoryFix) {
         [session setCategory:AVAudioSessionCategoryPlayback
                         mode:AVAudioSessionModeDefault
                      options:0
                        error:&err];
+    }
+    if (forceReactivate || !gAudioSessionActivatedOnce || needsCategoryFix) {
         [session setActive:YES error:&err];
         gAudioSessionActivatedOnce = YES;
     }
@@ -648,9 +681,18 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
-                            if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+                            if (!typeVal) return;
+                            AVAudioSessionInterruptionType itype = (AVAudioSessionInterruptionType)typeVal.unsignedIntegerValue;
+                            if (itype == AVAudioSessionInterruptionTypeBegan) {
+                                // Реальное системное прерывание (звонок, Siri, другое аудио-приложение)
+                                spotirust_enqueue_media_event(@"pause");
+                            } else if (itype == AVAudioSessionInterruptionTypeEnded) {
                                 spotirust_activate_playback_session(YES);
                                 spotirust_ios_apply_now_playing_main();
+                                NSNumber *optVal = note.userInfo[AVAudioSessionInterruptionOptionKey];
+                                if (optVal && (optVal.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume) != 0) {
+                                    spotirust_enqueue_media_event(@"play");
+                                }
                             }
                         }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -658,9 +700,19 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
+                            // НЕ вызываем AVAudioSession.setCategory на didBecomeActive — повторный setCategory
+                            // прерывает играющий <audio> в WKWebView!
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
                             spotirust_ios_enforce_remote_commands_main(NO);
+                            NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+                            if (title && title.length > 0) {
+                                spotirust_ios_apply_now_playing_main();
+                            }
+                            WKWebView *wv = gMainWebView;
+                            if (wv) {
+                                [wv evaluateJavaScript:@"window.__spDeck?.onAppDidBecomeActive?.()" completionHandler:nil];
+                            }
                         }];
             // Refresh MPNowPlayingInfoCenter on background transition so Dynamic Island shows artwork + wave
             // WITHOUT re-configuring AVAudioSession (which would pause active WKWebView audio).
@@ -687,7 +739,11 @@ void spotirust_ios_configure_audio(void) {
                             object:[AVAudioSession sharedInstance]
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
-                            (void)note;
+                            NSNumber *reasonVal = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+                            if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+                                // Наушники отключены — штатно ставим воспроизведение на паузу
+                                spotirust_enqueue_media_event(@"pause");
+                            }
                             spotirust_ios_enforce_remote_commands_main(NO);
                             spotirust_ios_apply_now_playing_main();
                         }];
@@ -705,6 +761,9 @@ void spotirust_ios_configure_audio(void) {
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {
+        if (cfg.websiteDataStore.isPersistent) {
+            gMainWebView = self;
+        }
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
         self.scrollView.alwaysBounceHorizontal = NO;

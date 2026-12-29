@@ -880,6 +880,37 @@ async fn handle_proxy_http(mut socket: TcpStream) {
     }
     let head_only = method.eq_ignore_ascii_case("HEAD");
 
+    // Локальный HTML-эндпоинт для резервного YouTube iframe (даёт валидный HTTP Referer
+    // вместо схемы dioxus://, устраняя «Ошибку 153» в WKWebView на iOS).
+    if let Some(eq) = path.strip_prefix("/yt-embed?") {
+        let vid = eq
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("v="))
+            .and_then(|v| urlencoding::decode(v).ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+        let valid_vid = (6..=20).contains(&vid.len())
+            && vid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_vid {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no\"><meta name=\"referrer\" content=\"strict-origin-when-cross-origin\"><style>html,body,iframe{{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden;}}</style></head><body><iframe src=\"https://www.youtube.com/embed/{vid}?playsinline=1&amp;rel=0&amp;autoplay=1&amp;mute=1&amp;origin=https://www.youtube.com\" referrerpolicy=\"strict-origin-when-cross-origin\" allow=\"autoplay; encrypted-media; picture-in-picture; fullscreen\" allowfullscreen></iframe></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            if head_only { "" } else { html.as_str() }
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        return;
+    }
+
     let Some(query) = path
         .strip_prefix("/stream?")
         .or_else(|| path.strip_prefix("/stream.m3u8?"))
@@ -1016,6 +1047,19 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
         {
             return "application/vnd.apple.mpegurl".to_string();
         }
+        if base == "video/mp4" || base == "video/m4v" {
+            return "video/mp4".to_string();
+        }
+        if base.starts_with("video/") {
+            #[cfg(target_os = "ios")]
+            {
+                return "video/mp4".to_string();
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                return base;
+            }
+        }
         if base == "audio/mp4" || base == "audio/m4a" || base == "audio/aac" || base == "audio/x-m4a" {
             return "audio/mp4".to_string();
         }
@@ -1032,6 +1076,15 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
     let u = url.to_ascii_lowercase();
     if u.contains(".m3u8") {
         "application/vnd.apple.mpegurl".to_string()
+    } else if u.contains("mime=video%2fmp4")
+        || u.contains("mime=video/mp4")
+        || u.contains("itag=18")
+        || u.contains("itag=22")
+        || u.contains("itag=134")
+        || u.contains("itag=135")
+        || u.contains("itag=136")
+    {
+        "video/mp4".to_string()
     } else if u.contains(".mp3")
         || u.contains("get-mp3")
         || u.contains("mpeg")
@@ -6321,12 +6374,36 @@ pub struct MusicVideoInfo {
     pub title: String,
     pub channel: String,
     pub stream_url: Option<String>,
+    pub fallback_stream_url: Option<String>,
+    pub embed_proxy_url: Option<String>,
     pub thumbnail_url: String,
 }
 
 fn clip_cache() -> &'static RwLock<HashMap<String, Option<MusicVideoInfo>>> {
     static CACHE: OnceLock<RwLock<HashMap<String, Option<MusicVideoInfo>>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub async fn invalidate_clip_cache(track_id: &str, artist: &str, title: &str) {
+    let clean_id = track_id.trim();
+    let cache_key = if !clean_id.is_empty() {
+        clean_id.to_string()
+    } else {
+        format!("{}|{}", artist.to_lowercase(), title.to_lowercase())
+    };
+    clip_cache().write().await.remove(&cache_key);
+}
+
+pub async fn build_yt_embed_proxy_url(video_id: &str) -> Option<String> {
+    let vid = video_id.trim();
+    if vid.is_empty() {
+        return None;
+    }
+    let port = ensure_proxy_server_port().await.ok()?;
+    Some(format!(
+        "http://127.0.0.1:{port}/yt-embed?v={}",
+        urlencoding::encode(vid)
+    ))
 }
 
 fn score_clip_candidate(
@@ -6826,9 +6903,35 @@ async fn resolve_video_from_innertube(
     }
     let json: serde_json::Value = resp.json().await.ok()?;
 
-    // Предпочитаем 480p (itag 135) -> 720p (itag 136) -> 360p (itag 134) H.264 video/mp4
-    let mut best_url: Option<String> = None;
-    if let Some(adaptive) = json["streamingData"]["adaptiveFormats"].as_array() {
+    // Извлекаем лучший H.264 MP4-поток:
+    // На iOS приоритет у прогрессивных H.264 MP4 (`formats`: itag 22 720p -> itag 18 360p),
+    // т.к. AVPlayer/WKWebView воспроизводит их без задержек и DASH-фрагментации,
+    // с фолбэком на adaptiveFormats H.264 (`avc1`: 136/135/134).
+    let pick_progressive_mp4 = |json: &serde_json::Value| -> Option<String> {
+        let formats = json["streamingData"]["formats"].as_array()?;
+        for pref_itag in [22u64, 18u64] {
+            if let Some(u) = formats.iter().find_map(|f| {
+                let itag = f["itag"].as_u64().unwrap_or(0);
+                if itag == pref_itag {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            }) {
+                return Some(u);
+            }
+        }
+        formats.iter().find_map(|f| {
+            let mime = f["mimeType"].as_str().unwrap_or_default().to_lowercase();
+            if mime.starts_with("video/mp4") {
+                f["url"].as_str().map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+    };
+    let pick_adaptive_h264_mp4 = |json: &serde_json::Value| -> Option<String> {
+        let adaptive = json["streamingData"]["adaptiveFormats"].as_array()?;
         for pref_itag in [135u64, 136u64, 134u64] {
             if let Some(u) = adaptive.iter().find_map(|f| {
                 let itag = f["itag"].as_u64().unwrap_or(0);
@@ -6839,33 +6942,24 @@ async fn resolve_video_from_innertube(
                     None
                 }
             }) {
-                best_url = Some(u);
-                break;
+                return Some(u);
             }
         }
-        if best_url.is_none() {
-            best_url = adaptive.iter().find_map(|f| {
-                let mime = f["mimeType"].as_str().unwrap_or_default().to_lowercase();
-                if mime.starts_with("video/mp4") && mime.contains("avc1") {
-                    f["url"].as_str().map(ToString::to_string)
-                } else {
-                    None
-                }
-            });
-        }
-    }
-    if best_url.is_none() {
-        if let Some(formats) = json["streamingData"]["formats"].as_array() {
-            best_url = formats.iter().find_map(|f| {
-                let itag = f["itag"].as_u64().unwrap_or(0);
-                if itag == 18 {
-                    f["url"].as_str().map(ToString::to_string)
-                } else {
-                    None
-                }
-            });
-        }
-    }
+        adaptive.iter().find_map(|f| {
+            let mime = f["mimeType"].as_str().unwrap_or_default().to_lowercase();
+            if mime.starts_with("video/mp4") && mime.contains("avc1") {
+                f["url"].as_str().map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+    };
+
+    let best_url = if cfg!(target_os = "ios") {
+        pick_progressive_mp4(&json).or_else(|| pick_adaptive_h264_mp4(&json))
+    } else {
+        pick_adaptive_h264_mp4(&json).or_else(|| pick_progressive_mp4(&json))
+    };
     let video_url = best_url?;
     if preflight_media_url(&video_url, ua, true).await.is_ok() {
         Some((video_url, ua.to_string()))
@@ -6885,15 +6979,38 @@ async fn resolve_video_from_piped(base: &str, vid: &str) -> Option<(String, Stri
     }
     let json: serde_json::Value = resp.json().await.ok()?;
     let streams = json["videoStreams"].as_array()?;
-    let best = streams
-        .iter()
-        .filter(|s| {
-            let mime = s["mimeType"].as_str().unwrap_or_default().to_ascii_lowercase();
-            let h = s["height"].as_u64().unwrap_or(0);
-            let u = s["url"].as_str().unwrap_or_default();
-            !u.is_empty() && mime.contains("video/mp4") && h > 0 && h <= 720
-        })
-        .max_by_key(|s| s["height"].as_u64().unwrap_or(0))?;
+    let is_h264_mp4 = |s: &serde_json::Value| -> bool {
+        let mime = s["mimeType"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let codec = s["codec"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let h = s["height"].as_u64().unwrap_or(0);
+        let u = s["url"].as_str().unwrap_or_default();
+        if u.is_empty() || !mime.contains("video/mp4") || h == 0 || h > 720 {
+            return false;
+        }
+        if cfg!(target_os = "ios") {
+            !codec.contains("av01") && !codec.contains("vp9") && !codec.contains("vp09")
+        } else {
+            true
+        }
+    };
+    let best = if cfg!(target_os = "ios") {
+        // На iOS сначала ищем прогрессивный (videoOnly == false) MP4 H.264 (360p/720p)
+        streams
+            .iter()
+            .filter(|s| is_h264_mp4(s) && !s["videoOnly"].as_bool().unwrap_or(true))
+            .max_by_key(|s| s["height"].as_u64().unwrap_or(0))
+            .or_else(|| {
+                streams
+                    .iter()
+                    .filter(|s| is_h264_mp4(s))
+                    .max_by_key(|s| s["height"].as_u64().unwrap_or(0))
+            })?
+    } else {
+        streams
+            .iter()
+            .filter(|s| is_h264_mp4(s))
+            .max_by_key(|s| s["height"].as_u64().unwrap_or(0))?
+    };
     let video_url = best["url"].as_str()?.to_string();
     if preflight_media_url(&video_url, WEB_UA, true).await.is_ok() {
         Some((video_url, WEB_UA.to_string()))
@@ -6912,7 +7029,12 @@ async fn resolve_video_from_invidious(base: &str, vid: &str) -> Option<(String, 
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
-    for key in ["adaptiveFormats", "formatStreams"] {
+    let keys: [&str; 2] = if cfg!(target_os = "ios") {
+        ["formatStreams", "adaptiveFormats"]
+    } else {
+        ["adaptiveFormats", "formatStreams"]
+    };
+    for key in keys {
         if let Some(arr) = json[key].as_array() {
             if let Some(u) = arr
                 .iter()
@@ -6979,8 +7101,23 @@ async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
-    let mut candidate_url: Option<String> = None;
-    if let Some(adaptive) = json["streamingData"]["adaptiveFormats"].as_array() {
+    let pick_prog = |json: &serde_json::Value| -> Option<String> {
+        let formats = json["streamingData"]["formats"].as_array()?;
+        for pref_itag in [22u64, 18u64] {
+            if let Some(u) = formats.iter().find_map(|f| {
+                if f["itag"].as_u64().unwrap_or(0) == pref_itag {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            }) {
+                return Some(u);
+            }
+        }
+        None
+    };
+    let pick_adap = |json: &serde_json::Value| -> Option<String> {
+        let adaptive = json["streamingData"]["adaptiveFormats"].as_array()?;
         for pref_itag in [135u64, 136u64, 134u64] {
             if let Some(u) = adaptive.iter().find_map(|f| {
                 let itag = f["itag"].as_u64().unwrap_or(0);
@@ -6991,22 +7128,16 @@ async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
                     None
                 }
             }) {
-                candidate_url = Some(u);
-                break;
+                return Some(u);
             }
         }
-    }
-    if candidate_url.is_none() {
-        if let Some(formats) = json["streamingData"]["formats"].as_array() {
-            candidate_url = formats.iter().find_map(|f| {
-                if f["itag"].as_u64().unwrap_or(0) == 18 {
-                    f["url"].as_str().map(ToString::to_string)
-                } else {
-                    None
-                }
-            });
-        }
-    }
+        None
+    };
+    let candidate_url = if cfg!(target_os = "ios") {
+        pick_prog(&json).or_else(|| pick_adap(&json))
+    } else {
+        pick_adap(&json).or_else(|| pick_prog(&json))
+    };
     let u = candidate_url?;
     if preflight_media_url(&u, VISIONOS_UA, true).await.is_ok() {
         Some((u, VISIONOS_UA.to_string()))
@@ -7015,9 +7146,82 @@ async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
     }
 }
 
+/// Запасной резолвер прямого MP4 для `video_id` через публичные Piped / Invidious API
+/// + альтернативные клиенты InnerTube (ANDROID_VR / IOS / TVHTML5) — используется при авто-фолбэке на iOS.
+pub async fn resolve_music_video_fallback_mp4(vid: &str) -> Option<String> {
+    let clean = vid.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut set = JoinSet::new();
+    for &p in PIPED_INSTANCES.iter().take(4) {
+        let v = clean.to_string();
+        set.spawn(async move { resolve_video_from_piped(p, &v).await });
+    }
+    for &inv in INVIDIOUS_INSTANCES.iter().take(4) {
+        let v = clean.to_string();
+        set.spawn(async move { resolve_video_from_invidious(inv, &v).await });
+    }
+    {
+        let v = clean.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "ANDROID_VR",
+                "1.71.26",
+                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = clean.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "IOS",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            )
+            .await
+        });
+    }
+    {
+        let v = clean.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "TVHTML5",
+                "7.20250219.12.00",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            )
+            .await
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Some((raw_url, ua))))) => {
+                set.abort_all();
+                return register_proxy_stream(raw_url, ua).await;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    None
+}
+
 async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
     // На iOS/Android никакого yt-dlp нет — используем чистый Rust HTTP:
-    // VISIONOS -> параллельно InnerTube (IOS / ANDROID_VR / TVHTML5 / ANDROID) + Piped + Invidious.
+    // на iOS сначала параллельно гоняем ANDROID_VR / IOS / TVHTML5 / VISIONOS + Piped + Invidious
+    // за прямым прогрессивным H.264 MP4 (itag 22/18 -> adaptive H.264).
+    #[cfg(not(target_os = "ios"))]
     if let Some(found) = resolve_video_from_visionos(vid).await {
         return Some(found);
     }
@@ -7033,6 +7237,11 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
     }
 
     let mut set = JoinSet::new();
+    #[cfg(target_os = "ios")]
+    {
+        let v = vid.to_string();
+        set.spawn(async move { resolve_video_from_visionos(&v).await });
+    }
     {
         let v = vid.to_string();
         set.spawn(async move {
@@ -7081,16 +7290,16 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
             .await
         });
     }
-    for &p in PIPED_INSTANCES.iter().take(2) {
+    for &p in PIPED_INSTANCES.iter().take(3) {
         let v = vid.to_string();
         set.spawn(async move { resolve_video_from_piped(p, &v).await });
     }
-    for &inv in INVIDIOUS_INSTANCES.iter().take(2) {
+    for &inv in INVIDIOUS_INSTANCES.iter().take(3) {
         let v = vid.to_string();
         set.spawn(async move { resolve_video_from_invidious(inv, &v).await });
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, set.join_next()).await {
@@ -7220,28 +7429,35 @@ pub async fn resolve_music_video(
     for (cand, _sc) in ranked.into_iter().take(2) {
         if let Some((raw_url, ua)) = extract_yt_video_stream(&cand.id).await {
             if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                let embed_proxy_url = build_yt_embed_proxy_url(&cand.id).await;
                 result = Some(MusicVideoInfo {
                     thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", cand.id),
                     video_id: cand.id,
                     title: cand.title,
                     channel: cand.artist_or_channel,
                     stream_url: Some(proxy_url),
+                    fallback_stream_url: None,
+                    embed_proxy_url,
                 });
                 break;
             }
         }
     }
 
-    // Ключевой фикс для iOS: даже если прямой mp4-поток временно недоступен (403/LOGIN_REQUIRED),
-    // возвращаем найденный video_id для встроенного YouTube embed (`youtube-nocookie.com/embed/{id}`)!
+    // Авто-фолбэк: если первый проход не дал MP4, делаем 1 автоматический повтор через запасные
+    // Piped/Invidious + InnerTube источники, и только при полном провале отдаём резервный embed_proxy_url!
     if result.is_none() {
         if let Some(cand) = first_cand {
+            let backup_mp4 = resolve_music_video_fallback_mp4(&cand.id).await;
+            let embed_proxy_url = build_yt_embed_proxy_url(&cand.id).await;
             result = Some(MusicVideoInfo {
                 thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", cand.id),
                 video_id: cand.id,
                 title: cand.title,
                 channel: cand.artist_or_channel,
-                stream_url: None,
+                stream_url: backup_mp4,
+                fallback_stream_url: None,
+                embed_proxy_url,
             });
         }
     }
@@ -7259,8 +7475,8 @@ pub async fn resolve_music_video(
             .unwrap_or_else(|| "none".into())
     );
 
-    // Не кэшируем пустой промах навсегда (только успешные находки), чтобы кнопка «Повторить» работала!
-    if result.is_some() {
+    // Кэшируем только успешные находки с прямым MP4-потоком, чтобы «Повторить mp4» всегда пробовал снова!
+    if result.as_ref().and_then(|c| c.stream_url.as_ref()).is_some() {
         clip_cache().write().await.insert(cache_key, result.clone());
     }
     result
@@ -7565,6 +7781,45 @@ mod tests {
             normalize_audio_content_type(None, "https://rr1.googlevideo.com/videoplayback"),
             "audio/mp4"
         );
+        assert_eq!(
+            normalize_audio_content_type(
+                Some("video/mp4; codecs=\"avc1.42001E, mp4a.40.2\""),
+                "https://rr1.googlevideo.com/videoplayback?itag=18"
+            ),
+            "video/mp4"
+        );
+        assert_eq!(
+            normalize_audio_content_type(
+                Some("application/octet-stream"),
+                "https://rr1.googlevideo.com/videoplayback?itag=22"
+            ),
+            "video/mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_yt_embed_html_with_strict_origin_referrer() {
+        let embed_url = super::build_yt_embed_proxy_url("dQw4w9WgXcQ")
+            .await
+            .expect("yt embed proxy url");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&embed_url).send().await.expect("yt embed ok");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("https://www.youtube.com/embed/dQw4w9WgXcQ"));
+        assert!(body.contains("referrerpolicy=\"strict-origin-when-cross-origin\""));
+        assert!(body.contains("origin=https://www.youtube.com"));
+
+        // Invalid video_id with XSS attempt must return 400 Bad Request
+        let bad_url = embed_url.replace("dQw4w9WgXcQ", "bad%3Cscript%3E");
+        let bad_resp = client.get(&bad_url).send().await.expect("bad embed req");
+        assert_eq!(bad_resp.status().as_u16(), 400);
     }
 
     #[test]

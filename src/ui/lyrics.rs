@@ -9,6 +9,7 @@ pub fn LyricsView() -> Element {
     let mut clip_mode_bg = state.clip_mode_bg;
     let mut lyrics_fs = state.lyrics_fullscreen;
     let mut forced_embed_for_track = use_signal(|| None::<String>);
+    let mut mp4_retried_for_track = use_signal(|| None::<String>);
 
     let cur_opt = state.current_track.read().clone();
     let lyr_opt = state.current_lyrics.read().clone();
@@ -104,6 +105,7 @@ pub fn LyricsView() -> Element {
                         muted: true,
                         r#loop: true,
                         playsinline: true,
+                        "webkit-playsinline": "true",
                     }
                     div { class: "imm-bg-scrim" }
                 }
@@ -526,18 +528,25 @@ pub fn LyricsView() -> Element {
                                     let has_stream = clip.stream_url.is_some();
                                     let has_vid_id = !clip.video_id.is_empty();
                                     let forced_here = forced_embed_for_track.read().as_deref() == Some(tr.id.as_str());
+                                    let already_retried = mp4_retried_for_track.read().as_deref() == Some(tr.id.as_str());
+                                    // Если прямой MP4 найден — на iOS вообще не рендерим YouTube iframe,
+                                    // пока оба MP4-источника (основной + авто-фолбэк) не завершились ошибкой.
                                     let use_embed = !has_stream || forced_here;
                                     let tr_id_err = tr.id.clone();
                                     let tr_id_toggle = tr.id.clone();
-                                    let embed_url = format!(
-                                        "https://www.youtube-nocookie.com/embed/{}?playsinline=1&rel=0&enablejsapi=1&autoplay=1&mute=1",
-                                        clip.video_id
-                                    );
+                                    let clip_vid_err = clip.video_id.clone();
+                                    let embed_url = clip.embed_proxy_url.clone().unwrap_or_else(|| {
+                                        format!(
+                                            "https://www.youtube.com/embed/{}?playsinline=1&rel=0&autoplay=1&mute=1&origin=https://www.youtube.com",
+                                            clip.video_id
+                                        )
+                                    });
                                     rsx! {
                                         if !use_embed {
                                             if let Some(ref vid_url) = clip.stream_url {
                                                 div { class: "imm-clip-box",
                                                     video {
+                                                        key: "clip-mp4-{vid_url}",
                                                         id: "sp-clip-video",
                                                         class: "imm-clip-video sp-sync-clip-video",
                                                         src: "{vid_url}",
@@ -546,12 +555,18 @@ pub fn LyricsView() -> Element {
                                                         muted: true,
                                                         controls: true,
                                                         playsinline: true,
+                                                        "webkit-playsinline": "true",
                                                         onerror: move |_| {
-                                                            forced_embed_for_track.set(Some(tr_id_err.clone()));
+                                                            if !already_retried && !clip_vid_err.is_empty() {
+                                                                mp4_retried_for_track.set(Some(tr_id_err.clone()));
+                                                                state.retry_clip_mp4_fallback(clip_vid_err.clone());
+                                                            } else {
+                                                                forced_embed_for_track.set(Some(tr_id_err.clone()));
+                                                            }
                                                         },
                                                     }
                                                     div { class: "imm-clip-overlay-top",
-                                                        if has_vid_id {
+                                                        if has_vid_id && !cfg!(target_os = "ios") {
                                                             button {
                                                                 class: "imm-pill-btn",
                                                                 title: "Переключить на встроенный плеер YouTube",
@@ -578,7 +593,8 @@ pub fn LyricsView() -> Element {
                                                 iframe {
                                                     class: "imm-clip-iframe",
                                                     src: "{embed_url}",
-                                                    allow: "autoplay; encrypted-media; picture-in-picture",
+                                                    referrerpolicy: "strict-origin-when-cross-origin",
+                                                    allow: "autoplay; encrypted-media; picture-in-picture; fullscreen",
                                                     allowfullscreen: true,
                                                     "playsinline": "1",
                                                 }
@@ -586,7 +602,7 @@ pub fn LyricsView() -> Element {
                                                     if has_stream {
                                                         button {
                                                             class: "imm-pill-btn",
-                                                            title: "Переключить на прямой видеопоток mp4 (если YouTube Embed заблокирован)",
+                                                            title: "Переключить на прямой видеопоток mp4",
                                                             onclick: move |_| {
                                                                 forced_embed_for_track.set(None);
                                                             },
@@ -596,7 +612,11 @@ pub fn LyricsView() -> Element {
                                                         button {
                                                             class: "imm-pill-btn",
                                                             title: "Попробовать загрузить прямой mp4-поток",
-                                                            onclick: move |_| state.reload_current_clip(),
+                                                            onclick: move |_| {
+                                                                forced_embed_for_track.set(None);
+                                                                mp4_retried_for_track.set(None);
+                                                                state.reload_current_clip();
+                                                            },
                                                             span { "Повторить mp4" }
                                                         }
                                                     }
@@ -607,8 +627,12 @@ pub fn LyricsView() -> Element {
                                                 div { style: "font-size:17px;font-weight:700;", "Видеопоток клипа недоступен." }
                                                 button {
                                                     class: "white-pill-btn",
-                                                    onclick: move |_| state.reload_current_clip(),
-                                                    "Повторить"
+                                                    onclick: move |_| {
+                                                        forced_embed_for_track.set(None);
+                                                        mp4_retried_for_track.set(None);
+                                                        state.reload_current_clip();
+                                                    },
+                                                    "Повторить mp4"
                                                 }
                                             }
                                         }
