@@ -33,6 +33,8 @@ jobs:
       - run: cargo binstall dioxus-cli@0.6.3 --no-confirm
       - name: Build Windows NSIS installer
         shell: pwsh
+        env:
+          CINEMA_PROVIDERS_URL: ${{ secrets.CINEMA_PROVIDERS_URL }}
         run: |
           $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=/build -C target-feature=+crt-static"
           dx bundle --platform desktop --release --package-types nsis
@@ -214,6 +216,8 @@ jobs:
       - uses: taiki-e/install-action@cargo-binstall
       - run: cargo binstall dioxus-cli@0.6.3 --no-confirm || cargo install dioxus-cli --version 0.6.3 --locked
       - name: Build iOS ARM64 app bundle
+        env:
+          CINEMA_PROVIDERS_URL: ${{ secrets.CINEMA_PROVIDERS_URL }}
         run: |
           set -euo pipefail
           if ! dx build --platform ios --device true --arch arm64 --release --features mobile --no-default-features; then

@@ -159,6 +159,7 @@ fn App() -> Element {
     let cfg_8d = initial_cfg.audio_8d_enabled;
     let cfg_tmdb_key = initial_cfg.tmdb_api_key.clone();
     let cfg_cinema_provider = initial_cfg.cinema_provider_url.clone();
+    let cfg_cinema_providers_url = initial_cfg.cinema_providers_url.clone();
     let cfg_cinema_region = initial_cfg.cinema_region.clone();
     let cfg_tray = initial_cfg.minimize_to_tray;
     let cfg_hk_on = initial_cfg.global_hotkeys_enabled;
@@ -241,6 +242,7 @@ fn App() -> Element {
 
         tmdb_api_key: use_signal(move || cfg_tmdb_key.clone()),
         cinema_provider_url: use_signal(move || cfg_cinema_provider.clone()),
+        cinema_providers_url: use_signal(move || cfg_cinema_providers_url.clone()),
         cinema_region: use_signal(move || cfg_cinema_region.clone()),
 
         minimize_to_tray: use_signal(move || cfg_tray),
@@ -4112,6 +4114,14 @@ if (!window.__spEscFsBound) {
         discord_rpc::init(*state.discord_rpc_enabled.read());
         media_controls::init();
         desktop_tray::init_tray_and_hotkeys(state.current_hotkey_bindings());
+
+        // Фоновое обновление удалённого списка провайдеров «Кино» при старте приложения
+        {
+            let providers_url = state.cinema_providers_url.read().clone();
+            spawn(async move {
+                let _ = cinema::resolver::refresh_remote_providers(&providers_url).await;
+            });
+        }
         if *state.local_files_enabled.read() && !state.local_files_dirs.read().is_empty() {
             state.rescan_local_files();
         }

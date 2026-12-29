@@ -279,6 +279,7 @@ pub struct AppState {
     // Вкладка «Кино» (TMDB каталог Netflix + настраиваемый провайдер видеопотоков)
     pub tmdb_api_key: Signal<String>,
     pub cinema_provider_url: Signal<String>,
+    pub cinema_providers_url: Signal<String>,
     pub cinema_region: Signal<String>,
 
     // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, перевод текста, локальные файлы
@@ -641,6 +642,7 @@ impl AppState {
         cfg.local_files_dirs = self.local_files_dirs.read().clone();
         cfg.tmdb_api_key = self.tmdb_api_key.read().clone();
         cfg.cinema_provider_url = self.cinema_provider_url.read().clone();
+        cfg.cinema_providers_url = self.cinema_providers_url.read().clone();
         cfg.cinema_region = self.cinema_region.read().clone();
         auth::save_config(&cfg);
     }
@@ -1734,6 +1736,12 @@ impl AppState {
             "RU".to_string()
         };
         r.set(norm_reg);
+        self.persist_config();
+    }
+
+    pub fn set_cinema_providers_url(&self, url: String) {
+        let mut sig = self.cinema_providers_url;
+        sig.set(url.trim().to_string());
         self.persist_config();
     }
 

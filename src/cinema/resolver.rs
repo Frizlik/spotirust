@@ -18,6 +18,7 @@ use futures_util::future::join_all;
 use reqwest::header::{ACCEPT_ENCODING, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
@@ -606,18 +607,50 @@ fn build_iframe_only_stream(
     }
 }
 
-/// Разбирает строку настройки `cinema_provider_url` на список уникальных HTTP(S) URL
-/// (поддерживается несколько провайдеров/зеркал через перенос строки, `;` или `,`).
+/// Разбирает строку настройки `cinema_provider_url` на список уникальных записей
+/// (поддерживается несколько URL через перенос строки, `;` или `,`, а также опциональные
+/// префиксы `api:`, `json:`, `movie:`, `tv:`).
 pub(crate) fn parse_provider_urls(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for part in raw.split(|c| c == '\n' || c == '\r' || c == ';' || c == ',') {
-        let u = part.trim();
-        if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.to_string()) {
-            out.push(u.to_string());
+        let entry = part.trim();
+        let stripped = strip_entry_prefixes(entry).2;
+        if (stripped.starts_with("http://") || stripped.starts_with("https://"))
+            && seen.insert(entry.to_string())
+        {
+            out.push(entry.to_string());
         }
     }
     out
+}
+
+/// Разбирает опциональные префиксы записи (`movie:`, `tv:`, `api:`, `json:`) и возвращает
+/// `(media_filter, force_json_api, clean_url)`.
+fn strip_entry_prefixes(raw: &str) -> (Option<CinemaMediaType>, bool, &str) {
+    let mut rest = raw.trim();
+    let mut media_filter: Option<CinemaMediaType> = None;
+    let mut force_json = false;
+    loop {
+        if let Some(r) = rest.strip_prefix("movie:").or_else(|| rest.strip_prefix("MOVIE:")) {
+            media_filter = Some(CinemaMediaType::Movie);
+            rest = r.trim();
+        } else if let Some(r) = rest.strip_prefix("tv:").or_else(|| rest.strip_prefix("TV:")) {
+            media_filter = Some(CinemaMediaType::Tv);
+            rest = r.trim();
+        } else if let Some(r) = rest
+            .strip_prefix("json:")
+            .or_else(|| rest.strip_prefix("JSON:"))
+            .or_else(|| rest.strip_prefix("api:"))
+            .or_else(|| rest.strip_prefix("API:"))
+        {
+            force_json = true;
+            rest = r.trim();
+        } else {
+            break;
+        }
+    }
+    (media_filter, force_json, rest)
 }
 
 fn short_host_label(url: &str, fallback_idx: usize) -> String {
@@ -637,17 +670,8 @@ fn short_host_label(url: &str, fallback_idx: usize) -> String {
     }
 }
 
-/// Подставляет плейсхолдеры `{imdb_id}`, `{tmdb_id}`, `{kp_id}`, `{season}`, `{episode}`, `{type}`,
-/// `{title}`, `{original_title}`, `{year}` в пользовательский embed/iframe URL-шаблон.
-pub(crate) fn expand_custom_iframe_template(
-    template: &str,
-    req: &CinemaResolveRequest,
-) -> Option<String> {
-    let t = template.trim();
-    if !(t.starts_with("http://") || t.starts_with("https://")) {
-        return None;
-    }
-    let has_placeholder = t.contains("{imdb_id}")
+fn has_url_placeholders(t: &str) -> bool {
+    t.contains("{imdb_id}")
         || t.contains("{tmdb_id}")
         || t.contains("{kp_id}")
         || t.contains("{season}")
@@ -655,25 +679,159 @@ pub(crate) fn expand_custom_iframe_template(
         || t.contains("{type}")
         || t.contains("{title}")
         || t.contains("{original_title}")
-        || t.contains("{year}");
-    if !has_placeholder {
+        || t.contains("{year}")
+}
+
+fn looks_like_json_api_url(url: &str, force_json: bool) -> bool {
+    if force_json {
+        return true;
+    }
+    if !has_url_placeholders(url) {
+        return true;
+    }
+    let path_part = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    path_part.contains("/api/") || path_part.ends_with(".json")
+}
+
+/// Подставляет плейсхолдеры `{imdb_id}`, `{tmdb_id}`, `{kp_id}`, `{season}`, `{episode}`, `{type}`,
+/// `{title}`, `{original_title}`, `{year}` с обязательным percent-encoding текстовых параметров.
+/// Для фильмов (`CinemaMediaType::Movie`) параметры `season` и `episode` не подставляются.
+pub(crate) fn expand_url_placeholders(
+    template: &str,
+    req: &CinemaResolveRequest,
+) -> Option<String> {
+    let (media_filter, _, t) = strip_entry_prefixes(template);
+    if let Some(expected_mt) = media_filter {
+        if expected_mt != req.media_type {
+            return None;
+        }
+    }
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
         return None;
     }
+    if !has_url_placeholders(t) {
+        return None;
+    }
+    let is_movie = req.media_type == CinemaMediaType::Movie;
+    // Если шаблон явно требует путь с {season}/{episode}, пропускаем его для фильмов
+    let path_part = t.split('?').next().unwrap_or(t);
+    if is_movie && (path_part.contains("{season}") || path_part.contains("{episode}")) {
+        return None;
+    }
+
     let imdb = req.imdb_id.as_deref().unwrap_or("");
     let kp = req.kp_id.as_deref().unwrap_or("");
-    let season = req.season.map(|n| n.to_string()).unwrap_or_default();
-    let episode = req.episode.map(|n| n.to_string()).unwrap_or_default();
-    let expanded = t
+    let season_str = if is_movie {
+        String::new()
+    } else {
+        req.season.unwrap_or(1).to_string()
+    };
+    let episode_str = if is_movie {
+        String::new()
+    } else {
+        req.episode.unwrap_or(1).to_string()
+    };
+
+    let mut expanded = t
         .replace("{imdb_id}", &urlencoding::encode(imdb))
         .replace("{tmdb_id}", &req.tmdb_id.to_string())
         .replace("{kp_id}", &urlencoding::encode(kp))
-        .replace("{season}", &season)
-        .replace("{episode}", &episode)
+        .replace("{season}", &season_str)
+        .replace("{episode}", &episode_str)
         .replace("{type}", req.media_type.as_str())
         .replace("{title}", &urlencoding::encode(&req.title))
         .replace("{original_title}", &urlencoding::encode(&req.original_title))
         .replace("{year}", &urlencoding::encode(&req.year));
+
+    // Очищаем пустые query-параметры (например `season=` / `episode=` для фильмов или пустой `imdb=`)
+    if let Some((base_p, query_p)) = expanded.split_once('?') {
+        let kept: Vec<&str> = query_p
+            .split('&')
+            .filter(|kv| {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if is_movie
+                        && (k.eq_ignore_ascii_case("season") || k.eq_ignore_ascii_case("episode"))
+                    {
+                        return false;
+                    }
+                    !v.trim().is_empty()
+                } else {
+                    !kv.trim().is_empty()
+                }
+            })
+            .collect();
+        expanded = if kept.is_empty() {
+            base_p.to_string()
+        } else {
+            format!("{base_p}?{}", kept.join("&"))
+        };
+    }
+
     Some(expanded)
+}
+
+#[cfg(test)]
+pub(crate) fn expand_custom_iframe_template(
+    template: &str,
+    req: &CinemaResolveRequest,
+) -> Option<String> {
+    expand_url_placeholders(template, req)
+}
+
+/// Парсит массив iframe-плееров вида `[{ "iframeUrl": "...", "type": "..." }]`
+/// (или обёрнутый в `{ "data": [...] }` / `{ "players": [...] }`) в список источников плеера.
+pub(crate) fn parse_iframe_players_array(
+    val: &serde_json::Value,
+    fallback_host: &str,
+) -> Vec<CinemaSourceEntry> {
+    let arr_opt = val
+        .as_array()
+        .or_else(|| val.get("data").and_then(|v| v.as_array()))
+        .or_else(|| val.get("players").and_then(|v| v.as_array()));
+    let Some(arr) = arr_opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let raw_url = item
+            .get("iframeUrl")
+            .or_else(|| item.get("iframe_url"))
+            .or_else(|| item.get("embedUrl"))
+            .or_else(|| item.get("embed_url"))
+            .or_else(|| item.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let norm_url = if raw_url.starts_with("//") {
+            format!("https:{raw_url}")
+        } else {
+            raw_url.to_string()
+        };
+        if !(norm_url.starts_with("http://") || norm_url.starts_with("https://")) {
+            continue;
+        }
+        if !seen.insert(norm_url.clone()) {
+            continue;
+        }
+        let label = item
+            .get("type")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("source"))
+            .or_else(|| item.get("translation"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{fallback_host} #{}", idx + 1));
+        out.push(CinemaSourceEntry {
+            label,
+            url: norm_url,
+            is_hls: false,
+            is_iframe: true,
+        });
+    }
+    out
 }
 
 /// Проксирует прямую ссылку пользователя (`.m3u8` HLS или `.mp4`) через локальный `127.0.0.1/stream`
@@ -740,40 +898,56 @@ async fn resolve_via_custom_provider(
     provider_url: &str,
     idx: usize,
 ) -> Option<ResolvedCinemaStream> {
-    let base = provider_url.trim();
+    let (media_filter, force_json, base) = strip_entry_prefixes(provider_url);
+    if let Some(expected_mt) = media_filter {
+        if expected_mt != req.media_type {
+            return None;
+        }
+    }
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return None;
     }
     let host_lbl = short_host_label(base, idx);
-    if let Some(iframe_url) = expand_custom_iframe_template(base, req) {
+    let is_json_api = looks_like_json_api_url(base, force_json);
+
+    if !is_json_api {
+        let iframe_url = expand_url_placeholders(provider_url, req)?;
         eprintln!("[Cinema] provider=CustomIframe({host_lbl}) url={iframe_url} status=ok");
         return Some(build_iframe_only_stream(
             iframe_url,
-            format!("{host_lbl} • Встроенный плеер"),
+            host_lbl,
             Vec::new(),
         ));
     }
-    let sep = if base.contains('?') { '&' } else { '?' };
-    let mut url = format!(
-        "{base}{sep}tmdb_id={}&type={}&title={}&original_title={}&year={}&lang=ru",
-        req.tmdb_id,
-        req.media_type.as_str(),
-        urlencoding::encode(&req.title),
-        urlencoding::encode(&req.original_title),
-        urlencoding::encode(&req.year),
-    );
-    if let Some(ref kp) = req.kp_id {
-        url.push_str(&format!("&kp_id={}", urlencoding::encode(kp)));
-    }
-    if let Some(ref imdb) = req.imdb_id {
-        url.push_str(&format!("&imdb_id={}", urlencoding::encode(imdb)));
-    }
-    if let Some(s) = req.season {
-        url.push_str(&format!("&season={s}"));
-    }
-    if let Some(e) = req.episode {
-        url.push_str(&format!("&episode={e}"));
-    }
+
+    let url = if has_url_placeholders(base) {
+        expand_url_placeholders(provider_url, req)?
+    } else {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let mut built = format!(
+            "{base}{sep}tmdb_id={}&type={}&title={}&original_title={}&year={}&lang=ru",
+            req.tmdb_id,
+            req.media_type.as_str(),
+            urlencoding::encode(&req.title),
+            urlencoding::encode(&req.original_title),
+            urlencoding::encode(&req.year),
+        );
+        if let Some(ref kp) = req.kp_id {
+            built.push_str(&format!("&kp_id={}", urlencoding::encode(kp)));
+        }
+        if let Some(ref imdb) = req.imdb_id {
+            built.push_str(&format!("&imdb_id={}", urlencoding::encode(imdb)));
+        }
+        if req.media_type == CinemaMediaType::Tv {
+            if let Some(s) = req.season {
+                built.push_str(&format!("&season={s}"));
+            }
+            if let Some(e) = req.episode {
+                built.push_str(&format!("&episode={e}"));
+            }
+        }
+        built
+    };
 
     let resp = match tokio::time::timeout(
         PROVIDER_TIMEOUT,
@@ -799,7 +973,21 @@ async fn resolve_via_custom_provider(
         eprintln!("[Cinema] provider=CustomJSON url={base} status=HTTP_{sc}");
         return None;
     }
-    let parsed: ProviderJsonResponse = resp.json().await.ok()?;
+    let raw_json: serde_json::Value = resp.json().await.ok()?;
+
+    // 1. Поддержка JSON-массива плееров `[{ "iframeUrl": "...", "type": "..." }]` (или `data`/`players`)
+    let array_players = parse_iframe_players_array(&raw_json, &host_lbl);
+    if !array_players.is_empty() {
+        let first = array_players[0].clone();
+        let rest = array_players.into_iter().skip(1).collect();
+        eprintln!(
+            "[Cinema] provider=CustomJSONArray({host_lbl}) url={url} status=ok first={}",
+            first.label
+        );
+        return Some(build_iframe_only_stream(first.url, first.label, rest));
+    }
+
+    let parsed: ProviderJsonResponse = serde_json::from_value(raw_json).ok()?;
     let ua = parsed
         .user_agent
         .filter(|s| !s.trim().is_empty())
@@ -1104,15 +1292,149 @@ async fn resolve_via_custom_provider(
     finalize_translations_and_subtitles(translations, subtitles, source_label, extra_sources)
 }
 
+/// Разбирает содержимое файла `default_providers.txt` (по одной строке на провайдер,
+/// игнорируя пустые строки и комментарии `#`).
+pub(crate) fn parse_default_providers_str(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let stripped = strip_entry_prefixes(trimmed).2;
+        if (stripped.starts_with("http://") || stripped.starts_with("https://"))
+            && seen.insert(trimmed.to_string())
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Возвращает список дефолтных провайдеров, встроенный на этапе компиляции из `src/cinema/default_providers.txt`.
+pub fn default_providers() -> Vec<String> {
+    parse_default_providers_str(include_str!("default_providers.txt"))
+}
+
+// ---------------------------------------------------------------- удалённый список провайдеров
+
+/// URL списка провайдеров, зашитый на этапе компиляции (`CINEMA_PROVIDERS_URL` в CI).
+/// Пользовательский URL из настроек имеет приоритет над ним.
+const BUILD_PROVIDERS_URL: Option<&'static str> = option_env!("CINEMA_PROVIDERS_URL");
+
+const PROVIDERS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn remote_providers_cache_path() -> std::path::PathBuf {
+    crate::cinema::cinema_dir().join("remote_providers.txt")
+}
+
+fn remote_providers_mem() -> &'static RwLock<Vec<String>> {
+    static MEM: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    MEM.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Эффективный URL удалённого списка провайдеров: пользовательский из настроек,
+/// иначе дефолтный `CINEMA_PROVIDERS_URL`, зашитый при сборке.
+pub fn providers_list_url(user_url: &str) -> Option<String> {
+    let u = user_url.trim();
+    if !u.is_empty() {
+        return Some(u.to_string());
+    }
+    BUILD_PROVIDERS_URL
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && (s.starts_with("https://") || s.starts_with("http://"))
+        })
+        .map(str::to_string)
+}
+
+/// Последний успешно загруженный удалённый список провайдеров
+/// (сначала память, затем кэш-файл рядом с конфигом — одинаково на Windows и iOS).
+pub fn cached_remote_providers() -> Vec<String> {
+    if let Ok(g) = remote_providers_mem().read() {
+        if !g.is_empty() {
+            return g.clone();
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(remote_providers_cache_path()) else {
+        return Vec::new();
+    };
+    let list = parse_default_providers_str(&raw);
+    if !list.is_empty() {
+        if let Ok(mut g) = remote_providers_mem().write() {
+            *g = list.clone();
+        }
+    }
+    list
+}
+
+/// Асинхронно загружает список провайдеров по URL (таймаут 5с), парсит его общим
+/// построчным парсером и кэширует последний успешный ответ в локальный файл.
+pub async fn refresh_remote_providers(user_url: &str) -> Result<usize, String> {
+    let url = providers_list_url(user_url).ok_or_else(|| {
+        "URL списка провайдеров не задан: укажи его в настройках или собери приложение с CINEMA_PROVIDERS_URL".to_string()
+    })?;
+    let resp = tokio::time::timeout(
+        PROVIDERS_LIST_TIMEOUT,
+        crate::http_client::fast_search_client()
+            .get(&url)
+            .header(USER_AGENT, WEB_UA)
+            .send(),
+    )
+    .await
+    .map_err(|_| "Таймаут загрузки списка провайдеров (5с)".to_string())?
+    .map_err(|e| format!("Не удалось загрузить список провайдеров: {e}"))?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(format!("Сервер списка провайдеров ответил HTTP {status}"));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Не удалось прочитать ответ сервера: {e}"))?;
+    let list = parse_default_providers_str(&text);
+    if list.is_empty() {
+        return Err("Удалённый список провайдеров пуст или не содержит URL".to_string());
+    }
+    let _ = std::fs::write(remote_providers_cache_path(), &text);
+    if let Ok(mut g) = remote_providers_mem().write() {
+        *g = list.clone();
+    }
+    Ok(list.len())
+}
+
+/// Собирает итоговый список провайдеров: ручной `cinema_provider_url` ->
+/// кэшированный удалённый список -> встроенный `default_providers.txt`.
+fn effective_provider_urls(custom_provider_urls: &str) -> Vec<String> {
+    let mut urls = parse_provider_urls(custom_provider_urls);
+    if urls.is_empty() {
+        urls = cached_remote_providers();
+    }
+    if urls.is_empty() {
+        urls = default_providers();
+    }
+    urls
+}
+
 /// Главная точка входа модульного резолвера (параллельный опрос всех подключённых провайдеров,
 /// таймаут `12s`, авто-фолбэк на встроенный iframe-плеер провайдера, БЕЗ YouTube и авто-трейлеров).
 pub async fn resolve_cinema_stream(
     req: CinemaResolveRequest,
     custom_provider_urls: &str,
+    providers_url: &str,
 ) -> Result<ResolvedCinemaStream, String> {
-    let urls = parse_provider_urls(custom_provider_urls);
+    let mut urls = effective_provider_urls(custom_provider_urls);
+    if urls.is_empty() && providers_list_url(providers_url).is_some() {
+        // Кэш пуст — разово пробуем скачать удалённый список (5с таймаут).
+        let _ = refresh_remote_providers(providers_url).await;
+        urls = effective_provider_urls(custom_provider_urls);
+    }
     if urls.is_empty() {
-        return Err("Провайдер видеопотоков не настроен. Открой «Провайдер / Настройки» и укажи URL JSON-провайдера или iframe-шаблона (через перенос строки или «;»).".to_string());
+        urls = default_providers();
+    }
+    if urls.is_empty() {
+        return Err("Провайдер видеопотоков не настроен. Открой «Провайдер / Настройки» и укажи URL JSON-провайдера, iframe-шаблон или URL удалённого списка провайдеров.".to_string());
     }
 
     let futs = urls
@@ -1308,6 +1630,71 @@ mod tests {
             "https://player.example.org/embed/tv/tt4574334?s=1&e=2&y=2016"
         );
         assert!(expand_custom_iframe_template("https://api.example.org/resolve", &req).is_none());
+
+        // Для фильмов `season` и `episode` строго исключаются, а кириллица percent-кодируется!
+        let movie_req = CinemaResolveRequest {
+            tmdb_id: 603,
+            imdb_id: Some("tt0133093".into()),
+            kp_id: None,
+            title: "Матрица".into(),
+            original_title: "The Matrix".into(),
+            year: "1999".into(),
+            media_type: CinemaMediaType::Movie,
+            season: Some(1),
+            episode: Some(1),
+        };
+        let encoded_api = expand_url_placeholders(
+            "https://example.org/api/players?imdb={imdb_id}&title={title}&season={season}&episode={episode}",
+            &movie_req,
+        )
+        .unwrap();
+        assert_eq!(
+            encoded_api,
+            "https://example.org/api/players?imdb=tt0133093&title=%D0%9C%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0"
+        );
+        assert!(expand_url_placeholders(
+            "https://example.org/embed/tv/{tmdb_id}/{season}/{episode}",
+            &movie_req
+        )
+        .is_none());
+        assert_eq!(
+            expand_url_placeholders("movie:https://example.org/embed/movie/{tmdb_id}", &movie_req)
+                .as_deref(),
+            Some("https://example.org/embed/movie/603")
+        );
+        assert!(expand_url_placeholders("tv:https://example.org/embed/tv/{tmdb_id}", &movie_req).is_none());
+    }
+
+    #[test]
+    fn parses_json_array_of_iframe_players_skipping_empty_urls() {
+        let payload = serde_json::json!([
+            { "type": "ProviderA", "iframeUrl": "https://a.example.org/embed/1" },
+            { "type": "EmptyOne", "iframeUrl": "" },
+            { "type": "ProviderB", "iframeUrl": "//b.example.org/embed/2" },
+            { "type": "NullOne", "iframeUrl": null }
+        ]);
+        let entries = parse_iframe_players_array(&payload, "fallback.org");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].label, "ProviderA");
+        assert_eq!(entries[0].url, "https://a.example.org/embed/1");
+        assert!(entries[0].is_iframe);
+        assert_eq!(entries[1].label, "ProviderB");
+        assert_eq!(entries[1].url, "https://b.example.org/embed/2");
+    }
+
+    #[test]
+    fn parses_compile_time_default_providers_skipping_comments_and_blanks() {
+        assert!(default_providers().is_empty());
+        let sample = "\n# comment line\n  # indented comment\nhttps://api.example.org/players?imdb={imdb_id}\nmovie:https://embed.example.org/m/{tmdb_id}\ntv:https://embed.example.org/t/{tmdb_id}/{season}/{episode}\nhttps://api.example.org/players?imdb={imdb_id}\nnot-a-url\n";
+        let list = parse_default_providers_str(sample);
+        assert_eq!(
+            list,
+            vec![
+                "https://api.example.org/players?imdb={imdb_id}",
+                "movie:https://embed.example.org/m/{tmdb_id}",
+                "tv:https://embed.example.org/t/{tmdb_id}/{season}/{episode}",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1324,13 +1711,14 @@ mod tests {
             episode: Some(1),
         };
         // Без настроенных провайдеров не подменяет фильм трейлером
-        let err = resolve_cinema_stream(req.clone(), "").await.unwrap_err();
+        let err = resolve_cinema_stream(req.clone(), "", "").await.unwrap_err();
         assert!(err.contains("Провайдер"));
 
         // При нескольких iframe-шаблонах возвращает все источники для переключения над плеером
         let res = resolve_cinema_stream(
             req,
             "https://mirror1.example.org/embed/{imdb_id}?s={season}&e={episode};https://mirror2.example.org/player/{tmdb_id}",
+            "",
         )
         .await
         .unwrap();

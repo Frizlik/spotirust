@@ -66,6 +66,8 @@ pub fn CinemaView() -> Element {
     let mut custom_stream_url = use_signal(String::new);
     let mut custom_stream_referer = use_signal(String::new);
     let mut modal_provider_urls = use_signal(move || state.cinema_provider_url.read().clone());
+    let mut modal_providers_list_url =
+        use_signal(move || state.cinema_providers_url.read().clone());
     let mut failed_ep_stills = use_signal(HashSet::<String>::new);
 
     let mut active_playback = use_signal(|| Option::<ActiveCinemaPlayback>::None);
@@ -80,6 +82,14 @@ pub fn CinemaView() -> Element {
     let tmdb_key = state.tmdb_api_key.read().clone();
     let region = state.cinema_region.read().clone();
     let load_sig_key = format!("{}|{}", tmdb_key.trim(), region);
+
+    // Обновляем удалённый список провайдеров при открытии вкладки «Кино»
+    use_effect(move || {
+        let providers_url = state.cinema_providers_url.read().clone();
+        spawn(async move {
+            let _ = resolver::refresh_remote_providers(&providers_url).await;
+        });
+    });
 
     // Автозагрузка каталога при открытии вкладки или смене ключа/региона
     use_effect(use_reactive!(|load_sig_key, tmdb_key, region| {
@@ -158,6 +168,7 @@ pub fn CinemaView() -> Element {
         playing_sig.set(false);
 
         let prov = state.cinema_provider_url.read().clone();
+        let prov_list = state.cinema_providers_url.read().clone();
         let saved_pos = resume_override.unwrap_or_else(|| {
             cinema::get_watch_progress_for(detail.item.media_type, detail.item.id)
                 .filter(|p| p.season == season && p.episode == episode)
@@ -187,7 +198,7 @@ pub fn CinemaView() -> Element {
 
         let item_for_pb = detail.item.clone();
         spawn(async move {
-            match resolver::resolve_cinema_stream(req, &prov).await {
+            match resolver::resolve_cinema_stream(req, &prov, &prov_list).await {
                 Ok(stream) => {
                     let initial_is_iframe = stream.primary_is_iframe
                         || stream.sources.first().map(|s| s.is_iframe).unwrap_or(false);
@@ -542,7 +553,7 @@ pub fn CinemaView() -> Element {
                                                         }
                                                     },
                                                     SourceSwitchIcon { size: 14 }
-                                                    span { "Источник ({active_src_idx + 1}/{sources.len()})" }
+                                                    span { "{source_lbl} ({active_src_idx + 1}/{sources.len()})" }
                                                 }
                                             }
                                         }
@@ -641,9 +652,39 @@ pub fn CinemaView() -> Element {
                                         key: "ciframe-{active_src_idx}",
                                         class: "cinema-iframe-el",
                                         src: "{active_iframe_url}",
-                                        referrerpolicy: "strict-origin-when-cross-origin",
+                                        referrerpolicy: "origin",
                                         allow: "autoplay; fullscreen; encrypted-media; picture-in-picture",
                                         allowfullscreen: true,
+                                        onerror: move |_| {
+                                            let cur_opt = { active_playback.read().clone() };
+                                            let Some(mut pb_err) = cur_opt else {
+                                                return;
+                                            };
+                                            let next_idx = pb_err.active_source_idx + 1;
+                                            if let Some(next_src) = pb_err.stream.sources.get(next_idx).cloned() {
+                                                let was_iframe = pb_err.is_iframe_mode;
+                                                pb_err.active_source_idx = next_idx;
+                                                pb_err.is_iframe_mode = next_src.is_iframe;
+                                                pb_err.player_err = String::new();
+                                                active_playback.set(Some(pb_err));
+                                                if !next_src.is_iframe {
+                                                    let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
+                                                    let h_js = if next_src.is_hls { "true" } else { "false" };
+                                                    if was_iframe {
+                                                        let _ = document::eval(&format!(
+                                                            "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, -1); }}, 60);"
+                                                        ));
+                                                    } else {
+                                                        let _ = document::eval(&format!(
+                                                            "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, -1)"
+                                                        ));
+                                                    }
+                                                }
+                                            } else {
+                                                pb_err.player_err = "Источник iframe не загрузился. Попробуй переключить источник.".to_string();
+                                                active_playback.set(Some(pb_err));
+                                            }
+                                        },
                                     }
                                 } else {
                                     video {
@@ -985,6 +1026,7 @@ pub fn CinemaView() -> Element {
                                                 style: "padding:10px 16px;display:inline-flex;align-items:center;gap:6px;",
                                                 onclick: move |_| {
                                                     modal_provider_urls.set(state.cinema_provider_url.read().clone());
+                                                    modal_providers_list_url.set(state.cinema_providers_url.read().clone());
                                                     custom_stream_open.set(true);
                                                 },
                                                 SettingsIcon { size: 15 }
@@ -1017,16 +1059,39 @@ pub fn CinemaView() -> Element {
                                                         value: "{modal_provider_urls}",
                                                         oninput: move |e| modal_provider_urls.set(e.value()),
                                                     }
-                                                    div { style: "display:flex;gap:8px;justify-content:flex-end;",
+                                                    input {
+                                                        class: "modal-input",
+                                                        placeholder: "URL списка провайдеров (опционально — текстовый файл, по URL на строку)",
+                                                        value: "{modal_providers_list_url}",
+                                                        oninput: move |e| modal_providers_list_url.set(e.value()),
+                                                    }
+                                                    div { style: "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;",
+                                                        button {
+                                                            class: "pill",
+                                                            style: "padding:9px 14px;display:inline-flex;align-items:center;gap:6px;",
+                                                            onclick: move |_| {
+                                                                let u = modal_providers_list_url.read().clone();
+                                                                spawn(async move {
+                                                                    match resolver::refresh_remote_providers(&u).await {
+                                                                        Ok(n) => state.show_toast(format!("Список провайдеров обновлён: {n} шт."), false),
+                                                                        Err(e) => state.show_toast(e, true),
+                                                                    }
+                                                                });
+                                                            },
+                                                            UpdateArrowIcon { size: 14 }
+                                                            span { "Обновить сейчас" }
+                                                        }
                                                         button {
                                                             class: "green-pill-btn",
                                                             onclick: move |_| {
                                                                 let provs = modal_provider_urls.read().clone();
+                                                                let list_u = modal_providers_list_url.read().clone();
                                                                 state.set_cinema_config(
                                                                     state.tmdb_api_key.read().clone(),
                                                                     provs,
                                                                     state.cinema_region.read().clone(),
                                                                 );
+                                                                state.set_cinema_providers_url(list_u);
                                                                 resolve_error.set(String::new());
                                                                 custom_stream_open.set(false);
                                                                 state.show_toast("Провайдеры «Кино» сохранены", false);
@@ -1124,6 +1189,7 @@ pub fn CinemaView() -> Element {
                                                     style: "padding:6px 12px;font-size:12px;",
                                                     onclick: move |_| {
                                                         modal_provider_urls.set(state.cinema_provider_url.read().clone());
+                                                        modal_providers_list_url.set(state.cinema_providers_url.read().clone());
                                                         custom_stream_open.set(true);
                                                     },
                                                     "Сменить источник"

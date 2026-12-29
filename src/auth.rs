@@ -145,6 +145,10 @@ pub struct AppConfig {
     pub tmdb_api_key: String,
     #[serde(default)]
     pub cinema_provider_url: String,
+    /// URL удалённого текстового списка провайдеров «Кино» (опционально,
+    /// переопределяет `CINEMA_PROVIDERS_URL`, зашитый при сборке).
+    #[serde(default)]
+    pub cinema_providers_url: String,
     #[serde(default = "default_cinema_region")]
     pub cinema_region: String,
 }
@@ -191,6 +195,7 @@ impl Default for AppConfig {
             local_files_dirs: Vec::new(),
             tmdb_api_key: String::new(),
             cinema_provider_url: String::new(),
+            cinema_providers_url: String::new(),
             cinema_region: default_cinema_region(),
         }
     }

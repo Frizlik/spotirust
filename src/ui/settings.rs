@@ -219,6 +219,8 @@ pub fn SettingsView() -> Element {
     let wave = *autoplay_wave.read();
     let mut tmdb_key_input = use_signal(move || state.tmdb_api_key.read().clone());
     let mut cinema_prov_input = use_signal(move || state.cinema_provider_url.read().clone());
+    let mut cinema_list_url_input =
+        use_signal(move || state.cinema_providers_url.read().clone());
     let cinema_reg = state.cinema_region.read().clone();
 
     let music_only = *state.music_only_mode.read();
@@ -553,6 +555,29 @@ pub fn SettingsView() -> Element {
                             value: "{cinema_prov_input}",
                             oninput: move |e| cinema_prov_input.set(e.value()),
                         }
+                        input {
+                            class: "modal-input",
+                            placeholder: "URL удалённого списка провайдеров (опционально — текстовый файл, по URL на строку; пусто = встроенный/CI-список)",
+                            value: "{cinema_list_url_input}",
+                            oninput: move |e| cinema_list_url_input.set(e.value()),
+                        }
+                        div { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;",
+                            button {
+                                class: "pill",
+                                style: "padding:8px 14px;display:inline-flex;align-items:center;gap:6px;",
+                                onclick: move |_| {
+                                    let u = cinema_list_url_input.read().clone();
+                                    spawn(async move {
+                                        match crate::cinema::resolver::refresh_remote_providers(&u).await {
+                                            Ok(n) => state.show_toast(format!("Список провайдеров обновлён: {n} шт."), false),
+                                            Err(e) => state.show_toast(e, true),
+                                        }
+                                    });
+                                },
+                                UpdateArrowIcon { size: 14 }
+                                span { "Обновить список сейчас" }
+                            }
+                        }
                         div { class: "settings-row",
                             div { style: "display:flex;gap:8px;align-items:center;",
                                 span { class: "settings-label", "Регион каталога:" }
@@ -589,6 +614,7 @@ pub fn SettingsView() -> Element {
                                         cinema_prov_input.read().clone(),
                                         state.cinema_region.read().clone(),
                                     );
+                                    state.set_cinema_providers_url(cinema_list_url_input.read().clone());
                                     state.show_toast("Настройки «Кино» сохранены", false);
                                 },
                                 "Сохранить"

@@ -273,7 +273,7 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn cinema_dir() -> PathBuf {
+pub(crate) fn cinema_dir() -> PathBuf {
     let dir = crate::auth::app_data_dir().join("cinema");
     let _ = std::fs::create_dir_all(&dir);
     dir
