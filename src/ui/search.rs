@@ -205,6 +205,7 @@ pub fn SearchView() -> Element {
                                                 }
                                                 div {
                                                     class: "card-play",
+                                                    "data-sp-play-track": "1",
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         if !all_tr.is_empty() {
@@ -240,6 +241,7 @@ pub fn SearchView() -> Element {
                                                 }
                                                 div {
                                                     class: "card-play",
+                                                    "data-sp-play-track": "1",
                                                     onclick: move |ev| {
                                                         ev.stop_propagation();
                                                         let cov = all_tr.first().map(|t| t.cover_url.clone()).unwrap_or_default();
@@ -311,6 +313,7 @@ pub fn SearchView() -> Element {
                                             div {
                                                 key: "{row_key}",
                                                 class: if is_cur { "row selected" } else { "row" },
+                                                "data-sp-play-track": "1",
                                                 onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                                 onclick: move |_| {
                                                     state.play_list_for_track(
@@ -436,6 +439,7 @@ pub fn SearchView() -> Element {
                                     div {
                                         key: "{row_key}",
                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                        "data-sp-play-track": "1",
                                         onclick: move |_| {
                                             state.play_list_for_track(
                                                 all_tr.clone(),
@@ -546,6 +550,7 @@ pub fn SearchView() -> Element {
                                         img { src: "{thumb_cover_url(&al.album.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
+                                            "data-sp-play-track": "1",
                                             onclick: move |ev| {
                                                 ev.stop_propagation();
                                                 state.open_album(al_play.album.clone(), al_play.release_year.clone(), al_play.record_type.clone(), true);
@@ -575,6 +580,7 @@ pub fn SearchView() -> Element {
                                         img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
+                                            "data-sp-play-track": "1",
                                             onclick: move |ev| {
                                                 ev.stop_propagation();
                                                 state.open_playlist(pl_play.clone(), true);
@@ -671,6 +677,7 @@ pub fn SearchView() -> Element {
                                                     div {
                                                         key: "{row_key}",
                                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                                        "data-sp-play-track": "1",
                                                         onclick: move |_| {
                                                             state.play_list_for_track(
                                                                 all_u_click.clone(),

@@ -117,6 +117,7 @@ pub fn AlbumView() -> Element {
                                 button {
                                     class: "big-play-btn",
                                     title: "Слушать альбом",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| {
                                         if !tracks_play.is_empty() {
                                             state.play_list_at(
@@ -134,6 +135,7 @@ pub fn AlbumView() -> Element {
                                 button {
                                     class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
                                     title: "Перемешать альбом (честный Fisher-Yates)",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| {
                                         if !tracks_shuf.is_empty() {
                                             let mut qt = state.queue_title;
@@ -224,6 +226,7 @@ pub fn AlbumView() -> Element {
                                         div {
                                             key: "{row_key}",
                                             class: if is_cur { "track-row album-mode playing" } else { "track-row album-mode" },
+                                            "data-sp-play-track": "1",
                                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
                                                 state.play_list_for_track(

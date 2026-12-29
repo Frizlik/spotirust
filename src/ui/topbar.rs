@@ -203,6 +203,7 @@ pub fn Topbar() -> Element {
                                                 button {
                                                     key: "{row_key}",
                                                     class: "search-dd-row",
+                                                    "data-sp-play-track": "1",
                                                     onclick: move |_| {
                                                         show_search_dropdown.set(false);
                                                         state.play_list_for_track(

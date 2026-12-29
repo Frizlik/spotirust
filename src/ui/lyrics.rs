@@ -719,6 +719,7 @@ pub fn LyricsView() -> Element {
                                                 div {
                                                     key: "{row_key}",
                                                     class: "row",
+                                                    "data-sp-play-track": "1",
                                                     onclick: move |_| state.play_track_in_queue(tr_play.clone()),
                                                     img { class: "cover", src: "{tr_next.cover_url}" }
                                                     div { class: "meta",

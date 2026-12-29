@@ -284,6 +284,7 @@ static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
 static BOOL gAudioSessionActivatedOnce = NO;
 static BOOL gLastKnownPlaying = NO;
+static BOOL gProcessTerminated = NO;
 static double gNowPlayingUpdatedAt = 0.0;
 static __weak WKWebView *gMainWebView = nil;
 
@@ -304,6 +305,40 @@ static void spotirust_apply_window_bg(void) {
             }
         }
     }
+}
+
+static void spotirust_web_content_did_terminate(id self, SEL _cmd, WKWebView *webView) {
+    (void)self;
+    (void)_cmd;
+    if (!webView) return;
+    gProcessTerminated = YES;
+    NSLog(@"[Lifecycle] webViewWebContentProcessDidTerminate | webView.frame=%@ | hidden=%d | reloading dioxus://index.html/",
+          NSStringFromCGRect(webView.frame), (int)webView.hidden);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        webView.hidden = NO;
+        webView.alpha = 1.0;
+        if (webView.superview && !CGRectIsEmpty(webView.superview.bounds) &&
+            !CGRectEqualToRect(webView.frame, webView.superview.bounds)) {
+            webView.frame = webView.superview.bounds;
+        }
+        NSURL *dioxusRoot = [NSURL URLWithString:@"dioxus://index.html/"];
+        if (dioxusRoot) {
+            [webView loadRequest:[NSURLRequest requestWithURL:dioxusRoot]];
+        }
+        [webView setNeedsLayout];
+        [webView layoutIfNeeded];
+        [webView setNeedsDisplay];
+
+        __weak WKWebView *weakWV = webView;
+        void (^restoreAudio)(void) = ^{
+            __strong WKWebView *strongWV = weakWV;
+            if (!strongWV) return;
+            gProcessTerminated = NO;
+            [strongWV evaluateJavaScript:@"window.__spDeck?.restoreAfterProcessTerminate?.()" completionHandler:nil];
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), restoreAudio);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), restoreAudio);
+    });
 }
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
@@ -672,6 +707,7 @@ void spotirust_ios_configure_audio(void) {
 
 @interface WKWebView (SpotiRustAudio)
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate;
 @end
 
 @implementation WKWebView (SpotiRustAudio)
@@ -679,13 +715,19 @@ void spotirust_ios_configure_audio(void) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 1. Swizzle ONLY WKWebView initWithFrame:configuration: (NEVER swizzle navigationDelegate
-        //    and NEVER call [webView reload], which breaks Dioxus IPC and causes a blank screen!).
+        // 1. Swizzle WKWebView initWithFrame:configuration: and setNavigationDelegate:
+        //    (attaching ONLY webViewWebContentProcessDidTerminate: to WryNavigationDelegate
+        //    for recovery if iOS kills WebContent in background; NEVER calling reload() on normal resume!).
         Class wkClass = [WKWebView class];
         Method origMethod = class_getInstanceMethod(wkClass, @selector(initWithFrame:configuration:));
         Method swizMethod = class_getInstanceMethod(wkClass, @selector(initWithSpotiRustFrame:configuration:));
         if (origMethod && swizMethod) {
             method_exchangeImplementations(origMethod, swizMethod);
+        }
+        Method origNavDel = class_getInstanceMethod(wkClass, @selector(setNavigationDelegate:));
+        Method swizNavDel = class_getInstanceMethod(wkClass, @selector(setSpotiRustNavigationDelegate:));
+        if (origNavDel && swizNavDel) {
+            method_exchangeImplementations(origNavDel, swizNavDel);
         }
 
         // 2. Activate AVAudioSessionCategoryPlayback once at launch and re-activate ONLY after
@@ -734,11 +776,18 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
-                            // Безопасно красим фон окна в #121212 и сразу будим GPU-композитинг БЕЗ reload() и БЕЗ setCategory!
+                            // Никаких reload(), никаких блокирующих операций и никаких setCategory!
                             spotirust_apply_window_bg();
                             WKWebView *wv = gMainWebView;
                             if (wv) {
+                                wv.hidden = NO;
+                                wv.alpha = 1.0;
+                                if (wv.superview && !CGRectIsEmpty(wv.superview.bounds) &&
+                                    !CGRectEqualToRect(wv.frame, wv.superview.bounds)) {
+                                    wv.frame = wv.superview.bounds;
+                                }
                                 [wv setNeedsLayout];
+                                [wv layoutIfNeeded];
                                 [wv setNeedsDisplay];
                             }
                         }];
@@ -747,18 +796,38 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
-                            // НЕ вызываем reload() и НЕ вызываем AVAudioSession.setCategory на didBecomeActive!
-                            spotirust_install_url_scheme_hook();
-                            spotirust_ingest_widget_command_file();
-                            spotirust_ios_enforce_remote_commands_main(NO);
-                            NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
-                            if (title && title.length > 0) {
-                                spotirust_ios_apply_now_playing_main();
-                            }
-                            WKWebView *wv = gMainWebView;
-                            if (wv) {
-                                [wv evaluateJavaScript:@"window.__spDeck?.onAppDidBecomeActive?.()" completionHandler:nil];
-                            }
+                            // Выносим дисковое чтение widget_command.json с главного потока, чтобы не тормозить UI!
+                            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                                spotirust_ingest_widget_command_file();
+                            });
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                // НЕ вызываем reload(), НЕ трогаем rootViewController, НЕ перенастраиваем AVAudioSession.setCategory!
+                                spotirust_apply_window_bg();
+                                spotirust_install_url_scheme_hook();
+                                spotirust_ios_enforce_remote_commands_main(NO);
+                                NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+                                if (title && title.length > 0) {
+                                    spotirust_ios_apply_now_playing_main();
+                                }
+                                WKWebView *wv = gMainWebView;
+                                if (wv) {
+                                    wv.hidden = NO;
+                                    wv.alpha = 1.0;
+                                    if (wv.superview && !CGRectIsEmpty(wv.superview.bounds) &&
+                                        !CGRectEqualToRect(wv.frame, wv.superview.bounds)) {
+                                        wv.frame = wv.superview.bounds;
+                                    }
+                                    [wv setNeedsLayout];
+                                    [wv layoutIfNeeded];
+                                    [wv setNeedsDisplay];
+                                    NSLog(@"[Lifecycle] background -> foreground | webView.frame=%@ | hidden=%d | processTerminated=%d",
+                                          NSStringFromCGRect(wv.frame), (int)wv.hidden, (int)gProcessTerminated);
+                                    [wv evaluateJavaScript:@"window.__spDeck?.onAppDidBecomeActive?.()" completionHandler:nil];
+                                } else {
+                                    NSLog(@"[Lifecycle] background -> foreground | webView=nil | processTerminated=%d",
+                                          (int)gProcessTerminated);
+                                }
+                            });
                         }];
             // Refresh MPNowPlayingInfoCenter on background transition so Dynamic Island shows artwork + wave
             // WITHOUT deactivating or re-configuring AVAudioSession (which would pause active WKWebView audio).
@@ -801,6 +870,17 @@ void spotirust_ios_configure_audio(void) {
     });
 }
 
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate {
+    if (self == gMainWebView && navigationDelegate != nil) {
+        Class cls = object_getClass(navigationDelegate);
+        SEL termSel = @selector(webViewWebContentProcessDidTerminate:);
+        if (cls && !class_getInstanceMethod(cls, termSel)) {
+            class_addMethod(cls, termSel, (IMP)spotirust_web_content_did_terminate, "v@:@");
+        }
+    }
+    [self setSpotiRustNavigationDelegate:navigationDelegate];
+}
+
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
@@ -808,6 +888,33 @@ void spotirust_ios_configure_audio(void) {
     cfg.allowsAirPlayForMediaPlayback = YES;
     if (@available(iOS 15.0, *)) {
         cfg.allowsPictureInPictureMediaPlayback = YES;
+    }
+    if (cfg.websiteDataStore.isPersistent) {
+        // Фикс Dioxus 0.6 WryQueue после убийства WebContent-процесса iOS:
+        // первый onload initialize сбрасывает мёртвый edit_responder, а этот скрипт
+        // переинициализирует Dioxus, ТОЛЬКО если #main остался пустым (0 детей).
+        static NSString *const kDioxusEmptyRecoveryJS =
+            @"(function(){"
+             "if(window.__spRecoveryHooked)return;window.__spRecoveryHooked=true;"
+             "function reinitIfEmpty(){"
+             "  try{"
+             "    var r=document.getElementById('main');"
+             "    if(r && r.childElementCount===0 && window.interpreter && window.ipc){"
+             "      window.interpreter.initialize(r);"
+             "      window.ipc.postMessage(window.interpreter.serializeIpcMessage('initialize'));"
+             "    }"
+             "  }catch(_){}"
+             "}"
+             "window.addEventListener('load',function(){"
+             "  setTimeout(reinitIfEmpty,350);"
+             "  setTimeout(reinitIfEmpty,900);"
+             "});"
+             "})();";
+        WKUserScript *recoveryScript = [[WKUserScript alloc]
+            initWithSource:kDioxusEmptyRecoveryJS
+             injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+          forMainFrameOnly:YES];
+        [cfg.userContentController addUserScript:recoveryScript];
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {

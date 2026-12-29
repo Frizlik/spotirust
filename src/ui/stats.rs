@@ -178,6 +178,7 @@ pub fn StatsView() -> Element {
                                         div {
                                             key: "{row_key}",
                                             class: "stats-rank-row",
+                                            "data-sp-play-track": "1",
                                             onclick: move |_| {
                                                 state.play_list_for_track(
                                                     tracks_play.clone(),

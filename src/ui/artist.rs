@@ -214,6 +214,7 @@ pub fn ArtistView() -> Element {
                                 button {
                                     class: "big-play-btn",
                                     title: "Слушать популярные треки",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| {
                                         if !top_play.is_empty() {
                                             state.open_playlist_view(
@@ -258,6 +259,7 @@ pub fn ArtistView() -> Element {
                                 button {
                                     class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
                                     title: "Перемешать треки артиста (честный Fisher-Yates)",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| {
                                         if !top_shuf.is_empty() {
                                             let mut qt = state.queue_title;
@@ -406,6 +408,7 @@ pub fn ArtistView() -> Element {
                                         div {
                                             key: "{row_key}",
                                             class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                            "data-sp-play-track": "1",
                                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                                             onclick: move |_| {
                                                 state.play_list_for_track(
@@ -629,6 +632,7 @@ pub fn ArtistView() -> Element {
                                                                     div {
                                                                         key: "{row_key}",
                                                                         class: if is_cur { "track-row compact playing" } else { "track-row compact" },
+                                                                        "data-sp-play-track": "1",
                                                                         onclick: move |_| {
                                                                             state.play_list_for_track(
                                                                                 all_u_click.clone(),

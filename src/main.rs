@@ -50,6 +50,25 @@ use updater::UpdateInfo;
 
 const HIDDEN_ENGINE_STYLE: &str = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;border:0;padding:0;";
 
+static DECK_ENGINE_JS_STORE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+#[component]
+fn DeckEngineBootstrap() -> Element {
+    let state = use_context::<AppState>();
+    use_effect(move || {
+        if let Some(js) = DECK_ENGINE_JS_STORE.get() {
+            let _ = document::eval(js);
+            let init_cf = *state.crossfade_secs.peek();
+            let init_gl = if *state.gapless_enabled.peek() { "true" } else { "false" };
+            let init_vol = *state.volume_pct.peek();
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setCrossfade({init_cf}); window.__spDeck?.setGapless({init_gl}); window.__spDeck?.setVolume({init_vol});"
+            ));
+        }
+    });
+    rsx! {}
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
@@ -324,7 +343,7 @@ fn App() -> Element {
 
     // Инициализация двухдекового Web Audio API моста window.__spDeck + Discord RPC + Windows SMTC + таймер сна
     use_effect(move || {
-        let _ = document::eval(
+        let deck_js = *DECK_ENGINE_JS_STORE.get_or_init(|| {
             r#"
 window.__spDeck = window.__spDeck || (function() {
     let lastActiveLyricIdx = -1;
@@ -393,12 +412,46 @@ window.__spDeck = window.__spDeck || (function() {
     let iosSpuriousPauseGuardActive = false;
     let autoResumeTimestamps = [];
     let resumeCoalesceUntilMs = 0;
+    let lastResumeSaveMs = 0;
     let lastMediaMeta = null;
     let deckEls = [null, null];
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
     const deckUnlocked = [false, false];
+
+    function kickWebKitCompositorRepaint() {
+        try {
+            document.documentElement.style.opacity = '0.999';
+            requestAnimationFrame(() => {
+                document.documentElement.style.opacity = '1';
+            });
+        } catch (_) {}
+    }
+
+    function saveRecoverySnapshot(force) {
+        const now = Date.now();
+        if (!force && now - lastResumeSaveMs < 2000) return;
+        lastResumeSaveMs = now;
+        try {
+            const cur = getAudio(activeDeck);
+            const src = cur ? (cur.getAttribute('src') || '') : '';
+            if (!cur || !src || src.startsWith('data:audio/wav')) {
+                localStorage.removeItem('spotirust_deck_resume');
+                return;
+            }
+            const payload = {
+                src: src,
+                fallbacks: Array.isArray(deckFallbacks[activeDeck]) ? deckFallbacks[activeDeck].slice(0, 4) : [],
+                trackId: activeTrackId || '',
+                time: isFinite(cur.currentTime) ? Number(cur.currentTime) : 0,
+                userPaused: !!userPaused,
+                shouldPlay: !!shouldBePlaying,
+                ts: now
+            };
+            localStorage.setItem('spotirust_deck_resume', JSON.stringify(payload));
+        } catch (_) {}
+    }
 
     function canAutoResumeNow() {
         const now = Date.now();
@@ -1069,17 +1122,26 @@ window.__spDeck = window.__spDeck || (function() {
                     const msg = String(err.message || err);
                     const src = String(el.currentSrc || el.getAttribute('src') || '');
                     const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
+                    logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
                     if (name === 'AbortError' || (IS_IOS && name === 'NotAllowedError')) {
-                        // При быстром переключении трека на iOS el.play() может получить AbortError —
-                        // автоматически повторяем запуск (120ms / 320ms / 750ms), чтобы трек стартовал с 1 тапа!
+                        // При AbortError после подстановки нового src автоматически повторяем play()
+                        // на событии canplay (и резервно по таймеру, если readyState уже >= 3).
                         if (shouldBePlaying && !userPaused && attempt < 3) {
-                            const delays = [120, 320, 750];
-                            setTimeout(() => {
+                            let fired = false;
+                            const retryOnce = () => {
+                                if (fired) return;
+                                fired = true;
                                 if (expectedReq !== currentReqId || !shouldBePlaying || userPaused || el !== getAudio(activeDeck)) return;
                                 if (el.paused && !el.ended) {
                                     safePlay(el, expectedReq, attempt + 1);
                                 }
-                            }, delays[attempt]);
+                            };
+                            if (el.readyState >= 3) {
+                                setTimeout(retryOnce, [140, 320, 750][attempt]);
+                            } else {
+                                el.addEventListener('canplay', retryOnce, { once: true });
+                                setTimeout(retryOnce, [240, 500, 900][attempt]);
+                            }
                             return;
                         }
                         clearStallWatchdog();
@@ -1737,6 +1799,7 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
                 triggerState(true);
+                saveRecoverySnapshot(true);
             }
         };
         attempt('immediate', true);
@@ -1772,14 +1835,31 @@ window.__spDeck = window.__spDeck || (function() {
         document.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
         document.addEventListener('click', onFirstGesture, { capture: true, passive: true });
 
-        // Восстановление воспроизведения, если iOS WKWebView приостановил <audio> при возврате из фона / тапе по Dynamic Island
+        // Синхронный unlock / prepareForNewTrack() прямо внутри реального DOM-клика по строке трека
+        // (фаза capture, ДО IPC в Rust и ДО async-резолвера), чтобы iOS WKWebView сохранил разрешение на autoplay!
+        document.addEventListener('click', (e) => {
+            const t = e.target;
+            if (!t || !t.closest) return;
+            const playHost = t.closest('[data-sp-play-track="1"]');
+            if (!playHost) return;
+            const nestedCtrl = t.closest('button, a, input, .artist-link, .track-album, .dl-btn, .row-action-btn, .icon-btn');
+            if (nestedCtrl && nestedCtrl !== playHost && playHost.contains(nestedCtrl)) return;
+            window.__spDeck?.prepareForNewTrack?.();
+        }, true);
+
+        // Восстановление GPU-кадра и воспроизведения при возврате из фона на iOS WKWebView
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
+                kickWebKitCompositorRepaint();
                 resumeIfUnexpectedlyPaused('visibilitychange');
+            } else {
+                saveRecoverySnapshot(true);
             }
         });
+        window.addEventListener('pagehide', () => saveRecoverySnapshot(true));
         window.addEventListener('pageshow', () => {
             if (document.visibilityState === 'visible') {
+                kickWebKitCompositorRepaint();
                 resumeIfUnexpectedlyPaused('pageshow');
             }
         });
@@ -1820,6 +1900,8 @@ window.__spDeck = window.__spDeck || (function() {
             }
             el.addEventListener('loadedmetadata', () => {
                 if (el !== getAudio(activeDeck)) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
@@ -1833,20 +1915,20 @@ window.__spDeck = window.__spDeck || (function() {
                     syncMediaSessionPosition(true);
                     pushNativeMediaSync(true);
                 } else if (shouldBePlaying && !userPaused && !el.ended) {
-                    const src = el.getAttribute('src') || '';
-                    if (src && !src.startsWith('data:audio/wav') && (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId)) {
+                    if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         safePlay(el, currentReqId);
                     }
                 }
             });
             el.addEventListener('loadeddata', () => {
                 if (el !== getAudio(activeDeck)) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
                 if (shouldBePlaying && !userPaused && el.paused && !el.ended) {
-                    const src = el.getAttribute('src') || '';
-                    if (src && !src.startsWith('data:audio/wav') && (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId)) {
+                    if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         safePlay(el, currentReqId);
                     }
                 }
@@ -1891,6 +1973,8 @@ window.__spDeck = window.__spDeck || (function() {
             });
             el.addEventListener('seeked', () => {
                 if (el !== getAudio(activeDeck)) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
                 syncMediaSessionPosition(true);
                 pushNativeMediaSync(true);
             });
@@ -1942,6 +2026,7 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
                 triggerState(true);
+                saveRecoverySnapshot(true);
                 if (!perfReported && perfStartMs > 0) {
                     perfReported = true;
                     const playingMs = Math.max(0, Math.round(performance.now() - perfStartMs));
@@ -1975,6 +2060,7 @@ window.__spDeck = window.__spDeck || (function() {
                     || Date.now() < suppressPauseUntilMs
                     || callerSnapshot === 'stopAll'
                     || callerSnapshot === 'playNow_replace'
+                    || callerSnapshot === 'prepareForNewTrack'
                     || callerSnapshot.startsWith('resetAudioDeck_');
                 logDeckLine(
                     '[Deck] pause event (userPaused=' + userPaused + ', tab=' + currentTab + ', active=' + activeDeck + ', gen=' + currentReqId + ', time=' + curT + 's, shouldPlay=' + shouldBePlaying + ', reason=' + callerSnapshot + ', internal=' + isInternalSwitchPause + ', stack=' + (lastPauseStack || 'native/browser') + ')'
@@ -2069,19 +2155,24 @@ window.__spDeck = window.__spDeck || (function() {
                         } else {
                             pushNativeMediaSync(false, true);
                         }
+                        saveRecoverySnapshot(false);
                     }
                 }
-                listenLastTime = cur;
-                checkLoopAB();
-                if (isFinite(dur) && dur > 0) {
-                    updateProgressUi(cur, dur);
-                    syncMediaSessionPosition(false);
-                    pushNativeMediaSync(false);
-                    checkAutoTransition();
+                if (hasRealSrc) {
+                    listenLastTime = cur;
+                    checkLoopAB();
+                    if (isFinite(dur) && dur > 0) {
+                        updateProgressUi(cur, dur);
+                        syncMediaSessionPosition(false);
+                        pushNativeMediaSync(false);
+                        checkAutoTransition();
+                    }
                 }
             });
             el.addEventListener('ended', () => {
                 if (el !== getAudio(activeDeck)) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
                 if (hasActiveLoopAB()) {
                     try { el.currentTime = loopA; } catch (_) {}
                     safePlay(el, currentReqId);
@@ -2151,6 +2242,48 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             unlockDecks();
         },
+        prepareForNewTrack() {
+            ensureAudioListeners();
+            userPaused = false;
+            shouldBePlaying = true;
+            suppressPauseUntilMs = Date.now() + 450;
+            resumeAnalyser();
+            const cur = getAudio(activeDeck);
+            if (!cur) return;
+            try {
+                if (!cur.paused) {
+                    suppressPauseNotify = true;
+                    notePauseReason('prepareForNewTrack');
+                    cur.pause();
+                    suppressPauseNotify = false;
+                }
+                // На iOS проигрываем 1 тихий сэмпл синхронно внутри реального пользовательского клика
+                // (до async-резолвера), чтобы WKWebView сохранил разрешение на автозапуск нового URL!
+                if (IS_IOS) {
+                    cur.playsInline = true;
+                    cur.setAttribute('playsinline', '');
+                    cur.setAttribute('webkit-playsinline', 'true');
+                    cur.removeAttribute('crossorigin');
+                    cur.src = SILENT_WAV;
+                    const pr = cur.play();
+                    if (pr && typeof pr.then === 'function') {
+                        pr.then(() => {
+                            deckUnlocked[activeDeck] = true;
+                            // Ставим тишину на паузу ТОЛЬКО если playNow ещё не успел подставить реальный трек!
+                            if ((cur.getAttribute('src') || '').startsWith('data:audio/wav')) {
+                                suppressPauseNotify = true;
+                                suppressPauseUntilMs = Date.now() + 250;
+                                notePauseReason('prepareForNewTrack');
+                                try { cur.pause(); } catch (_) {}
+                                finally { suppressPauseNotify = false; }
+                            }
+                        }).catch(() => {});
+                    }
+                }
+            } catch (_) {
+                suppressPauseNotify = false;
+            }
+        },
         clearPreload() {
             preloadedTrackId = '';
             preloadedNextSourced = null;
@@ -2174,7 +2307,14 @@ window.__spDeck = window.__spDeck || (function() {
             perfReported = false;
             preloadedTrackId = '';
             preloadedNextSourced = null;
-            shouldBePlaying = false;
+            // При смене трека (activeTrackId задан) НЕ сбрасываем целевое состояние в паузу:
+            // userPaused обязан оставаться false, а shouldBePlaying = true!
+            if (activeTrackId) {
+                userPaused = false;
+                shouldBePlaying = true;
+            } else {
+                shouldBePlaying = false;
+            }
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
@@ -2197,9 +2337,10 @@ window.__spDeck = window.__spDeck || (function() {
                 const d1 = getAudio(1);
                 if (d0) {
                     try {
+                        const d0Src = d0.getAttribute('src') || '';
                         if (!d0.paused) d0.pause();
                         try { d0.currentTime = 0; } catch (_) {}
-                        if (!(keepIosActiveEl && activeDeck === 0)) {
+                        if (!(keepIosActiveEl && activeDeck === 0) && d0Src) {
                             d0.removeAttribute('src');
                             d0.load();
                         }
@@ -2207,9 +2348,10 @@ window.__spDeck = window.__spDeck || (function() {
                 }
                 if (d1) {
                     try {
+                        const d1Src = d1.getAttribute('src') || '';
                         if (!d1.paused) d1.pause();
                         try { d1.currentTime = 0; } catch (_) {}
-                        if (!(keepIosActiveEl && activeDeck === 1)) {
+                        if (!(keepIosActiveEl && activeDeck === 1) && d1Src) {
                             d1.removeAttribute('src');
                             d1.load();
                         }
@@ -2335,18 +2477,24 @@ window.__spDeck = window.__spDeck || (function() {
                 resetProgressUi();
             }
 
-            // Гарантированно останавливаем и очищаем неактивную деку до запуска новой!
+            // Гарантированно останавливаем неактивную деку, но НЕ вызываем load() на пустой деке 1
+            // (на iOS вызов load() на втором <audio> прерывает медиа-сессию активной деки!).
             const inactive = getAudio(1 - activeDeck);
             deckFallbacks[1 - activeDeck] = [];
             deckTrackIds[1 - activeDeck] = '';
             setDeckGain(1 - activeDeck, 0, true);
             if (inactive) {
-                try {
-                    inactive.pause();
-                    inactive.currentTime = 0;
-                    inactive.removeAttribute('src');
-                    inactive.load();
-                } catch (_) {}
+                const inactSrc = inactive.getAttribute('src') || '';
+                if (!inactive.paused || inactSrc) {
+                    try {
+                        if (!inactive.paused) inactive.pause();
+                        inactive.currentTime = 0;
+                        if (inactSrc) {
+                            inactive.removeAttribute('src');
+                            inactive.load();
+                        }
+                    } catch (_) {}
+                }
             }
 
             if (!sourced || !sourced.streamUrl) {
@@ -2417,7 +2565,33 @@ window.__spDeck = window.__spDeck || (function() {
         },
         onAppDidBecomeActive() {
             ensureAudioListeners();
+            kickWebKitCompositorRepaint();
             resumeIfUnexpectedlyPaused('didBecomeActive');
+        },
+        restoreAfterProcessTerminate() {
+            ensureAudioListeners();
+            try {
+                const raw = localStorage.getItem('spotirust_deck_resume');
+                if (!raw) return;
+                const saved = JSON.parse(raw);
+                if (!saved || !saved.src || saved.userPaused || !saved.shouldPlay) return;
+                if (Date.now() - (Number(saved.ts) || 0) > 180000) return;
+                const cur = getAudio(activeDeck);
+                if (!cur) return;
+                const existingSrc = cur.getAttribute('src') || '';
+                if (existingSrc && !existingSrc.startsWith('data:audio/wav') && !cur.paused) return;
+                localStorage.removeItem('spotirust_deck_resume');
+                logDeckLine('[Deck] restoring track after WKWebView WebContent reload (time=' + Number(saved.time || 0).toFixed(1) + 's)');
+                activeTrackId = String(saved.trackId || '');
+                deckTrackIds[activeDeck] = activeTrackId;
+                deckFallbacks[activeDeck] = Array.isArray(saved.fallbacks) ? saved.fallbacks.slice() : [];
+                userPaused = false;
+                shouldBePlaying = true;
+                pendingSeekSec = isFinite(Number(saved.time)) && Number(saved.time) > 1 ? Number(saved.time) : null;
+                cur.src = String(saved.src);
+                applyRateToElement(cur);
+                safePlay(cur, currentReqId, 0);
+            } catch (_) {}
         },
         systemPause(reason) {
             ensureAudioListeners();
@@ -2463,6 +2637,7 @@ window.__spDeck = window.__spDeck || (function() {
             syncMediaSessionPosition(true, false);
             pushNativeMediaSync(false, false);
             triggerState(false);
+            saveRecoverySnapshot(true);
         },
         stopAndReset() {
             currentReqId++;
@@ -2502,6 +2677,7 @@ window.__spDeck = window.__spDeck || (function() {
             syncMediaSessionPlaybackState(false);
             updateImmersiveProgress(0, 0);
             syncClipVideo(0, false);
+            try { localStorage.removeItem('spotirust_deck_resume'); } catch (_) {}
         },
         toggle() {
             ensureAudioListeners();
@@ -2530,6 +2706,7 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true, false);
                 pushNativeMediaSync(false, false);
                 triggerState(false);
+                saveRecoverySnapshot(true);
             }
         },
         seek(pct) {
@@ -3111,8 +3288,9 @@ if (!window.__spEscFsBound) {
         }
     });
 }
-"#,
-        );
+"#
+        });
+        let _ = document::eval(deck_js);
 
         // Инициализация сохранённых параметров аудиодвижка, темы, Discord RPC и Windows SMTC
         let init_cf = *state.crossfade_secs.read();
@@ -3560,6 +3738,7 @@ if (!window.__spEscFsBound) {
             }
 
             // 3. НИЖНЯЯ ПАНЕЛЬ ПЛЕЕРА (80px, десктоп) + МОБИЛЬНЫЙ ХРОМ (< 900px)
+            DeckEngineBootstrap {}
             PlayerBar {}
             MobileChrome {}
 

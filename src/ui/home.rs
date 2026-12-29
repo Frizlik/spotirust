@@ -92,6 +92,7 @@ pub fn HomeView() -> Element {
                     div { class: "quick-grid",
                         div {
                             class: "quick-tile",
+                            "data-sp-play-track": "1",
                             onclick: move |_| state.start_my_wave(),
                             div { class: "quick-tile-box quick-tile-wave",
                                 WaveIcon { size: 24 }
@@ -122,6 +123,7 @@ pub fn HomeView() -> Element {
                             }
                             div {
                                 class: "quick-play",
+                                "data-sp-play-track": "1",
                                 onclick: move |ev| {
                                     ev.stop_propagation();
                                     state.open_liked(true);
@@ -139,6 +141,7 @@ pub fn HomeView() -> Element {
                                 div { class: "quick-tile-name", "{pl.name}" }
                                 div {
                                     class: "quick-play",
+                                    "data-sp-play-track": "1",
                                     onclick: move |ev| {
                                         ev.stop_propagation();
                                         state.open_playlist(pl_play.clone(), true);
@@ -194,6 +197,7 @@ pub fn HomeView() -> Element {
                         // Первая карточка — Моя волна
                         div {
                             class: "card",
+                            "data-sp-play-track": "1",
                             onclick: move |_| state.start_my_wave(),
                             div { class: "card-img-wrap",
                                 div {
@@ -222,6 +226,7 @@ pub fn HomeView() -> Element {
                                     img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                     div {
                                         class: "card-play",
+                                        "data-sp-play-track": "1",
                                         onclick: move |ev| {
                                             ev.stop_propagation();
                                             state.open_playlist(pl_play.clone(), true);
@@ -255,6 +260,7 @@ pub fn HomeView() -> Element {
                                         img { src: "{thumb_cover_url(&alb.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
+                                            "data-sp-play-track": "1",
                                             onclick: move |ev| {
                                                 ev.stop_propagation();
                                                 state.open_album(alb_play.clone(), String::new(), "Альбом".into(), true);
@@ -289,6 +295,7 @@ pub fn HomeView() -> Element {
                                         img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                         div {
                                             class: "card-play",
+                                            "data-sp-play-track": "1",
                                             onclick: move |ev| {
                                                 ev.stop_propagation();
                                                 state.open_playlist(pl_play.clone(), true);
@@ -328,6 +335,7 @@ pub fn HomeView() -> Element {
                                                     img { src: "{thumb_cover_url(&pl.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                     div {
                                                         class: "card-play",
+                                                        "data-sp-play-track": "1",
                                                         onclick: move |ev| {
                                                             ev.stop_propagation();
                                                             state.open_playlist(pl_play.clone(), true);
@@ -386,6 +394,7 @@ pub fn HomeView() -> Element {
                                                     img { src: "{thumb_cover_url(&alb.cover_url, false)}", loading: "lazy", decoding: "async" }
                                                     div {
                                                         class: "card-play",
+                                                        "data-sp-play-track": "1",
                                                         onclick: move |ev| {
                                                             ev.stop_propagation();
                                                             state.open_album(alb_play.clone(), String::new(), "Альбом".into(), true);
@@ -406,6 +415,7 @@ pub fn HomeView() -> Element {
                                             div {
                                                 key: "rec-tr-{tr.id}",
                                                 class: "card",
+                                                "data-sp-play-track": "1",
                                                 onclick: move |_| {
                                                     let mut tracks = { state.recent_tracks.read().clone() };
                                                     if !tracks.iter().any(|t| t.id == tr_open.id) {

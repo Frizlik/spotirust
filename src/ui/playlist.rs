@@ -142,6 +142,7 @@ pub fn PlaylistView() -> Element {
                 button {
                     class: "big-play-btn",
                     title: "Воспроизвести",
+                    "data-sp-play-track": "1",
                     onclick: move |_| {
                         if let Some(tr0) = first_visible_track.clone() {
                             state.play_track_in_queue(tr0);
@@ -154,6 +155,7 @@ pub fn PlaylistView() -> Element {
                 button {
                     class: if is_shuffle { "icon-btn on" } else { "icon-btn" },
                     title: "Перемешать (честный Fisher-Yates)",
+                    "data-sp-play-track": "1",
                     onclick: move |_| {
                         state.shuffle_and_play_list(queue_for_shuffle.clone());
                     },
@@ -263,6 +265,7 @@ pub fn PlaylistView() -> Element {
                         div {
                             key: "{row_key}",
                             class: if is_cur { "track-row playing" } else { "track-row" },
+                            "data-sp-play-track": "1",
                             onmouseenter: move |_| state.schedule_hover_preresolve(tr_hover.clone()),
                             onclick: move |_| state.play_track_in_queue(tr_play.clone()),
                             oncontextmenu: move |ev| {
