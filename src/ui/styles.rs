@@ -1158,6 +1158,12 @@ body.dynamic-theme .home-grad,
 .cinema-player-sub { font-size: 11.5px; color: var(--text-subdued); }
 .cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
 .cinema-video-el { width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; }
+.cinema-floating-back { position: absolute; top: 16px; left: 16px; z-index: 980; display: inline-flex; align-items: center; gap: 6px; padding: 9px 15px; border-radius: 9999px; border: 1px solid rgba(255,255,255,0.22); background: rgba(12,12,16,0.72); color: #fff; font-size: 13px; font-weight: 800; cursor: pointer; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: 0 8px 24px rgba(0,0,0,0.48); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.14s ease, background 0.14s ease; }
+.cinema-player-overlay.hud-visible .cinema-floating-back,
+.cinema-player-overlay.is-paused .cinema-floating-back,
+.cinema-video-stage:hover .cinema-floating-back { opacity: 1; pointer-events: auto; }
+.cinema-floating-back:hover { background: rgba(229,9,20,0.88); transform: scale(1.03); }
+.cinema-error-toast { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 985; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px); padding: 10px 14px; border-radius: 12px; background: rgba(28,14,18,0.92); border: 1px solid rgba(243,114,127,0.42); color: #ffd4d8; font-size: 12.5px; font-weight: 600; backdrop-filter: blur(12px); }
 .cinema-player-controls-bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 10px 18px; background: rgba(12,12,16,0.95); border-top: 1px solid rgba(255,255,255,0.08); }
 .cinema-ctrl-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .cinema-ctrl-label { font-size: 12px; font-weight: 700; color: var(--text-subdued); margin-right: 2px; }

@@ -3581,21 +3581,42 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
     let hlsInst = null;
     let activeVideo = null;
     let progressTimer = null;
+    let loadWatchdog = null;
+    let hudTimer = null;
     let hlsScriptPromise = null;
+    let activeUrlForLog = '';
     const IS_IOS_C = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    const HLS_CDNS = [
+        'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js',
+        'https://unpkg.com/hls.js@1.5.15/dist/hls.min.js',
+        'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.15/hls.min.js'
+    ];
+
+    function loadScriptUrl(src, timeoutMs) {
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+            const s = document.createElement('script');
+            s.src = src;
+            s.async = true;
+            const t = setTimeout(() => finish(false), timeoutMs || 4000);
+            s.onload = () => { clearTimeout(t); finish(!!window.Hls); };
+            s.onerror = () => { clearTimeout(t); finish(false); };
+            document.head.appendChild(s);
+        });
+    }
 
     function loadHlsJs() {
         if (window.Hls) return Promise.resolve(window.Hls);
         if (hlsScriptPromise) return hlsScriptPromise;
-        hlsScriptPromise = new Promise((resolve) => {
-            const s = document.createElement('script');
-            s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
-            s.async = true;
-            s.onload = () => resolve(window.Hls || null);
-            s.onerror = () => resolve(null);
-            document.head.appendChild(s);
-        });
+        hlsScriptPromise = (async () => {
+            for (const cdn of HLS_CDNS) {
+                const ok = await loadScriptUrl(cdn, 4000);
+                if (ok && window.Hls) return window.Hls;
+            }
+            return null;
+        })();
         return hlsScriptPromise;
     }
 
@@ -3604,6 +3625,42 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
         if (!inp) return;
         inp.value = String(val);
         inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function clearWatchdog() {
+        if (loadWatchdog) {
+            clearTimeout(loadWatchdog);
+            loadWatchdog = null;
+        }
+    }
+
+    function armWatchdog(video, url, reasonPrefix) {
+        clearWatchdog();
+        loadWatchdog = setTimeout(() => {
+            loadWatchdog = null;
+            if (activeVideo !== video) return;
+            if (video.readyState >= 2 && !video.error) return;
+            const msg = (reasonPrefix || 'timeout_6s');
+            try { console.warn('[Cinema] provider=player url=' + url + ' status=' + msg); } catch (_) {}
+            dispatchHiddenInput('sp-cinema-stream-error', msg + '|' + Date.now());
+        }, 6500);
+    }
+
+    function bumpHud(pausedNow) {
+        const ov = document.querySelector('.cinema-player-overlay');
+        if (!ov) return;
+        ov.classList.add('hud-visible');
+        ov.classList.toggle('is-paused', !!pausedNow);
+        if (hudTimer) { clearTimeout(hudTimer); hudTimer = null; }
+        if (!pausedNow) {
+            hudTimer = setTimeout(() => {
+                hudTimer = null;
+                const el = document.querySelector('.cinema-player-overlay');
+                if (el && activeVideo && !activeVideo.paused) {
+                    el.classList.remove('hud-visible');
+                }
+            }, 3200);
+        }
     }
 
     function reportProgress(v) {
@@ -3629,7 +3686,6 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
                 const br = Number(l && l.bitrate) || 0;
                 return { idx, h, br, label: formatHeightLabel(h, idx) };
             });
-            // Убираем дубликаты одного разрешения, оставляя поток с максимальным битрейтом, и сортируем от высокого к низкому
             const byHeight = new Map();
             for (const item of raw) {
                 const key = item.h > 0 ? ('h' + item.h) : ('i' + item.idx);
@@ -3667,6 +3723,7 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
     }
 
     function cleanupHls() {
+        clearWatchdog();
         if (progressTimer) {
             clearInterval(progressTimer);
             progressTimer = null;
@@ -3681,20 +3738,23 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
         cleanupHls();
         if (!video || !url) return;
         activeVideo = video;
+        activeUrlForLog = url;
         const startAt = (isFinite(Number(seekSec)) && Number(seekSec) > 1.5) ? Number(seekSec) : 0;
         const shouldPlay = (autoPlayFlag !== false);
         const subIdx = (typeof defaultSubIdx === 'number') ? defaultSubIdx : -1;
 
-        // Сбрасываем старые списки уровней HLS до разбора нового потока
         dispatchHiddenInput('sp-cinema-hls-levels', '');
         dispatchHiddenInput('sp-cinema-hls-active-info', '');
         dispatchHiddenInput('sp-cinema-hls-audio', '');
+        bumpHud(true);
 
         // Всегда ставим музыкальный плеер на паузу (`userPaused = true`), не сбрасывая очередь
         try { window.__spDeck?.pause(); } catch (_) {}
+        try { console.log('[Cinema] provider=player url=' + url + ' status=loading isHls=' + (!!isHls)); } catch (_) {}
 
         let seekApplied = false;
         const applyStartAndPlay = () => {
+            clearWatchdog();
             if (!seekApplied && startAt > 1.5) {
                 seekApplied = true;
                 try {
@@ -3714,6 +3774,12 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             }
         };
 
+        video.onplaying = () => {
+            clearWatchdog();
+            bumpHud(false);
+            try { console.log('[Cinema] provider=player url=' + activeUrlForLog + ' status=playing'); } catch (_) {}
+        };
+        video.onloadeddata = () => clearWatchdog();
         video.onplay = () => {
             try {
                 if (window.__spDeck && window.__spDeck.isPlaying && window.__spDeck.isPlaying()) {
@@ -3721,12 +3787,24 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
                 }
             } catch (_) {}
         };
-        video.onpause = () => reportProgress(video);
+        video.onpause = () => {
+            bumpHud(true);
+            reportProgress(video);
+        };
+        video.onerror = () => {
+            if (activeVideo !== video) return;
+            clearWatchdog();
+            const code = (video.error && video.error.code) ? video.error.code : 0;
+            try { console.warn('[Cinema] provider=video url=' + activeUrlForLog + ' status=media_err_' + code); } catch (_) {}
+            dispatchHiddenInput('sp-cinema-stream-error', 'media_err_' + code + '|' + Date.now());
+        };
         progressTimer = setInterval(() => {
             if (activeVideo && !activeVideo.paused && !activeVideo.ended) {
                 reportProgress(activeVideo);
             }
         }, 5000);
+
+        armWatchdog(video, url, 'timeout_6s');
 
         const wantsHls = !!isHls || /\.m3u8(\?|$)/i.test(url);
         const nativeHls = !!(video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl'));
@@ -3744,7 +3822,6 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
                         reportHlsLevels(lvls);
                         const aTracks = hls.audioTracks || [];
                         if (aTracks.length > 0) {
-                            // Приоритет русской аудиодорожки внутри HLS
                             const ruIdx = aTracks.findIndex((t) => {
                                 const l = String((t && t.lang) || '').toLowerCase();
                                 const n = String((t && t.name) || '').toLowerCase();
@@ -3769,18 +3846,26 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
                             reportHlsAudioTracks(hls.audioTracks, hls.audioTrack);
                         }
                     });
+                    hls.on(HlsLib.Events.ERROR, (_ev, data) => {
+                        if (data && data.fatal) {
+                            clearWatchdog();
+                            const det = String(data.details || data.type || 'hls_fatal');
+                            try { console.warn('[Cinema] provider=hls.js url=' + activeUrlForLog + ' status=' + det); } catch (_) {}
+                            dispatchHiddenInput('sp-cinema-stream-error', 'hls_' + det + '|' + Date.now());
+                        }
+                    });
                 } else {
-                    video.src = url;
-                    video.load();
-                    video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
+                    clearWatchdog();
+                    try { console.warn('[Cinema] provider=hls.js url=' + url + ' status=hls_unavailable'); } catch (_) {}
+                    dispatchHiddenInput('sp-cinema-stream-error', 'hls_unavailable|' + Date.now());
                 }
             });
         } else {
-            // iOS нативно играет .m3u8 в <video>, а Desktop/Android играют прямой .mp4
             video.src = url;
             video.load();
             video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
             video.addEventListener('canplay', () => {
+                clearWatchdog();
                 if (!seekApplied && startAt > 1.5) applyStartAndPlay();
             }, { once: true });
         }
@@ -3798,6 +3883,9 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             const curPos = isFinite(v.currentTime) ? v.currentTime : 0;
             const shouldPlay = !v.paused;
             attachSource(v, String(url || ''), !!isHls, curPos, shouldPlay, (typeof defaultSubIdx === 'number') ? defaultSubIdx : -1);
+        },
+        pokeHud() {
+            bumpHud(activeVideo ? !!activeVideo.paused : true);
         },
         setHlsLevel(idx) {
             if (hlsInst) {
@@ -3818,9 +3906,13 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             applySubtitleSelection(v, idx);
         },
         detach() {
+            if (hudTimer) { clearTimeout(hudTimer); hudTimer = null; }
             if (activeVideo) {
                 reportProgress(activeVideo);
                 try {
+                    activeVideo.onerror = null;
+                    activeVideo.onplaying = null;
+                    activeVideo.onpause = null;
                     activeVideo.pause();
                     activeVideo.removeAttribute('src');
                     activeVideo.load();
@@ -3839,6 +3931,12 @@ if (!window.__spEscFsBound) {
         const tag = t ? String(t.tagName || '').toUpperCase() : '';
         const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable);
         if (e.key === 'Escape') {
+            const cinemaClose = document.getElementById('sp-cinema-close-trigger');
+            if (cinemaClose) {
+                e.preventDefault();
+                cinemaClose.click();
+                return;
+            }
             const btn = document.getElementById('sp-exit-lyrics-fs');
             if (btn) btn.click();
             return;

@@ -1,22 +1,53 @@
-//! Клиент каталога Netflix через TMDB API (`with_watch_providers=8&watch_region=US|RU`,
-//! язык `ru-RU` с фолбэком на `en-US`) + встроенный публичный фолбэк (TVMaze / iTunes),
-//! чтобы вкладка «Кино» работала сразу без обязательной авторизации и ключа.
+//! Каталог фильмов и сериалов для вкладки «Кино»:
+//! - Работает **сразу из коробки без API-ключа** через открытый Cinemeta API (`v3-cinemeta.strem.io`:
+//!   полная база популярных фильмов, сериалов, новинок, глобальный поиск, постеры, бэкдропы,
+//!   рейтинги IMDB, YouTube-трейлеры, сезоны и серии) + фолбэк TVMaze.
+//! - Если пользователь опционально указал свой TMDB API Key в Настройках, автоматически
+//!   используется TMDB v3 API (`with_watch_providers=8`, регион `RU`/`US`, язык `ru-RU` с фолбэком `en-US`).
 
 use crate::cinema::{
     load_cached_catalog, now_unix_secs, save_cached_catalog, CinemaCatalog, CinemaDetail,
     CinemaEpisode, CinemaItem, CinemaMediaType, CinemaSeason,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const TMDB_IMG_POSTER: &str = "https://image.tmdb.org/t/p/w500";
 const TMDB_IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/w1280";
+const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
 const CATALOG_CACHE_TTL_SECS: u64 = 6 * 3600;
 
 fn http() -> &'static reqwest::Client {
     crate::http_client::fast_search_client()
+}
+
+fn translate_genre_ru(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "action" => "Боевик",
+        "adventure" => "Приключения",
+        "animation" => "Мультфильм",
+        "comedy" => "Комедия",
+        "crime" => "Криминал",
+        "documentary" => "Документальный",
+        "drama" => "Драма",
+        "family" => "Семейный",
+        "fantasy" => "Фэнтези",
+        "history" => "История",
+        "horror" => "Ужасы",
+        "music" | "musical" => "Музыка",
+        "mystery" => "Детектив",
+        "romance" => "Мелодрама",
+        "sci-fi" | "science fiction" => "Фантастика",
+        "thriller" => "Триллер",
+        "war" => "Военный",
+        "western" => "Вестерн",
+        "biography" => "Биография",
+        "sport" => "Спорт",
+        other => return other.to_string(),
+    }
+    .to_string()
 }
 
 fn tmdb_genre_name_ru(id: u64) -> Option<&'static str> {
@@ -54,6 +85,159 @@ fn tmdb_image(prefix: &str, path: Option<&str>) -> String {
     }
 }
 
+fn numeric_id_from_imdb(imdb_id: &str) -> u64 {
+    imdb_id
+        .trim_start_matches("tt")
+        .parse::<u64>()
+        .unwrap_or_else(|_| {
+            imdb_id
+                .bytes()
+                .fold(1469598103934665603u64, |acc, b| acc.wrapping_mul(1099511628211) ^ (b as u64))
+        })
+}
+
+fn parse_runtime_min(raw: Option<&str>) -> u32 {
+    let Some(s) = raw else {
+        return 0;
+    };
+    let digits: String = s.chars().take_while(|c| !c.is_alphabetic()).filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().unwrap_or(0)
+}
+
+/// Парсит элемент из открытого Cinemeta API (`v3-cinemeta.strem.io`).
+pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) -> Option<CinemaItem> {
+    let imdb_raw = val
+        .get("imdb_id")
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let title = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let media_type = match val.get("type").and_then(|v| v.as_str()) {
+        Some("movie") => CinemaMediaType::Movie,
+        Some("series") => CinemaMediaType::Tv,
+        _ => default_type,
+    };
+    let id = val
+        .get("moviedb_id")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| numeric_id_from_imdb(imdb_raw));
+    let overview = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let year = val
+        .get("year")
+        .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
+        .or_else(|| {
+            val.get("releaseInfo")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(4).collect())
+        })
+        .or_else(|| {
+            val.get("released")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().take(4).collect())
+        })
+        .unwrap_or_default()
+        .chars()
+        .take(4)
+        .collect();
+    let rating = val
+        .get("imdbRating")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .unwrap_or(0.0);
+    let poster_url = val
+        .get("poster")
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace("/poster/small/", "/poster/medium/"))
+        .unwrap_or_else(|| format!("https://images.metahub.space/poster/medium/{imdb_raw}/img"));
+    let backdrop_url = val
+        .get("background")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://images.metahub.space/background/medium/{imdb_raw}/img"));
+
+    let genres = val
+        .get("genres")
+        .or_else(|| val.get("genre"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.as_str())
+                .map(translate_genre_ru)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let trailer_youtube_key = val
+        .get("trailers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|t| t.get("source").and_then(|s| s.as_str()).filter(|s| s.len() == 11))
+        })
+        .or_else(|| {
+            val.get("trailerStreams")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|t| t.get("ytId").and_then(|s| s.as_str()).filter(|s| s.len() == 11))
+                })
+        })
+        .map(ToString::to_string);
+
+    Some(CinemaItem {
+        id,
+        media_type,
+        title: title.clone(),
+        original_title: title,
+        overview,
+        poster_url,
+        backdrop_url,
+        year,
+        rating,
+        genres,
+        imdb_id: Some(imdb_raw.to_string()),
+        catalog_source: "cinemeta".to_string(),
+        trailer_youtube_key,
+    })
+}
+
+async fn cinemeta_get_json(path: &str) -> Option<Value> {
+    let url = format!("{CINEMETA_BASE}{path}");
+    let resp = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+fn parse_cinemeta_list(val: Option<Value>, default_type: CinemaMediaType, limit: usize) -> Vec<CinemaItem> {
+    val.and_then(|v| v.get("metas").and_then(|m| m.as_array()).cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| parse_cinemeta_item(m, default_type))
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn tmdb_get_json(api_key: &str, path_and_query: &str) -> Result<Value, String> {
     let key = api_key.trim();
     if key.is_empty() {
@@ -70,7 +254,7 @@ async fn tmdb_get_json(api_key: &str, path_and_query: &str) -> Result<Value, Str
     if is_bearer {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = tokio::time::timeout(Duration::from_secs(9), req.send())
+    let resp = tokio::time::timeout(Duration::from_secs(8), req.send())
         .await
         .map_err(|_| "Таймаут запроса к TMDB API".to_string())?
         .map_err(|e| format!("Ошибка сети TMDB API: {e}"))?;
@@ -165,6 +349,7 @@ pub(crate) fn parse_tmdb_item(val: &Value, default_type: Option<CinemaMediaType>
         genres,
         imdb_id: None,
         catalog_source: "tmdb".to_string(),
+        trailer_youtube_key: None,
     })
 }
 
@@ -174,7 +359,7 @@ fn parse_tmdb_list(val: &Value, default_type: Option<CinemaMediaType>) -> Vec<Ci
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| parse_tmdb_item(item, default_type))
-                .take(20)
+                .take(24)
                 .collect()
         })
         .unwrap_or_default()
@@ -184,7 +369,7 @@ fn merge_en_fallback(ru_items: Vec<CinemaItem>, en_items: Vec<CinemaItem>) -> Ve
     if ru_items.is_empty() {
         return en_items;
     }
-    let en_map: std::collections::HashMap<(CinemaMediaType, u64), CinemaItem> = en_items
+    let en_map: HashMap<(CinemaMediaType, u64), CinemaItem> = en_items
         .into_iter()
         .map(|i| ((i.media_type, i.id), i))
         .collect();
@@ -230,8 +415,9 @@ async fn fetch_tmdb_list_with_en_fallback(
     merge_en_fallback(ru_list, en_list)
 }
 
-/// Загружает подборки Netflix (`with_watch_providers=8`, регион `RU`/`US`, язык `ru-RU` + `en-US` фолбэк)
-/// с кэшированием в памяти и на диске. При отсутствии TMDB ключа использует живой публичный фолбэк (TVMaze + iTunes).
+/// Загружает полный каталог фильмов и сериалов (популярное, новинки, тренды) с кэшем на диске:
+/// - При заданном TMDB API Key — TMDB v3 Netflix (`with_watch_providers=8`, `ru-RU` + `en-US`).
+/// - Без ключа — сразу из коробки через открытый Cinemeta API (`v3-cinemeta.strem.io`) + фолбэк TVMaze.
 pub async fn fetch_netflix_catalog(
     api_key: &str,
     region: &str,
@@ -245,7 +431,7 @@ pub async fn fetch_netflix_catalog(
     let has_key = !api_key.trim().is_empty();
     let cache_key = format!(
         "{}_{}",
-        if has_key { "tmdb" } else { "public" },
+        if has_key { "tmdb" } else { "cinemeta_v2" },
         norm_region.to_lowercase()
     );
     if !force_refresh {
@@ -255,7 +441,6 @@ pub async fn fetch_netflix_catalog(
     }
 
     if has_key {
-        // Если регион RU даёт пустые результаты для провайдера 8, автоматически подтягиваем US-подборку Netflix на русском языке!
         let watch_reg = norm_region;
         let movies_ep = format!(
             "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&sort_by=popularity.desc&include_adult=false"
@@ -266,15 +451,14 @@ pub async fn fetch_netflix_catalog(
         let new_ep = format!(
             "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&sort_by=primary_release_date.desc&vote_count.gte=20&include_adult=false"
         );
-        let trend_tv_ep = format!(
-            "/discover/tv?with_watch_providers=8&watch_region=US&sort_by=vote_count.desc&include_adult=false"
-        );
+        let trend_tv_ep =
+            "/discover/tv?with_watch_providers=8&watch_region=US&sort_by=vote_count.desc&include_adult=false";
 
         let (mut popular_movies, mut popular_tv, mut new_releases, trend_tv) = tokio::join!(
             fetch_tmdb_list_with_en_fallback(api_key, &movies_ep, Some(CinemaMediaType::Movie)),
             fetch_tmdb_list_with_en_fallback(api_key, &tv_ep, Some(CinemaMediaType::Tv)),
             fetch_tmdb_list_with_en_fallback(api_key, &new_ep, Some(CinemaMediaType::Movie)),
-            fetch_tmdb_list_with_en_fallback(api_key, &trend_tv_ep, Some(CinemaMediaType::Tv)),
+            fetch_tmdb_list_with_en_fallback(api_key, trend_tv_ep, Some(CinemaMediaType::Tv)),
         );
 
         if popular_movies.is_empty() && watch_reg != "US" {
@@ -304,7 +488,7 @@ pub async fn fetch_netflix_catalog(
 
         let mut trending = Vec::new();
         let mut seen = HashSet::new();
-        for i in 0..12 {
+        for i in 0..14 {
             if let Some(m) = popular_movies.get(i) {
                 if seen.insert((m.media_type, m.id)) {
                     trending.push(m.clone());
@@ -331,10 +515,56 @@ pub async fn fetch_netflix_catalog(
         }
     }
 
-    // Живой публичный каталог без ключа (TVMaze Netflix Shows + iTunes Movies)
-    let public_cat = fetch_public_catalog(norm_region).await?;
-    save_cached_catalog(&cache_key, &public_cat);
-    Ok(public_cat)
+    // Полный каталог без ключа через Cinemeta (`v3-cinemeta.strem.io`)
+    let cat = fetch_cinemeta_catalog(norm_region).await?;
+    save_cached_catalog(&cache_key, &cat);
+    Ok(cat)
+}
+
+async fn fetch_cinemeta_catalog(region: &str) -> Result<CinemaCatalog, String> {
+    let (top_mv_j, top_tv_j, year_mv_j, rated_mv_j) = tokio::join!(
+        cinemeta_get_json("/catalog/movie/top.json"),
+        cinemeta_get_json("/catalog/series/top.json"),
+        cinemeta_get_json("/catalog/movie/year.json"),
+        cinemeta_get_json("/catalog/movie/imdbRating.json"),
+    );
+
+    let popular_movies = parse_cinemeta_list(top_mv_j, CinemaMediaType::Movie, 30);
+    let popular_tv = parse_cinemeta_list(top_tv_j, CinemaMediaType::Tv, 30);
+    let mut new_releases = parse_cinemeta_list(year_mv_j, CinemaMediaType::Movie, 24);
+    if new_releases.is_empty() {
+        new_releases = parse_cinemeta_list(rated_mv_j, CinemaMediaType::Movie, 24);
+    }
+
+    let mut trending = Vec::new();
+    let mut seen = HashSet::new();
+    for i in 0..15 {
+        if let Some(m) = popular_movies.get(i) {
+            if seen.insert((m.media_type, m.id)) {
+                trending.push(m.clone());
+            }
+        }
+        if let Some(t) = popular_tv.get(i) {
+            if seen.insert((t.media_type, t.id)) {
+                trending.push(t.clone());
+            }
+        }
+    }
+
+    if !trending.is_empty() || !popular_movies.is_empty() || !popular_tv.is_empty() {
+        return Ok(CinemaCatalog {
+            trending,
+            popular_movies,
+            popular_tv,
+            new_releases,
+            region: region.to_string(),
+            source: "Cinemeta • Фильмы и сериалы".to_string(),
+            fetched_at_unix: now_unix_secs(),
+        });
+    }
+
+    // Последний фолбэк: TVMaze
+    fetch_tvmaze_fallback_catalog(region).await
 }
 
 fn strip_html_tags(raw: &str) -> String {
@@ -391,7 +621,8 @@ fn parse_tvmaze_show(v: &Value) -> Option<CinemaItem> {
         .and_then(|a| a.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|g| g.as_str().map(ToString::to_string))
+                .filter_map(|g| g.as_str())
+                .map(translate_genre_ru)
                 .collect()
         })
         .unwrap_or_default();
@@ -414,160 +645,50 @@ fn parse_tvmaze_show(v: &Value) -> Option<CinemaItem> {
         genres,
         imdb_id,
         catalog_source: "tvmaze".to_string(),
+        trailer_youtube_key: None,
     })
 }
 
-fn parse_itunes_movie(v: &Value) -> Option<CinemaItem> {
-    let id = v.get("trackId")?.as_u64()?;
-    let title = v.get("trackName")?.as_str()?.trim().to_string();
-    if title.is_empty() {
-        return None;
-    }
-    let art = v
-        .get("artworkUrl100")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .replace("100x100bb", "600x600bb");
-    let overview = v
-        .get("longDescription")
-        .or_else(|| v.get("shortDescription"))
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let year = v
-        .get("releaseDate")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .chars()
-        .take(4)
-        .collect::<String>();
-    let genre = v
-        .get("primaryGenreName")
-        .and_then(|s| s.as_str())
-        .map(|s| vec![s.to_string()])
-        .unwrap_or_default();
-    Some(CinemaItem {
-        id,
-        media_type: CinemaMediaType::Movie,
-        title: title.clone(),
-        original_title: title,
-        overview,
-        poster_url: art.clone(),
-        backdrop_url: art,
-        year,
-        rating: 7.5,
-        genres: genre,
-        imdb_id: None,
-        catalog_source: "itunes".to_string(),
-    })
-}
-
-async fn fetch_public_catalog(region: &str) -> Result<CinemaCatalog, String> {
-    let country = if region.eq_ignore_ascii_case("RU") {
-        "ru"
-    } else {
-        "us"
-    };
-    let tv_fut = async {
-        let mut netflix_shows = Vec::new();
-        let mut top_shows = Vec::new();
-        for page in [0u32, 1u32] {
-            let url = format!("https://api.tvmaze.com/shows?page={page}");
-            if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send()).await {
-                if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
-                    for s in arr {
-                        let is_netflix = s
-                            .pointer("/webChannel/name")
-                            .and_then(|v| v.as_str())
-                            .map(|n| n.eq_ignore_ascii_case("Netflix"))
-                            .unwrap_or(false);
-                        if let Some(item) = parse_tvmaze_show(&s) {
-                            if item.poster_url.is_empty() {
-                                continue;
-                            }
-                            if is_netflix {
-                                netflix_shows.push(item);
-                            } else if item.rating >= 8.0 && top_shows.len() < 30 {
-                                top_shows.push(item);
-                            }
-                        }
+async fn fetch_tvmaze_fallback_catalog(region: &str) -> Result<CinemaCatalog, String> {
+    let mut shows = Vec::new();
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_secs(7),
+        http().get("https://api.tvmaze.com/shows?page=0").send(),
+    )
+    .await
+    {
+        if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
+            for s in arr {
+                if let Some(item) = parse_tvmaze_show(&s) {
+                    if !item.poster_url.is_empty() {
+                        shows.push(item);
                     }
+                }
+                if shows.len() >= 24 {
+                    break;
                 }
             }
         }
-        netflix_shows.sort_by(|a, b| {
-            b.rating
-                .partial_cmp(&a.rating)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if netflix_shows.len() < 12 {
-            netflix_shows.extend(top_shows);
-        }
-        netflix_shows.truncate(20);
-        netflix_shows
-    };
-
-    let movies_fut = async {
-        let url = format!(
-            "https://itunes.apple.com/search?media=movie&term=action&country={country}&limit=20"
-        );
-        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send()).await else {
-            return Vec::new();
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return Vec::new();
-        };
-        val.get("results")
-            .and_then(|r| r.as_array())
-            .map(|arr| arr.iter().filter_map(parse_itunes_movie).take(20).collect())
-            .unwrap_or_default()
-    };
-
-    let new_fut = async {
-        let url = format!(
-            "https://itunes.apple.com/search?media=movie&term=2025&country={country}&limit=20"
-        );
-        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send()).await else {
-            return Vec::new();
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return Vec::new();
-        };
-        val.get("results")
-            .and_then(|r| r.as_array())
-            .map(|arr| arr.iter().filter_map(parse_itunes_movie).take(20).collect())
-            .unwrap_or_default()
-    };
-
-    let (popular_tv, popular_movies, new_releases) = tokio::join!(tv_fut, movies_fut, new_fut);
-    let mut trending = Vec::new();
-    for i in 0..10 {
-        if let Some(t) = popular_tv.get(i) {
-            trending.push(t.clone());
-        }
-        if let Some(m) = popular_movies.get(i) {
-            trending.push(m.clone());
-        }
     }
-    if trending.is_empty() && popular_tv.is_empty() && popular_movies.is_empty() {
-        return Err("Не удалось загрузить каталог «Кино». Проверь сеть или укажи TMDB API Key в Настройках.".to_string());
+    if shows.is_empty() {
+        return Err("Не удалось загрузить каталог «Кино». Проверь подключение к интернету.".to_string());
     }
     Ok(CinemaCatalog {
-        trending,
-        popular_movies,
-        popular_tv,
-        new_releases,
+        trending: shows.clone(),
+        popular_movies: Vec::new(),
+        popular_tv: shows,
+        new_releases: Vec::new(),
         region: region.to_string(),
-        source: "Открытый каталог (укажи TMDB API Key для полного Netflix)".to_string(),
+        source: "Каталог «Кино»".to_string(),
         fetched_at_unix: now_unix_secs(),
     })
 }
 
+/// Глобальный поиск по всем фильмам и сериалам (работает без ключа через Cinemeta + TVMaze; с ключом — через TMDB).
 pub async fn search_catalog(
     api_key: &str,
     query: &str,
-    region: &str,
+    _region: &str,
 ) -> Result<Vec<CinemaItem>, String> {
     let q = query.trim();
     if q.is_empty() {
@@ -581,41 +702,53 @@ pub async fn search_catalog(
         }
     }
 
-    let country = if region.eq_ignore_ascii_case("RU") {
-        "ru"
-    } else {
-        "us"
-    };
-    let tv_url = format!("https://api.tvmaze.com/search/shows?q={}", urlencoding::encode(q));
-    let mv_url = format!(
-        "https://itunes.apple.com/search?media=movie&term={}&country={country}&limit=12",
-        urlencoding::encode(q)
+    let enc = urlencoding::encode(q);
+    let mv_path = format!("/catalog/movie/top/search={enc}.json");
+    let tv_path = format!("/catalog/series/top/search={enc}.json");
+    let tvmaze_url = format!("https://api.tvmaze.com/search/shows?q={enc}");
+
+    let (mv_j, tv_j, tvm_res) = tokio::join!(
+        cinemeta_get_json(&mv_path),
+        cinemeta_get_json(&tv_path),
+        tokio::time::timeout(Duration::from_secs(6), http().get(&tvmaze_url).send()),
     );
-    let (tv_res, mv_res) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(7), http().get(&tv_url).send()),
-        tokio::time::timeout(Duration::from_secs(7), http().get(&mv_url).send()),
-    );
+
+    let mv_items = parse_cinemeta_list(mv_j, CinemaMediaType::Movie, 20);
+    let tv_items = parse_cinemeta_list(tv_j, CinemaMediaType::Tv, 20);
+
     let mut out = Vec::new();
-    if let Ok(Ok(resp)) = tv_res {
-        if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
-            for row in arr.iter().take(12) {
-                if let Some(show) = row.get("show").and_then(parse_tvmaze_show) {
-                    out.push(show);
-                }
+    let mut seen_imdb: HashSet<String> = HashSet::new();
+
+    for i in 0..20 {
+        if let Some(m) = mv_items.get(i) {
+            let key = m.imdb_id.clone().unwrap_or_else(|| format!("m:{}", m.id));
+            if seen_imdb.insert(key) {
+                out.push(m.clone());
+            }
+        }
+        if let Some(t) = tv_items.get(i) {
+            let key = t.imdb_id.clone().unwrap_or_else(|| format!("t:{}", t.id));
+            if seen_imdb.insert(key) {
+                out.push(t.clone());
             }
         }
     }
-    if let Ok(Ok(resp)) = mv_res {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
-                for m in arr.iter().take(12) {
-                    if let Some(item) = parse_itunes_movie(m) {
-                        out.push(item);
+
+    if out.len() < 6 {
+        if let Ok(Ok(resp)) = tvm_res {
+            if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
+                for row in arr.iter().take(10) {
+                    if let Some(show) = row.get("show").and_then(parse_tvmaze_show) {
+                        let key = show.imdb_id.clone().unwrap_or_else(|| format!("tv:{}", show.id));
+                        if seen_imdb.insert(key) {
+                            out.push(show);
+                        }
                     }
                 }
             }
         }
     }
+
     Ok(out)
 }
 
@@ -639,6 +772,82 @@ fn pick_trailer_youtube_key(videos_obj: Option<&Value>) -> Option<String> {
         }
     }
     fallback_key
+}
+
+fn parse_cinemeta_seasons_and_episodes(meta: &Value) -> (Vec<CinemaSeason>, Vec<CinemaEpisode>) {
+    let Some(videos) = meta.get("videos").and_then(|v| v.as_array()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut by_season: BTreeMap<u32, Vec<CinemaEpisode>> = BTreeMap::new();
+    for v in videos {
+        let season = v.get("season").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+        if season == 0 {
+            continue;
+        }
+        let ep_num = v
+            .get("episode")
+            .or_else(|| v.get("number"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as u32;
+        if ep_num == 0 {
+            continue;
+        }
+        let name = v
+            .get("name")
+            .or_else(|| v.get("title"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Серия {ep_num}"));
+        let overview = v
+            .get("overview")
+            .or_else(|| v.get("description"))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let still_url = v
+            .get("thumbnail")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let air_date = v
+            .get("released")
+            .or_else(|| v.get("firstAired"))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .chars()
+            .take(10)
+            .collect();
+        by_season.entry(season).or_default().push(CinemaEpisode {
+            season_number: season,
+            episode_number: ep_num,
+            name,
+            overview,
+            still_url,
+            runtime_min: 0,
+            air_date,
+        });
+    }
+
+    let mut seasons = Vec::new();
+    let mut initial_episodes = Vec::new();
+    for (s_num, mut eps) in by_season {
+        eps.sort_by_key(|e| e.episode_number);
+        let air = eps.first().map(|e| e.air_date.clone()).unwrap_or_default();
+        seasons.push(CinemaSeason {
+            season_number: s_num,
+            name: format!("Сезон {s_num}"),
+            episode_count: eps.len() as u32,
+            air_date: air,
+            poster_url: String::new(),
+        });
+        if initial_episodes.is_empty() {
+            initial_episodes = eps;
+        }
+    }
+    (seasons, initial_episodes)
 }
 
 pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDetail, String> {
@@ -736,9 +945,15 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
         }
 
         let initial_episodes = if let Some(first_s) = seasons.first() {
-            fetch_season_episodes(api_key, item.id, first_s.season_number, &item.catalog_source)
-                .await
-                .unwrap_or_default()
+            fetch_season_episodes(
+                api_key,
+                item.id,
+                imdb_id.as_deref(),
+                first_s.season_number,
+                &item.catalog_source,
+            )
+            .await
+            .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -757,13 +972,52 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
         });
     }
 
-    // Публичный фолбэк (TVMaze show -> сезоны и серии)
+    // Полные метаданные Cinemeta (фильмы + все сезоны и серии сериалов без ключа!)
+    if let Some(ref imdb) = item.imdb_id.clone().filter(|s| s.starts_with("tt")) {
+        let kind_cm = match item.media_type {
+            CinemaMediaType::Movie => "movie",
+            CinemaMediaType::Tv => "series",
+        };
+        let path = format!("/meta/{kind_cm}/{imdb}.json");
+        if let Some(val) = cinemeta_get_json(&path).await {
+            if let Some(meta) = val.get("meta") {
+                let mut merged = parse_cinemeta_item(meta, item.media_type)
+                    .unwrap_or_else(|| item.clone());
+                if merged.poster_url.is_empty() {
+                    merged.poster_url = item.poster_url.clone();
+                }
+                if merged.backdrop_url.is_empty() {
+                    merged.backdrop_url = item.backdrop_url.clone();
+                }
+                let runtime_min = parse_runtime_min(meta.get("runtime").and_then(|v| v.as_str()));
+                let (seasons, initial_episodes) = parse_cinemeta_seasons_and_episodes(meta);
+                let en_key = merged
+                    .trailer_youtube_key
+                    .clone()
+                    .or_else(|| item.trailer_youtube_key.clone());
+                return Ok(CinemaDetail {
+                    item: merged,
+                    imdb_id: Some(imdb.clone()),
+                    kp_id: None,
+                    runtime_min,
+                    tagline: String::new(),
+                    seasons,
+                    initial_episodes,
+                    trailer_youtube_key: en_key.clone(),
+                    ru_trailer_youtube_key: None,
+                    en_trailer_youtube_key: en_key,
+                });
+            }
+        }
+    }
+
+    // Фолбэк TVMaze (если карточка пришла из TVMaze без imdb_id)
     if item.catalog_source == "tvmaze" && item.media_type == CinemaMediaType::Tv {
         let url = format!(
             "https://api.tvmaze.com/shows/{}?embed[]=seasons&embed[]=episodes",
             item.id
         );
-        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(8), http().get(&url).send()).await {
+        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send()).await {
             if let Ok(val) = resp.json::<Value>().await {
                 let mut merged = parse_tvmaze_show(&val).unwrap_or_else(|| item.clone());
                 let imdb_id = merged.imdb_id.clone();
@@ -785,20 +1039,9 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                                     .filter(|st| !st.trim().is_empty())
                                     .map(ToString::to_string)
                                     .unwrap_or_else(|| format!("Сезон {num}"));
-                                let ep_cnt = s
-                                    .get("episodeOrder")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0) as u32;
-                                let air_date = s
-                                    .get("premiereDate")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let poster_url = s
-                                    .pointer("/image/medium")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
+                                let ep_cnt = s.get("episodeOrder").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                let air_date = s.get("premiereDate").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                let poster_url = s.pointer("/image/medium").and_then(|v| v.as_str()).unwrap_or_default().to_string();
                                 Some(CinemaSeason {
                                     season_number: num,
                                     name,
@@ -816,7 +1059,7 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|ep| parse_tvmaze_episode(ep))
+                            .filter_map(parse_tvmaze_episode)
                             .filter(|ep| ep.season_number == first_season)
                             .collect()
                     })
@@ -848,9 +1091,9 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
         tagline: String::new(),
         seasons: Vec::new(),
         initial_episodes: Vec::new(),
-        trailer_youtube_key: None,
+        trailer_youtube_key: item.trailer_youtube_key.clone(),
         ru_trailer_youtube_key: None,
-        en_trailer_youtube_key: None,
+        en_trailer_youtube_key: item.trailer_youtube_key.clone(),
     })
 }
 
@@ -890,6 +1133,7 @@ fn parse_tvmaze_episode(ep: &Value) -> Option<CinemaEpisode> {
 pub async fn fetch_season_episodes(
     api_key: &str,
     tmdb_id: u64,
+    imdb_id: Option<&str>,
     season_number: u32,
     catalog_source: &str,
 ) -> Result<Vec<CinemaEpisode>, String> {
@@ -901,7 +1145,7 @@ pub async fn fetch_season_episodes(
             tmdb_get_json(api_key, &en_ep)
         );
         let primary = ru_res.or(en_res.clone())?;
-        let en_map: std::collections::HashMap<u32, String> = en_res
+        let en_map: HashMap<u32, String> = en_res
             .ok()
             .and_then(|v| v.get("episodes").and_then(|a| a.as_array()).cloned())
             .unwrap_or_default()
@@ -963,9 +1207,73 @@ pub async fn fetch_season_episodes(
         return Ok(eps);
     }
 
+    if let Some(imdb) = imdb_id.filter(|s| s.starts_with("tt")) {
+        let path = format!("/meta/series/{imdb}.json");
+        if let Some(val) = cinemeta_get_json(&path).await {
+            if let Some(videos) = val.pointer("/meta/videos").and_then(|v| v.as_array()) {
+                let mut eps: Vec<CinemaEpisode> = videos
+                    .iter()
+                    .filter_map(|v| {
+                        let s = v.get("season").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                        if s != season_number {
+                            return None;
+                        }
+                        let ep_num = v
+                            .get("episode")
+                            .or_else(|| v.get("number"))
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0) as u32;
+                        if ep_num == 0 {
+                            return None;
+                        }
+                        let name = v
+                            .get("name")
+                            .or_else(|| v.get("title"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("Серия {ep_num}"));
+                        let overview = v
+                            .get("overview")
+                            .or_else(|| v.get("description"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let still_url = v
+                            .get("thumbnail")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let air_date = v
+                            .get("released")
+                            .or_else(|| v.get("firstAired"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(10)
+                            .collect();
+                        Some(CinemaEpisode {
+                            season_number,
+                            episode_number: ep_num,
+                            name,
+                            overview,
+                            still_url,
+                            runtime_min: 0,
+                            air_date,
+                        })
+                    })
+                    .collect();
+                eps.sort_by_key(|e| e.episode_number);
+                return Ok(eps);
+            }
+        }
+    }
+
     if catalog_source == "tvmaze" {
         let url = format!("https://api.tvmaze.com/shows/{tmdb_id}/episodes");
-        let resp = tokio::time::timeout(Duration::from_secs(8), http().get(&url).send())
+        let resp = tokio::time::timeout(Duration::from_secs(7), http().get(&url).send())
             .await
             .map_err(|_| "Таймаут загрузки серий".to_string())?
             .map_err(|e| format!("Ошибка сети: {e}"))?;
@@ -1010,5 +1318,24 @@ mod tests {
         assert_eq!(item.year, "1999");
         assert_eq!(item.poster_url, "https://image.tmdb.org/t/p/w500/matrix.jpg");
         assert_eq!(item.genres, vec!["Боевик", "Фантастика"]);
+    }
+
+    #[test]
+    fn parses_cinemeta_keyless_item_with_imdb_and_trailer() {
+        let val = serde_json::json!({
+            "imdb_id": "tt0133093",
+            "moviedb_id": 603,
+            "name": "The Matrix",
+            "type": "movie",
+            "year": "1999",
+            "imdbRating": "8.7",
+            "genres": ["Action", "Sci-Fi"],
+            "trailers": [{ "source": "vKQi3bBA1y8", "type": "Trailer" }]
+        });
+        let item = parse_cinemeta_item(&val, CinemaMediaType::Movie).unwrap();
+        assert_eq!(item.id, 603);
+        assert_eq!(item.imdb_id.as_deref(), Some("tt0133093"));
+        assert_eq!(item.genres, vec!["Боевик", "Фантастика"]);
+        assert_eq!(item.trailer_youtube_key.as_deref(), Some("vKQi3bBA1y8"));
     }
 }

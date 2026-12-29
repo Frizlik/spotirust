@@ -54,9 +54,11 @@ pub struct CinemaItem {
     pub genres: Vec<String>,
     #[serde(default)]
     pub imdb_id: Option<String>,
-    /// Источник метаданных (`"tmdb"`, `"tvmaze"`, `"itunes"`).
+    /// Источник метаданных (`"tmdb"`, `"cinemeta"`, `"tvmaze"`, `"itunes"`).
     #[serde(default = "default_source_tmdb")]
     pub catalog_source: String,
+    #[serde(default)]
+    pub trailer_youtube_key: Option<String>,
 }
 
 fn default_source_tmdb() -> String {
@@ -183,10 +185,11 @@ impl CinemaWatchProgress {
             genres: Vec::new(),
             imdb_id: None,
             catalog_source: if self.catalog_source.is_empty() {
-                "tmdb".to_string()
+                "cinemeta".to_string()
             } else {
                 self.catalog_source.clone()
             },
+            trailer_youtube_key: None,
         }
     }
 }

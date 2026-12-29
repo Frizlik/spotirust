@@ -603,8 +603,8 @@ pub async fn register_cinema_proxy_stream(
         let key = make_proxy_key('m', &trimmed, &ua);
         {
             let mut map = proxy_stream_map().write().await;
-            if map.len() > 1200 {
-                let cutoff = Duration::from_secs(90 * 60);
+            if map.len() > 4096 {
+                let cutoff = Duration::from_secs(120 * 60);
                 map.retain(|_, v| v.created().elapsed() < cutoff);
             }
             map.insert(
@@ -621,6 +621,57 @@ pub async fn register_cinema_proxy_stream(
     } else {
         register_proxy_stream_with_referer(trimmed, ua, referer).await
     }
+}
+
+/// Регистрирует синтетический master `.m3u8` манифест (например, фиксированное разрешение `1080p` +
+/// привязанная к нему `#EXT-X-MEDIA:TYPE=AUDIO` дорожка) с переписыванием всех ссылок на `127.0.0.1`.
+pub async fn register_cinema_synthetic_m3u8(
+    manifest_text: &str,
+    base_url: &str,
+    ua: String,
+    referer: Option<String>,
+) -> Option<String> {
+    let port = ensure_proxy_server_port().await.ok()?;
+    let mut pending_inserts: Vec<(String, ProxyStreamTarget)> = Vec::new();
+    let rewritten = rewrite_hls_manifest_text(manifest_text, base_url, |abs_url, is_sub_m3u8| {
+        if is_sub_m3u8 {
+            let sub_key = make_proxy_key('m', &abs_url, &ua);
+            pending_inserts.push((
+                sub_key.clone(),
+                ProxyStreamTarget::HlsManifest {
+                    url: abs_url,
+                    ua: ua.clone(),
+                    referer: referer.clone(),
+                    created: Instant::now(),
+                },
+            ));
+            format!("http://127.0.0.1:{port}/stream.m3u8?key={sub_key}")
+        } else {
+            let sub_key = make_proxy_key('v', &abs_url, &ua);
+            pending_inserts.push((
+                sub_key.clone(),
+                ProxyStreamTarget::Upstream {
+                    url: abs_url,
+                    ua: ua.clone(),
+                    referer: referer.clone(),
+                    head_cache: Arc::new(RwLock::new(None)),
+                    created: Instant::now(),
+                },
+            ));
+            format!("http://127.0.0.1:{port}/stream?key={sub_key}")
+        }
+    });
+    if !pending_inserts.is_empty() {
+        let mut map = proxy_stream_map().write().await;
+        if map.len() + pending_inserts.len() > 4096 {
+            let cutoff = Duration::from_secs(120 * 60);
+            map.retain(|_, v| v.created().elapsed() < cutoff);
+        }
+        for (k, v) in pending_inserts {
+            map.insert(k, v);
+        }
+    }
+    register_buffered_stream(rewritten.into_bytes(), "application/vnd.apple.mpegurl").await
 }
 
 /// Тихий фоновый прогрев первых `64 KB` + `Content-Length` для прокси-потока `127.0.0.1/stream?key=...`,
@@ -916,7 +967,7 @@ async fn serve_buffered_to_socket(
 }
 
 async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
     let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut buf)).await else {
         return;
     };
@@ -930,7 +981,7 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         let _ = socket
-            .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Origin, Content-Type, Accept\r\nConnection: close\r\n\r\n")
             .await;
         return;
     }
@@ -991,6 +1042,13 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
         .map(|s| s.into_owned())
         .unwrap_or_default();
 
+    let direct_url_param = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("url="))
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map(|s| s.into_owned())
+        .unwrap_or_default();
+
     let range_hdr = req.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         if k.eq_ignore_ascii_case("range") {
@@ -1008,6 +1066,47 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
             serve_file_to_socket(socket, cached_path, "audio/mp4", range_hdr, head_only).await;
             return;
         }
+    }
+
+    // Поддержка прямого URL-прокси `/stream?url=<encoded>&ref=<encoded>&ua=<encoded>` (HLS + MP4 + сегменты)
+    if key.is_empty() && (direct_url_param.starts_with("http://") || direct_url_param.starts_with("https://")) {
+        let ref_param = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("ref="))
+            .and_then(|v| urlencoding::decode(v).ok())
+            .map(|s| s.into_owned())
+            .filter(|s| !s.trim().is_empty());
+        let ua_param = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("ua="))
+            .and_then(|v| urlencoding::decode(v).ok())
+            .map(|s| s.into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| WEB_UA.to_string());
+        if path.starts_with("/stream.m3u8?") || direct_url_param.to_ascii_lowercase().contains(".m3u8") {
+            serve_hls_manifest_to_socket(
+                socket,
+                proxy_port,
+                &direct_url_param,
+                &ua_param,
+                ref_param.as_deref(),
+                head_only,
+            )
+            .await;
+        } else {
+            let hc = Arc::new(RwLock::new(None));
+            stream_upstream_to_socket(
+                socket,
+                &direct_url_param,
+                &ua_param,
+                ref_param.as_deref(),
+                &hc,
+                range_hdr,
+                head_only,
+            )
+            .await;
+        }
+        return;
     }
 
     let target = proxy_stream_map().read().await.get(&key).cloned();
@@ -1214,8 +1313,8 @@ async fn serve_hls_manifest_to_socket(
     });
     if !pending_inserts.is_empty() {
         let mut map = proxy_stream_map().write().await;
-        if map.len() + pending_inserts.len() > 2400 {
-            let cutoff = Duration::from_secs(60 * 60);
+        if map.len() + pending_inserts.len() > 4096 {
+            let cutoff = Duration::from_secs(120 * 60);
             map.retain(|_, v| v.created().elapsed() < cutoff);
         }
         for (k, v) in pending_inserts {
@@ -1224,7 +1323,7 @@ async fn serve_hls_manifest_to_socket(
     }
     let bytes = rewritten.as_bytes();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Origin, Content-Type, Accept\r\nAccess-Control-Expose-Headers: Content-Length, Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     if socket.write_all(header.as_bytes()).await.is_ok() && !head_only {
@@ -1321,6 +1420,11 @@ fn normalize_audio_content_type(raw: Option<&str>, url: &str) -> String {
         }
         if base == "video/mp2t" || base == "video/iso.segment" {
             return base;
+        }
+        if base == "application/octet-stream"
+            && (url.contains(".ts") || (url.contains("hls") && !url.contains("mime=video") && !url.contains("mime=audio")))
+        {
+            return "video/mp2t".to_string();
         }
         if base == "video/mp4" || base == "video/m4v" {
             return "video/mp4".to_string();
@@ -7724,71 +7828,157 @@ pub async fn search_cinema_youtube_id(
     Some((pick.id, pick.title, pick.artist_or_channel))
 }
 
-/// Извлекает ВСЕ доступные видеопотоки СО ЗВУКОМ для `video_id` (HLS master `.m3u8` + прогрессивные MP4 720p/360p):
-/// возвращает `(label, height, raw_url, ua, is_hls)` для вкладки «Кино».
+/// Извлекает ВСЕ доступные видеопотоки СО ЗВУКОМ для `video_id`:
+/// 1) `VISIONOS 1.02` -> полноценный master HLS `.m3u8` (1080p / 720p / 480p / 360p + AAC аудио)
+/// 2) `ANDROID_VR` -> прогрессивный H.264 MP4 со звуком (`itag 22` 720p / `itag 18` 360p)
+/// 3) `IOS` / `Piped` -> запасные прогрессивные MP4/HLS потоки (таймаут 6с).
+/// Возвращает `(provider_name, label, height, raw_url, ua, is_hls)` для вкладки «Кино».
 pub async fn resolve_cinema_video_with_audio(
     vid: &str,
-) -> Vec<(String, u32, String, String, bool)> {
+) -> Vec<(String, String, u32, String, String, bool)> {
     let clean = vid.trim();
     if clean.len() != 11 {
         return Vec::new();
     }
     let visitor_opt = get_yt_visitor_data(false).await;
-    const IOS_UA: &str =
-        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
     const VR_UA: &str =
         "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    const IOS_UA: &str =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
-    let fetch_it = |client_name: &'static str,
-                    client_ver: &'static str,
-                    client_id: &'static str,
-                    ua: &'static str| {
+    // 1. VISIONOS 1.02 (проверенный живой источник multi-resolution HLS master .m3u8 со звуком!)
+    let visionos_fut = {
         let vid_s = clean.to_string();
         let vis = visitor_opt.clone();
         async move {
-            let client_obj = match client_name {
-                "IOS" => serde_json::json!({
-                    "clientName": "IOS",
-                    "clientVersion": client_ver,
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "ru",
-                    "gl": "RU"
-                }),
-                _ => serde_json::json!({
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": client_ver,
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "osName": "Android",
-                    "osVersion": "12L",
-                    "androidSdkVersion": 32,
-                    "hl": "ru",
-                    "gl": "RU"
-                }),
-            };
-            let mut ctx = serde_json::json!({ "client": client_obj });
+            let mut client_obj = serde_json::json!({
+                "clientName": "VISIONOS",
+                "clientVersion": "1.02",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "userAgent": VISIONOS_UA,
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "en",
+                "timeZone": "UTC",
+                "utcOffsetMinutes": 0
+            });
             if let Some(ref v) = vis {
-                ctx["client"]["visitorData"] = serde_json::Value::String(v.clone());
+                client_obj["visitorData"] = serde_json::Value::String(v.clone());
             }
             let body = serde_json::json!({
-                "context": ctx,
+                "context": { "client": client_obj },
+                "videoId": vid_s,
+                "playbackContext": { "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" } },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let mut req = shared_client()
+                .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+                .header(USER_AGENT, VISIONOS_UA)
+                .header(CONTENT_TYPE, "application/json")
+                .header("X-Youtube-Client-Name", "101")
+                .header("X-Youtube-Client-Version", "1.02")
+                .header(ORIGIN, "https://www.youtube.com");
+            if let Some(ref v) = vis {
+                req = req.header("X-Goog-Visitor-Id", v);
+            }
+            let resp = tokio::time::timeout(Duration::from_secs(6), req.json(&body).send())
+                .await
+                .ok()?
+                .ok()?;
+            let sc = resp.status().as_u16();
+            if sc >= 400 {
+                eprintln!("[Cinema] provider=VISIONOS vid={vid_s} status=HTTP_{sc}");
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            Some(("VISIONOS".to_string(), json, VISIONOS_UA.to_string()))
+        }
+    };
+
+    // 2. ANDROID_VR (живой источник прямого прогрессивного MP4 со звуком: itag 22 / 18)
+    let vr_fut = {
+        let vid_s = clean.to_string();
+        let vis = visitor_opt.clone();
+        async move {
+            let mut client_obj = serde_json::json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.71.26",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "ru",
+                "gl": "RU"
+            });
+            if let Some(ref v) = vis {
+                client_obj["visitorData"] = serde_json::Value::String(v.clone());
+            }
+            let body = serde_json::json!({
+                "context": { "client": client_obj },
                 "videoId": vid_s,
                 "contentCheckOk": true,
                 "racyCheckOk": true
             });
             let mut req = http_client()
                 .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
-                .header(USER_AGENT, ua)
+                .header(USER_AGENT, VR_UA)
                 .header(CONTENT_TYPE, "application/json")
-                .header("X-YouTube-Client-Name", client_id)
-                .header("X-YouTube-Client-Version", client_ver);
+                .header("X-YouTube-Client-Name", "28")
+                .header("X-YouTube-Client-Version", "1.71.26");
             if let Some(ref v) = vis {
                 req = req.header("X-Goog-Visitor-Id", v);
             }
-            let resp = tokio::time::timeout(Duration::from_secs(4), req.json(&body).send())
+            let resp = tokio::time::timeout(Duration::from_secs(6), req.json(&body).send())
+                .await
+                .ok()?
+                .ok()?;
+            let sc = resp.status().as_u16();
+            if sc >= 400 {
+                eprintln!("[Cinema] provider=ANDROID_VR vid={vid_s} status=HTTP_{sc}");
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            Some(("ANDROID_VR".to_string(), json, VR_UA.to_string()))
+        }
+    };
+
+    // 3. IOS (запасной)
+    let ios_fut = {
+        let vid_s = clean.to_string();
+        let vis = visitor_opt.clone();
+        async move {
+            let mut client_obj = serde_json::json!({
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "ru",
+                "gl": "RU"
+            });
+            if let Some(ref v) = vis {
+                client_obj["visitorData"] = serde_json::Value::String(v.clone());
+            }
+            let body = serde_json::json!({
+                "context": { "client": client_obj },
+                "videoId": vid_s,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let mut req = http_client()
+                .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+                .header(USER_AGENT, IOS_UA)
+                .header(CONTENT_TYPE, "application/json")
+                .header("X-YouTube-Client-Name", "5")
+                .header("X-YouTube-Client-Version", "20.10.4");
+            if let Some(ref v) = vis {
+                req = req.header("X-Goog-Visitor-Id", v);
+            }
+            let resp = tokio::time::timeout(Duration::from_secs(5), req.json(&body).send())
                 .await
                 .ok()?
                 .ok()?;
@@ -7796,28 +7986,27 @@ pub async fn resolve_cinema_video_with_audio(
                 return None;
             }
             let json = resp.json::<serde_json::Value>().await.ok()?;
-            Some((json, ua.to_string()))
+            Some(("IOS".to_string(), json, IOS_UA.to_string()))
         }
     };
 
-    let (ios_res, vr_res) = tokio::join!(
-        fetch_it("IOS", "20.10.4", "5", IOS_UA),
-        fetch_it("ANDROID_VR", "1.71.26", "28", VR_UA),
-    );
+    let (vis_res, vr_res, ios_res) = tokio::join!(visionos_fut, vr_fut, ios_fut);
 
-    let mut out: Vec<(String, u32, String, String, bool)> = Vec::new();
+    let mut out: Vec<(String, String, u32, String, String, bool)> = Vec::new();
     let mut seen_heights = HashSet::new();
 
-    for res in [ios_res, vr_res].into_iter().flatten() {
-        let (json, ua) = res;
+    for res in [vis_res, vr_res, ios_res].into_iter().flatten() {
+        let (prov_name, json, ua) = res;
         if let Some(hls_url) = json
             .pointer("/streamingData/hlsManifestUrl")
             .and_then(|v| v.as_str())
             .filter(|s| s.starts_with("http"))
         {
-            if !out.iter().any(|(_, _, _, _, is_h)| *is_h) {
+            eprintln!("[Cinema] provider={prov_name} url=hlsManifestUrl({clean}) status=ok");
+            if !out.iter().any(|(_, _, _, _, _, is_h)| *is_h) {
                 out.push((
-                    "Авто (HLS)".to_string(),
+                    prov_name.clone(),
+                    "Авто".to_string(),
                     0,
                     hls_url.to_string(),
                     ua.clone(),
@@ -7844,23 +8033,33 @@ pub async fn resolve_cinema_video_with_audio(
                         _ => 480,
                     });
                 if h > 0 && seen_heights.insert(h) {
-                    out.push((format!("{h}p"), h, url.to_string(), ua.clone(), false));
+                    eprintln!("[Cinema] provider={prov_name} url=mp4_{h}p({clean}) status=ok");
+                    out.push((
+                        prov_name.clone(),
+                        format!("{h}p"),
+                        h,
+                        url.to_string(),
+                        ua.clone(),
+                        false,
+                    ));
                 }
             }
         }
     }
 
-    // Фолбэк через Piped / Invidious (прогрессивные MP4 со звуком)
+    // Запасной фолбэк через Piped (прогрессивные MP4 со звуком, таймаут 4с)
     if out.is_empty() {
         for &base in PIPED_INSTANCES.iter().take(2) {
             let url = format!("{base}/streams/{clean}");
             if let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send()).await
+                tokio::time::timeout(Duration::from_secs(4), http_client().get(&url).send()).await
             {
                 if let Ok(json) = resp.json::<serde_json::Value>().await {
                     if let Some(hls) = json["hls"].as_str().filter(|s| s.starts_with("http")) {
+                        eprintln!("[Cinema] provider=Piped url=hls({clean}) status=ok");
                         out.push((
-                            "Авто (HLS)".to_string(),
+                            "Piped".to_string(),
+                            "Авто".to_string(),
                             0,
                             hls.to_string(),
                             WEB_UA.to_string(),
@@ -7876,7 +8075,9 @@ pub async fn resolve_cinema_video_with_audio(
                             let h = s["height"].as_u64().unwrap_or(0) as u32;
                             if mime.contains("video/mp4") && h > 0 && seen_heights.insert(h) {
                                 if let Some(u) = s["url"].as_str().filter(|u| u.starts_with("http")) {
+                                    eprintln!("[Cinema] provider=Piped url=mp4_{h}p({clean}) status=ok");
                                     out.push((
+                                        "Piped".to_string(),
                                         format!("{h}p"),
                                         h,
                                         u.to_string(),

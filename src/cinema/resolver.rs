@@ -1,19 +1,22 @@
 //! Модульный резолвер видеопотоков для вкладки «Кино» (`src/cinema/resolver.rs`).
 //!
 //! Возможности:
-//! - Приоритет русскоязычных озвучек (`translations: Vec<CinemaTranslation>`, автовыбор RU -> фолбэк оригинал + авто-RU субтитры `.vtt`).
-//! - Полная поддержка нескольких качеств на каждую озвучку (`4K` / `2160p` / `1080p Ultra` / `1080p` / `720p` / `480p` / `Авто`),
-//!   включая серверный разбор master `.m3u8` (`#EXT-X-STREAM-INF`) для работы селектора качества на iOS.
-//! - Поддержка пользовательского JSON-провайдера (`cinema_provider_url` в Настройках с передачей `kp_id`, `imdb_id`, `tmdb_id`,
-//!   русского названия и года), прямых `.m3u8`/`.mp4` ссылок и официальных HD-трейлеров со звуком (русский дубляж + оригинал).
+//! - Жёсткий таймаут `6s` на каждый источник и автоматический переход к следующему рабочему потоку.
+//! - Приоритет русскоязычных озвучек (`translations: Vec<CinemaTranslation>` -> автовыбор RU -> оригинал + авто-RU субтитры `.vtt`).
+//! - Серверный разбор master HLS `.m3u8` (`#EXT-X-STREAM-INF` + `#EXT-X-MEDIA:TYPE=AUDIO`) с синтезом
+//!   аудио+видео мини-манифестов под каждое разрешение (`2160p`/`1080p`/`720p`/`480p`/`360p`) —
+//!   работает и с `hls.js` (Windows/Android), и нативно на iOS без потери звука!
+//! - Поддержка смены источника/зеркала в 1 клик (`sources: Vec<CinemaSourceEntry>`) и подробный лог `[Cinema] provider=... url=... status=...`.
 
 use crate::audio_source;
 use crate::auth::WEB_UA;
 use crate::cinema::CinemaMediaType;
 use reqwest::header::{ACCEPT_ENCODING, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CinemaResolveRequest {
@@ -55,6 +58,15 @@ pub struct CinemaSubtitleTrack {
     pub is_russian: bool,
 }
 
+/// Альтернативный источник/зеркало (для автофолбэка при ошибке и кнопки «Сменить источник» в плеере).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CinemaSourceEntry {
+    pub label: String,
+    pub url: String,
+    pub is_hls: bool,
+    pub is_iframe: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedCinemaStream {
     pub primary_url: String,
@@ -65,6 +77,7 @@ pub struct ResolvedCinemaStream {
     pub default_translation_idx: usize,
     pub default_subtitle_idx: Option<usize>,
     pub subtitles: Vec<CinemaSubtitleTrack>,
+    pub sources: Vec<CinemaSourceEntry>,
 }
 
 #[derive(Deserialize)]
@@ -164,20 +177,16 @@ pub(crate) fn is_russian_lang_or_label(lang: &str, label: &str) -> bool {
         || lb.contains("red head sound")
         || lb.contains("hdrezka")
         || lb.contains("кубик")
-        || lb.contains("колдфильм")
         || lb.contains("coldfilm")
         || lb.contains("newstudio")
         || lb.contains("baibako")
         || lb.contains("tvshows")
         || lb.contains("jaskier")
         || lb.contains("пифагор")
-        || lb.contains("моcфильм")
         || lb.contains("мосфильм")
-        || lb.contains("дублир")
     {
         return true;
     }
-    // Если в названии студии есть кириллица и это не «Оригинал»/«Английский»
     let has_cyr = lb.chars().any(|c| ('а'..='я').contains(&c) || c == 'ё');
     has_cyr && !lb.contains("оригинал") && !lb.contains("англ") && !lb.contains("english")
 }
@@ -219,35 +228,71 @@ fn format_quality_label(height: u32, raw_label: &str, is_hls: bool) -> String {
     }
 }
 
-/// Разбирает master HLS-манифест `.m3u8` и возвращает `(label, height, absolute_sub_m3u8_url)`
-/// для каждого `#EXT-X-STREAM-INF` варианта, чтобы селектор качества работал даже на iOS (без `hls.js`).
-pub(crate) fn parse_hls_master_variants(manifest: &str, base_url: &str) -> Vec<(String, u32, String)> {
-    let mut out: Vec<(String, u32, u64, String)> = Vec::new();
-    let mut pending_res: Option<(u32, u64)> = None;
+fn extract_attr_quoted(line: &str, attr_key: &str) -> Option<String> {
+    let needle = format!("{attr_key}=\"");
+    let pos = line.find(&needle)?;
+    let rest = &line[(pos + needle.len())..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedHlsVariant {
+    pub label: String,
+    pub height: u32,
+    pub bandwidth: u64,
+    pub is_h264: bool,
+    pub stream_inf_line: String,
+    pub url: String,
+    pub audio_group_id: Option<String>,
+}
+
+/// Разбирает master HLS `.m3u8` на варианты (`#EXT-X-STREAM-INF`) и привязанные аудиогруппы (`#EXT-X-MEDIA:TYPE=AUDIO`),
+/// предпочитая H.264 (`avc1`, 100% совместимость с iOS/Windows) при одинаковом разрешении.
+pub(crate) fn parse_hls_master_detailed(
+    manifest: &str,
+    base_url: &str,
+) -> (HashMap<String, Vec<String>>, Vec<ParsedHlsVariant>) {
+    let mut audio_groups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw_vars: Vec<ParsedHlsVariant> = Vec::new();
+    let mut pending_inf: Option<String> = None;
 
     for raw_line in manifest.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
+        if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            if let Some(gid) = extract_attr_quoted(line, "GROUP-ID") {
+                audio_groups.entry(gid).or_default().push(line.to_string());
+            }
+            continue;
+        }
         if line.starts_with("#EXT-X-STREAM-INF:") {
-            let mut height = 0u32;
-            let mut bw = 0u64;
-            if let Some(res_pos) = line.find("RESOLUTION=") {
-                let tail = &line[(res_pos + 11)..];
-                let token = tail.split(',').next().unwrap_or("");
-                if let Some((_, h_str)) = token.split_once('x').or_else(|| token.split_once('X')) {
-                    height = h_str.trim().parse::<u32>().unwrap_or(0);
+            pending_inf = Some(line.to_string());
+            continue;
+        }
+        if !line.starts_with('#') {
+            if let Some(inf) = pending_inf.take() {
+                let mut height = 0u32;
+                let mut bw = 0u64;
+                if let Some(res_pos) = inf.find("RESOLUTION=") {
+                    let tail = &inf[(res_pos + 11)..];
+                    let token = tail.split(',').next().unwrap_or("");
+                    if let Some((_, h_str)) = token.split_once('x').or_else(|| token.split_once('X')) {
+                        height = h_str.trim().parse::<u32>().unwrap_or(0);
+                    }
                 }
-            }
-            if let Some(bw_pos) = line.find("BANDWIDTH=") {
-                let tail = &line[(bw_pos + 10)..];
-                let token = tail.split(',').next().unwrap_or("");
-                bw = token.trim().parse::<u64>().unwrap_or(0);
-            }
-            pending_res = Some((height, bw));
-        } else if !line.starts_with('#') {
-            if let Some((height, bw)) = pending_res.take() {
+                if let Some(bw_pos) = inf.find("BANDWIDTH=") {
+                    let tail = &inf[(bw_pos + 10)..];
+                    let token = tail.split(',').next().unwrap_or("");
+                    bw = token.trim().parse::<u64>().unwrap_or(0);
+                }
+                let codecs = extract_attr_quoted(&inf, "CODECS")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_h264 = codecs.is_empty() || codecs.contains("avc1") || codecs.contains("h264");
+                let audio_group_id = extract_attr_quoted(&inf, "AUDIO");
                 let abs = audio_source::resolve_hls_uri(base_url, line);
                 let label = if height >= 2160 {
                     "2160p (4K)".to_string()
@@ -258,39 +303,56 @@ pub(crate) fn parse_hls_master_variants(manifest: &str, base_url: &str) -> Vec<(
                 } else {
                     "HD".to_string()
                 };
-                out.push((label, height, bw, abs));
+                raw_vars.push(ParsedHlsVariant {
+                    label,
+                    height,
+                    bandwidth: bw,
+                    is_h264,
+                    stream_inf_line: inf,
+                    url: abs,
+                    audio_group_id,
+                });
             }
         }
     }
 
-    // Убираем дубликаты одного разрешения, оставляя максимальный битрейт, и сортируем по убыванию качества
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    // Сортируем: выше разрешение -> H.264 (avc1) в приоритете (особенно критично для iOS!) -> выше битрейт
+    raw_vars.sort_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| b.is_h264.cmp(&a.is_h264))
+            .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+    });
+
     let mut seen_h = HashSet::new();
     let mut deduped = Vec::new();
-    for (lbl, h, _bw, url) in out {
-        let key = if h > 0 { h.to_string() } else { lbl.clone() };
+    for v in raw_vars {
+        let key = if v.height > 0 {
+            v.height.to_string()
+        } else {
+            v.label.clone()
+        };
         if seen_h.insert(key) {
-            deduped.push((lbl, h, url));
+            deduped.push(v);
         }
     }
-    deduped
+    (audio_groups, deduped)
 }
 
-/// Если передан master HLS `.m3u8`, подтягивает и проксирует все его уровни качества (`2160p`/`1080p`/`720p`/`480p`),
-/// ставя `Авто` (master `.m3u8`) первым элементом.
+#[cfg(test)]
+pub(crate) fn parse_hls_master_variants(manifest: &str, base_url: &str) -> Vec<(String, u32, String)> {
+    let (_, vars) = parse_hls_master_detailed(manifest, base_url);
+    vars.into_iter().map(|v| (v.label, v.height, v.url)).collect()
+}
+
+/// Проверяет master HLS `.m3u8` (таймаут 6с), отфильтровывает несовместимые на iOS кодеки (VP9/AV1)
+/// и собирает синтетический master + отдельные варианты под каждое разрешение с сохранённым `#EXT-X-MEDIA:TYPE=AUDIO`!
 async fn expand_hls_master_variants(
     master_raw_url: &str,
     master_proxied_url: String,
     ua: &str,
     referer: Option<String>,
-) -> Vec<CinemaStreamVariant> {
-    let mut variants = vec![CinemaStreamVariant {
-        label: "Авто".to_string(),
-        url: master_proxied_url,
-        is_hls: true,
-        height: 0,
-    }];
-
+) -> Option<Vec<CinemaStreamVariant>> {
     let mut req = crate::http_client::stream_client()
         .get(master_raw_url)
         .header(USER_AGENT, ua)
@@ -300,37 +362,148 @@ async fn expand_hls_master_variants(
             req = req.header(REFERER, r.as_str());
         }
     }
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(6), req.send()).await else {
-        return variants;
-    };
-    if !resp.status().is_success() {
-        return variants;
+    let resp = tokio::time::timeout(PROVIDER_TIMEOUT, req.send())
+        .await
+        .ok()?
+        .ok()?;
+    let sc = resp.status().as_u16();
+    if sc >= 400 {
+        eprintln!("[Cinema] provider=HLS-Master url={master_raw_url} status=HTTP_{sc}");
+        return None;
     }
     let final_url = resp.url().as_str().to_string();
-    let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(6), resp.text()).await else {
-        return variants;
-    };
-    if !text.contains("#EXT-X-STREAM-INF") {
-        return variants;
+    let text = tokio::time::timeout(PROVIDER_TIMEOUT, resp.text())
+        .await
+        .ok()?
+        .ok()?;
+    if !text.trim_start().starts_with("#EXTM3U") {
+        eprintln!("[Cinema] provider=HLS-Master url={final_url} status=not_m3u8");
+        return None;
     }
-    for (lbl, h, abs_sub) in parse_hls_master_variants(&text, &final_url) {
-        if let Some(sub_proxied) =
-            audio_source::register_cinema_proxy_stream(abs_sub, ua.to_string(), referer.clone(), true)
+
+    if !text.contains("#EXT-X-STREAM-INF") {
+        // Уже готовый media-плейлист (одно качество)
+        return Some(vec![CinemaStreamVariant {
+            label: "Авто".to_string(),
+            url: master_proxied_url,
+            is_hls: true,
+            height: 0,
+        }]);
+    }
+
+    let (audio_groups, parsed_vars) = parse_hls_master_detailed(&text, &final_url);
+    if parsed_vars.is_empty() {
+        return Some(vec![CinemaStreamVariant {
+            label: "Авто".to_string(),
+            url: master_proxied_url,
+            is_hls: true,
+            height: 0,
+        }]);
+    }
+
+    // Собираем чистый master `.m3u8` (только H.264 `avc1` если они есть — чтобы на iOS и Windows не было сбоев на VP9!)
+    let has_h264 = parsed_vars.iter().any(|v| v.is_h264);
+    let usable_vars: Vec<ParsedHlsVariant> = if has_h264 {
+        parsed_vars.into_iter().filter(|v| v.is_h264).collect()
+    } else {
+        parsed_vars
+    };
+
+    let mut clean_master = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    let mut emitted_groups = HashSet::new();
+    for v in &usable_vars {
+        if let Some(ref gid) = v.audio_group_id {
+            if emitted_groups.insert(gid.clone()) {
+                if let Some(lines) = audio_groups.get(gid) {
+                    for l in lines {
+                        clean_master.push_str(l);
+                        clean_master.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    for v in &usable_vars {
+        clean_master.push_str(&v.stream_inf_line);
+        clean_master.push('\n');
+        clean_master.push_str(&v.url);
+        clean_master.push('\n');
+    }
+
+    let auto_url = audio_source::register_cinema_synthetic_m3u8(
+        &clean_master,
+        &final_url,
+        ua.to_string(),
+        referer.clone(),
+    )
+    .await
+    .unwrap_or(master_proxied_url);
+
+    let mut variants = vec![CinemaStreamVariant {
+        label: "Авто".to_string(),
+        url: auto_url,
+        is_hls: true,
+        height: 0,
+    }];
+
+    // Для каждого разрешения создаём отдельный мини-master `.m3u8` со связанной аудиогруппой,
+    // чтобы выбор 1080p/720p/480p работал и на iOS (без потери звука!), и на прямом переключении!
+    for v in usable_vars {
+        let sub_url_opt = if let Some(ref gid) = v.audio_group_id {
+            if let Some(audio_lines) = audio_groups.get(gid) {
+                let mut mini = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+                for l in audio_lines {
+                    mini.push_str(l);
+                    mini.push('\n');
+                }
+                mini.push_str(&v.stream_inf_line);
+                mini.push('\n');
+                mini.push_str(&v.url);
+                mini.push('\n');
+                audio_source::register_cinema_synthetic_m3u8(
+                    &mini,
+                    &final_url,
+                    ua.to_string(),
+                    referer.clone(),
+                )
                 .await
-        {
+            } else {
+                audio_source::register_cinema_proxy_stream(
+                    v.url.clone(),
+                    ua.to_string(),
+                    referer.clone(),
+                    true,
+                )
+                .await
+            }
+        } else {
+            audio_source::register_cinema_proxy_stream(
+                v.url.clone(),
+                ua.to_string(),
+                referer.clone(),
+                true,
+            )
+            .await
+        };
+
+        if let Some(sub_proxied) = sub_url_opt {
             variants.push(CinemaStreamVariant {
-                label: lbl,
+                label: v.label,
                 url: sub_proxied,
                 is_hls: true,
-                height: h,
+                height: v.height,
             });
         }
     }
-    variants
+
+    eprintln!(
+        "[Cinema] provider=HLS-Master url={final_url} status=ok variants={}",
+        variants.len()
+    );
+    Some(variants)
 }
 
 fn sort_variants_best_first(variants: &mut Vec<CinemaStreamVariant>) {
-    // «Авто» (height == 0 && is_hls) всегда на 0-м месте, остальные — по убыванию разрешения (4K -> 1080p -> 720p -> 480p)
     variants.sort_by(|a, b| {
         let a_auto = a.is_hls && a.height == 0;
         let b_auto = b.is_hls && b.height == 0;
@@ -347,6 +520,7 @@ pub(crate) fn finalize_translations_and_subtitles(
     subtitles: Vec<CinemaSubtitleTrack>,
     source_label: String,
     is_trailer: bool,
+    mut sources: Vec<CinemaSourceEntry>,
 ) -> Option<ResolvedCinemaStream> {
     translations.retain(|t| !t.variants.is_empty());
     if translations.is_empty() {
@@ -355,7 +529,6 @@ pub(crate) fn finalize_translations_and_subtitles(
     for t in &mut translations {
         sort_variants_best_first(&mut t.variants);
     }
-    // Строгий приоритет русскоязычных озвучек (Дубляж / Русский / Студии) перед оригиналом/английским
     translations.sort_by(|a, b| {
         let a_dub = a.is_russian && a.label.to_lowercase().contains("дубл");
         let b_dub = b.is_russian && b.label.to_lowercase().contains("дубл");
@@ -368,7 +541,15 @@ pub(crate) fn finalize_translations_and_subtitles(
     let first_t = &translations[default_translation_idx];
     let first_v = &first_t.variants[0];
 
-    // Если активная озвучка НЕ русская, автоматически включаем русские субтитры `.vtt`, если они есть
+    if sources.is_empty() {
+        sources.push(CinemaSourceEntry {
+            label: source_label.clone(),
+            url: first_v.url.clone(),
+            is_hls: first_v.is_hls,
+            is_iframe: false,
+        });
+    }
+
     let default_subtitle_idx = if !first_t.is_russian {
         subtitles.iter().position(|s| s.is_russian)
     } else {
@@ -384,6 +565,7 @@ pub(crate) fn finalize_translations_and_subtitles(
         default_translation_idx,
         default_subtitle_idx,
         subtitles,
+        sources,
     })
 }
 
@@ -408,7 +590,16 @@ pub async fn proxy_direct_cinema_url(
     .ok_or_else(|| "Не удалось зарегистрировать поток в локальном прокси".to_string())?;
 
     let variants = if is_hls {
-        expand_hls_master_variants(trimmed, proxied, WEB_UA, referer).await
+        expand_hls_master_variants(trimmed, proxied.clone(), WEB_UA, referer)
+            .await
+            .unwrap_or_else(|| {
+                vec![CinemaStreamVariant {
+                    label: "Авто".to_string(),
+                    url: proxied,
+                    is_hls: true,
+                    height: 0,
+                }]
+            })
     } else {
         vec![CinemaStreamVariant {
             label: "Прямой MP4".to_string(),
@@ -424,6 +615,7 @@ pub async fn proxy_direct_cinema_url(
         is_russian: true,
         variants,
     }];
+    eprintln!("[Cinema] provider=DirectURL url={trimmed} status=ok is_hls={is_hls}");
     finalize_translations_and_subtitles(
         trans,
         Vec::new(),
@@ -432,6 +624,7 @@ pub async fn proxy_direct_cinema_url(
             if is_hls { "HLS" } else { "MP4" }
         ),
         false,
+        Vec::new(),
     )
     .ok_or_else(|| "Не удалось подготовить прямой поток".to_string())
 }
@@ -466,17 +659,28 @@ async fn resolve_via_custom_provider(
         url.push_str(&format!("&episode={e}"));
     }
 
-    let resp = tokio::time::timeout(
-        Duration::from_secs(10),
+    let resp = match tokio::time::timeout(
+        PROVIDER_TIMEOUT,
         crate::http_client::fast_search_client()
             .get(&url)
             .header(USER_AGENT, WEB_UA)
             .send(),
     )
     .await
-    .ok()?
-    .ok()?;
-    if !resp.status().is_success() {
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!("[Cinema] provider=CustomJSON url={base} status=net_err({e})");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("[Cinema] provider=CustomJSON url={base} status=timeout_6s");
+            return None;
+        }
+    };
+    let sc = resp.status().as_u16();
+    if sc >= 400 {
+        eprintln!("[Cinema] provider=CustomJSON url={base} status=HTTP_{sc}");
         return None;
     }
     let parsed: ProviderJsonResponse = resp.json().await.ok()?;
@@ -488,7 +692,6 @@ async fn resolve_via_custom_provider(
 
     let mut translations: Vec<CinemaTranslation> = Vec::new();
 
-    // 1. Вложенный список озвучек `translations: [{ label/studio, lang, variants: [...] }]`
     for (ti, t) in parsed.translations.into_iter().enumerate() {
         let label = [t.label, t.name, t.studio]
             .into_iter()
@@ -530,9 +733,11 @@ async fn resolve_via_custom_provider(
             .await
             {
                 if hls && h == 0 && t_variants.is_empty() {
-                    t_variants.extend(
-                        expand_hls_master_variants(&v.url, proxied, &ua, referer.clone()).await,
-                    );
+                    if let Some(exp) =
+                        expand_hls_master_variants(&v.url, proxied, &ua, referer.clone()).await
+                    {
+                        t_variants.extend(exp);
+                    }
                 } else {
                     t_variants.push(CinemaStreamVariant {
                         label: format_quality_label(h, &raw_lbl, hls),
@@ -556,8 +761,11 @@ async fn resolve_via_custom_provider(
                 .await
                 {
                     if hls {
-                        t_variants =
-                            expand_hls_master_variants(&raw_u, proxied, &ua, referer.clone()).await;
+                        if let Some(exp) =
+                            expand_hls_master_variants(&raw_u, proxied, &ua, referer.clone()).await
+                        {
+                            t_variants = exp;
+                        }
                     } else {
                         t_variants.push(CinemaStreamVariant {
                             label: "HD".to_string(),
@@ -585,7 +793,6 @@ async fn resolve_via_custom_provider(
         }
     }
 
-    // 2. Плоский формат (`variants` / `audio_tracks` / `stream_url` / `url`)
     if translations.is_empty() {
         let mut base_variants: Vec<CinemaStreamVariant> = Vec::new();
         for v in parsed.variants {
@@ -612,9 +819,11 @@ async fn resolve_via_custom_provider(
             .await
             {
                 if hls && h == 0 && base_variants.is_empty() {
-                    base_variants.extend(
-                        expand_hls_master_variants(&v.url, proxied, &ua, referer.clone()).await,
-                    );
+                    if let Some(exp) =
+                        expand_hls_master_variants(&v.url, proxied, &ua, referer.clone()).await
+                    {
+                        base_variants.extend(exp);
+                    }
                 } else {
                     base_variants.push(CinemaStreamVariant {
                         label: format_quality_label(h, &raw_lbl, hls),
@@ -637,8 +846,11 @@ async fn resolve_via_custom_provider(
                 .await
                 {
                     if hls {
-                        base_variants =
-                            expand_hls_master_variants(&raw_u, proxied, &ua, referer.clone()).await;
+                        if let Some(exp) =
+                            expand_hls_master_variants(&raw_u, proxied, &ua, referer.clone()).await
+                        {
+                            base_variants = exp;
+                        }
                     } else {
                         base_variants.push(CinemaStreamVariant {
                             label: "HD".to_string(),
@@ -671,7 +883,9 @@ async fn resolve_via_custom_provider(
                 };
                 let is_ru = is_russian_lang_or_label(&a.lang, &lbl);
                 let vars = if hls {
-                    expand_hls_master_variants(&a.url, proxied, &ua, referer.clone()).await
+                    expand_hls_master_variants(&a.url, proxied, &ua, referer.clone())
+                        .await
+                        .unwrap_or_default()
                 } else {
                     vec![CinemaStreamVariant {
                         label: "HD".to_string(),
@@ -680,13 +894,15 @@ async fn resolve_via_custom_provider(
                         height: 1080,
                     }]
                 };
-                translations.push(CinemaTranslation {
-                    id: format!("aud_{ai}"),
-                    label: lbl,
-                    lang: a.lang,
-                    is_russian: is_ru,
-                    variants: vars,
-                });
+                if !vars.is_empty() {
+                    translations.push(CinemaTranslation {
+                        id: format!("aud_{ai}"),
+                        label: lbl,
+                        lang: a.lang,
+                        is_russian: is_ru,
+                        variants: vars,
+                    });
+                }
             }
         }
 
@@ -730,15 +946,22 @@ async fn resolve_via_custom_provider(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Пользовательский провайдер".to_string());
 
-    finalize_translations_and_subtitles(translations, subtitles, source_label, false)
+    eprintln!(
+        "[Cinema] provider=CustomJSON url={base} status=ok translations={}",
+        translations.len()
+    );
+    finalize_translations_and_subtitles(translations, subtitles, source_label, false, Vec::new())
 }
 
-async fn build_variants_for_yt_video(vid: &str) -> Vec<CinemaStreamVariant> {
+async fn build_variants_for_yt_video(
+    vid: &str,
+) -> (Vec<CinemaStreamVariant>, Vec<CinemaSourceEntry>) {
     let raw_streams = audio_source::resolve_cinema_video_with_audio(vid).await;
     let mut variants: Vec<CinemaStreamVariant> = Vec::new();
+    let mut sources: Vec<CinemaSourceEntry> = Vec::new();
     let mut seen_h = HashSet::new();
 
-    for (label, h, raw_url, ua, is_hls) in raw_streams {
+    for (prov_name, label, h, raw_url, ua, is_hls) in raw_streams {
         let Some(proxied) =
             audio_source::register_cinema_proxy_stream(raw_url.clone(), ua.clone(), None, is_hls)
                 .await
@@ -746,27 +969,44 @@ async fn build_variants_for_yt_video(vid: &str) -> Vec<CinemaStreamVariant> {
             continue;
         };
         if is_hls {
-            let expanded = expand_hls_master_variants(&raw_url, proxied, &ua, None).await;
-            for v in expanded {
-                if v.height == 0 || seen_h.insert(v.height) {
-                    variants.push(v);
+            if let Some(expanded) = expand_hls_master_variants(&raw_url, proxied, &ua, None).await {
+                if let Some(first) = expanded.first() {
+                    sources.push(CinemaSourceEntry {
+                        label: format!("{prov_name} • HLS"),
+                        url: first.url.clone(),
+                        is_hls: true,
+                        is_iframe: false,
+                    });
+                }
+                for v in expanded {
+                    if v.height == 0 || seen_h.insert(v.height) {
+                        variants.push(v);
+                    }
                 }
             }
-        } else if h == 0 || seen_h.insert(h) {
-            variants.push(CinemaStreamVariant {
-                label,
-                url: proxied,
+        } else {
+            sources.push(CinemaSourceEntry {
+                label: format!("{prov_name} • MP4 {label}"),
+                url: proxied.clone(),
                 is_hls: false,
-                height: h,
+                is_iframe: false,
             });
+            if h == 0 || seen_h.insert(h) {
+                variants.push(CinemaStreamVariant {
+                    label,
+                    url: proxied,
+                    is_hls: false,
+                    height: h,
+                });
+            }
         }
     }
     sort_variants_best_first(&mut variants);
-    variants
+    (variants, sources)
 }
 
-/// Встроенный официальный фолбэк: ищет русскоязычный дублированный трейлер + оригинальный трейлер
-/// со звуком и несколькими разрешениями (HLS + 720p/360p MP4).
+/// Встроенный официальный фолбэк: ищет русский дублированный трейлер + оригинальный трейлер
+/// через проверенный `VISIONOS` (HLS master 1080p/720p/480p/360p с AAC аудио) + `ANDROID_VR` (прямой MP4).
 async fn resolve_official_trailers_ru_first(
     req: &CinemaResolveRequest,
 ) -> Option<ResolvedCinemaStream> {
@@ -788,16 +1028,21 @@ async fn resolve_official_trailers_ru_first(
         } else {
             format!("{ru_title} {} русский трейлер", req.year)
         };
-        audio_source::search_cinema_youtube_id(&q, ru_title)
-            .await
-            .map(|(id, _, ch)| {
-                let lbl = if ch.is_empty() {
-                    "Русский дубляж (трейлер)".to_string()
-                } else {
-                    format!("Русский • {ch}")
-                };
-                (id, lbl)
-            })
+        tokio::time::timeout(
+            PROVIDER_TIMEOUT,
+            audio_source::search_cinema_youtube_id(&q, ru_title),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(id, _, ch)| {
+            let lbl = if ch.is_empty() {
+                "Русский дубляж (трейлер)".to_string()
+            } else {
+                format!("Русский • {ch}")
+            };
+            (id, lbl)
+        })
     };
 
     let en_vid_fut = async {
@@ -811,20 +1056,27 @@ async fn resolve_official_trailers_ru_first(
         } else {
             format!("{orig_title} {} official trailer", req.year)
         };
-        audio_source::search_cinema_youtube_id(&q, orig_title)
-            .await
-            .map(|(id, _, _)| (id, "Оригинал (трейлер)".to_string()))
+        tokio::time::timeout(
+            PROVIDER_TIMEOUT,
+            audio_source::search_cinema_youtube_id(&q, orig_title),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(id, _, _)| (id, "Оригинал (трейлер)".to_string()))
     };
 
     let (ru_found, en_found) = tokio::join!(ru_vid_fut, en_vid_fut);
 
     let mut translations: Vec<CinemaTranslation> = Vec::new();
+    let mut all_sources: Vec<CinemaSourceEntry> = Vec::new();
     let mut ru_id_used: Option<String> = None;
 
     if let Some((ru_vid, ru_lbl)) = ru_found {
-        let vars = build_variants_for_yt_video(&ru_vid).await;
+        let (vars, srcs) = build_variants_for_yt_video(&ru_vid).await;
         if !vars.is_empty() {
             ru_id_used = Some(ru_vid);
+            all_sources.extend(srcs);
             translations.push(CinemaTranslation {
                 id: "ru_trailer".to_string(),
                 label: ru_lbl,
@@ -837,8 +1089,11 @@ async fn resolve_official_trailers_ru_first(
 
     if let Some((en_vid, en_lbl)) = en_found {
         if ru_id_used.as_deref() != Some(en_vid.as_str()) {
-            let vars = build_variants_for_yt_video(&en_vid).await;
+            let (vars, srcs) = build_variants_for_yt_video(&en_vid).await;
             if !vars.is_empty() {
+                if all_sources.is_empty() {
+                    all_sources.extend(srcs);
+                }
                 translations.push(CinemaTranslation {
                     id: "en_trailer".to_string(),
                     label: en_lbl,
@@ -853,15 +1108,15 @@ async fn resolve_official_trailers_ru_first(
     finalize_translations_and_subtitles(
         translations,
         Vec::new(),
-        "Официальный HD-трейлер (RU / Оригинал)".to_string(),
+        "Официальный HD-трейлер (VISIONOS HLS / MP4)".to_string(),
         true,
+        all_sources,
     )
 }
 
-/// Главная точка входа модульного резолвера:
-/// 1) опрашивает настроенный в Настройках JSON-провайдер (`cinema_provider_url`) с приоритетом русской озвучки;
-/// 2) если провайдер не задан или не ответил — возвращает официальный HD-трейлер (русский дубляж в приоритете + оригинал)
-///    со звуком и выбором качества через `127.0.0.1/stream`.
+/// Главная точка входа модульного резолвера (жёсткий таймаут `6s` на каждый источник):
+/// 1) опрашивает пользовательский JSON-провайдер (`cinema_provider_url`);
+/// 2) при недоступности переходит к официальному HD-трейлеру (`VISIONOS` HLS 1080p/720p/480p + `ANDROID_VR` MP4 со звуком).
 pub async fn resolve_cinema_stream(
     req: CinemaResolveRequest,
     custom_provider_url: &str,
@@ -874,7 +1129,7 @@ pub async fn resolve_cinema_stream(
     if let Some(trailer) = resolve_official_trailers_ru_first(&req).await {
         return Ok(trailer);
     }
-    Err("Не удалось получить видеопоток. Укажи свой JSON-провайдер в Настройках или вставь прямую .m3u8/.mp4 ссылку.".to_string())
+    Err("Не удалось получить воспроизводимый видеопоток за 6 сек. Попробуй сменить источник или вставь прямую .m3u8/.mp4 ссылку.".to_string())
 }
 
 #[cfg(test)]
@@ -908,15 +1163,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_hls_master_variants_sorted_high_to_low() {
-        let sample = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n1080/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2100000,RESOLUTION=1280x720\n720/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160\n2160/index.m3u8\n";
-        let vars = parse_hls_master_variants(sample, "https://cdn.example.com/v/master.m3u8");
-        assert_eq!(vars.len(), 4);
-        assert_eq!(vars[0].0, "2160p (4K)");
-        assert_eq!(vars[0].1, 2160);
-        assert_eq!(vars[1].0, "1080p");
-        assert_eq!(vars[2].0, "720p");
-        assert_eq!(vars[3].0, "480p");
+    fn parses_hls_master_variants_sorted_high_to_low_preferring_h264() {
+        let sample = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",URI=\"audio/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.4D401E,mp4a.40.2\",RESOLUTION=854x480,AUDIO=\"234\"\n480/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5500000,CODECS=\"vp09.00.40.08,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"\n1080_vp9/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"\n1080_avc/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2100000,CODECS=\"avc1.4D401F,mp4a.40.2\",RESOLUTION=1280x720,AUDIO=\"234\"\n720/index.m3u8\n";
+        let (groups, vars) = parse_hls_master_detailed(sample, "https://cdn.example.com/v/master.m3u8");
+        assert!(groups.contains_key("234"));
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[0].label, "1080p");
+        assert!(vars[0].is_h264);
+        assert!(vars[0].url.ends_with("1080_avc/index.m3u8"));
+        assert_eq!(vars[1].label, "720p");
+        assert_eq!(vars[2].label, "480p");
+
+        let legacy = parse_hls_master_variants(sample, "https://cdn.example.com/v/master.m3u8");
+        assert_eq!(legacy.len(), 3);
     }
 
     #[test]
@@ -980,21 +1239,116 @@ mod tests {
             },
         ];
 
-        // Когда есть русская озвучка — Дубляж первый, 1080p Ultra первый, субтитры не форсируются
         let res = finalize_translations_and_subtitles(
             vec![en.clone(), ru_mvo, ru_dub],
             subs.clone(),
             "test".into(),
             false,
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(res.translations[0].label, "Дубляж");
         assert_eq!(res.translations[0].variants[0].label, "1080p Ultra");
         assert_eq!(res.default_subtitle_idx, None);
 
-        // Когда есть только англоязычный поток — автоматически выбираются русские субтитры
-        let res_en = finalize_translations_and_subtitles(vec![en], subs, "test".into(), false).unwrap();
+        let res_en = finalize_translations_and_subtitles(
+            vec![en],
+            subs,
+            "test".into(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(res_en.translations[0].label, "Оригинал");
         assert_eq!(res_en.default_subtitle_idx, Some(1));
+    }
+
+    #[tokio::test]
+    #[ignore = "live end-to-end test: keyless Cinemeta + VISIONOS HLS + local 127.0.0.1 proxy segment bytes"]
+    async fn live_cinema_end_to_end_proxy_playback() {
+        let cat = crate::cinema::tmdb::fetch_netflix_catalog("", "RU", true)
+            .await
+            .expect("keyless Cinemeta catalog should load");
+        assert!(
+            !cat.trending.is_empty() && !cat.popular_movies.is_empty() && !cat.popular_tv.is_empty(),
+            "catalog shelves must be non-empty"
+        );
+        eprintln!(
+            "[LIVE TEST] Cinemeta loaded: trending={}, movies={}, tv={}, new={}",
+            cat.trending.len(),
+            cat.popular_movies.len(),
+            cat.popular_tv.len(),
+            cat.new_releases.len()
+        );
+
+        let req = CinemaResolveRequest {
+            tmdb_id: 603,
+            imdb_id: Some("tt0133093".into()),
+            kp_id: None,
+            title: "Матрица".into(),
+            original_title: "The Matrix".into(),
+            year: "1999".into(),
+            media_type: CinemaMediaType::Movie,
+            season: None,
+            episode: None,
+            ru_trailer_youtube_key: None,
+            en_trailer_youtube_key: Some("vKQi3bBA1y8".into()),
+        };
+        let resolved = resolve_cinema_stream(req, "")
+            .await
+            .expect("resolver should return playable stream");
+        assert!(!resolved.translations.is_empty());
+        assert!(!resolved.sources.is_empty());
+        eprintln!(
+            "[LIVE TEST] Resolved primary={} is_hls={} translations={} sources={}",
+            resolved.primary_url,
+            resolved.is_hls,
+            resolved.translations.len(),
+            resolved.sources.len()
+        );
+        for t in &resolved.translations {
+            eprintln!(
+                "  translation='{}' ru={} variants={:?}",
+                t.label,
+                t.is_russian,
+                t.variants.iter().map(|v| &v.label).collect::<Vec<_>>()
+            );
+        }
+
+        // Проверяем реальный HTTP-ответ локального прокси 127.0.0.1!
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&resolved.primary_url).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "primary proxy URL must return 200 OK");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let body = resp.text().await.unwrap();
+        if resolved.is_hls {
+            assert!(body.starts_with("#EXTM3U"), "HLS proxy must serve valid #EXTM3U");
+            let sub_m3u8 = body
+                .lines()
+                .find(|l| l.starts_with("http://127.0.0.1:"))
+                .expect("master playlist must rewrite sub-playlists to 127.0.0.1");
+            let sub_resp = client.get(sub_m3u8).send().await.unwrap();
+            assert_eq!(sub_resp.status().as_u16(), 200, "sub-playlist must return 200 OK");
+            let sub_body = sub_resp.text().await.unwrap();
+            assert!(sub_body.starts_with("#EXTM3U"), "sub-playlist must be valid #EXTM3U");
+            let seg_url = sub_body
+                .lines()
+                .find(|l| l.starts_with("http://127.0.0.1:"))
+                .expect("media playlist must rewrite segments to 127.0.0.1");
+            let seg_resp = client.get(seg_url).send().await.unwrap();
+            assert!(
+                seg_resp.status().as_u16() == 200 || seg_resp.status().as_u16() == 206,
+                "HLS segment via proxy must succeed, got {}",
+                seg_resp.status()
+            );
+            let seg_bytes = seg_resp.bytes().await.unwrap();
+            assert!(seg_bytes.len() > 1024, "HLS segment must contain real media bytes");
+            eprintln!("[LIVE TEST] Verified HLS segment via 127.0.0.1: {} bytes!", seg_bytes.len());
+        }
     }
 }

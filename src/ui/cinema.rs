@@ -21,7 +21,10 @@ struct ActiveCinemaPlayback {
     stream: ResolvedCinemaStream,
     active_translation_idx: usize,
     active_variant_idx: usize,
+    active_source_idx: usize,
     active_subtitle_idx: Option<usize>,
+    is_iframe_mode: bool,
+    player_err: String,
     resume_sec: f64,
 }
 
@@ -204,7 +207,10 @@ pub fn CinemaView() -> Element {
                         stream,
                         active_translation_idx: def_tr,
                         active_variant_idx: 0,
+                        active_source_idx: 0,
                         active_subtitle_idx: def_sub,
+                        is_iframe_mode: false,
+                        player_err: String::new(),
                         resume_sec: saved_pos,
                     };
                     active_playback.set(Some(pb));
@@ -355,6 +361,51 @@ pub fn CinemaView() -> Element {
                     hls_audio_json.set(val);
                 }
             }
+            // Мост автоматического фолбэка при ошибке/таймауте (6с) видеопотока
+            input {
+                id: "sp-cinema-stream-error",
+                style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
+                oninput: move |ev| {
+                    let reason = ev.value().split('|').next().unwrap_or("err").to_string();
+                    let cur_opt = { active_playback.read().clone() };
+                    let Some(mut pb) = cur_opt else {
+                        return;
+                    };
+                    let next_idx = pb.active_source_idx + 1;
+                    if let Some(next_src) = pb.stream.sources.get(next_idx).cloned() {
+                        eprintln!(
+                            "[Cinema] provider=auto-failover from={} to={} reason={reason}",
+                            pb.active_source_idx, next_src.label
+                        );
+                        pb.active_source_idx = next_idx;
+                        pb.is_iframe_mode = next_src.is_iframe;
+                        pb.player_err = String::new();
+                        let sub_js: i32 = pb.active_subtitle_idx.map(|i| i as i32).unwrap_or(-1);
+                        active_playback.set(Some(pb));
+                        if !next_src.is_iframe {
+                            let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
+                            let h_js = if next_src.is_hls { "true" } else { "false" };
+                            let _ = document::eval(&format!(
+                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+                            ));
+                        }
+                    } else {
+                        pb.player_err = format!("Поток не запустился ({reason}). Попробуй сменить источник или качество.");
+                        active_playback.set(Some(pb));
+                    }
+                }
+            }
+            // Скрытый триггер закрытия плеера по клавише Esc на ПК
+            if active_playback.read().is_some() {
+                button {
+                    id: "sp-cinema-close-trigger",
+                    style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
+                    onclick: move |_| {
+                        let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                        active_playback.set(None);
+                    },
+                }
+            }
 
             // ПОЛНОЭКРАННЫЙ НАТИВНЫЙ ВИДЕОПЛЕЕР (Windows + iOS + Android)
             if let Some(pb) = pb_opt {
@@ -388,9 +439,16 @@ pub fn CinemaView() -> Element {
                         .map(|t| t.variants.clone())
                         .unwrap_or_default();
                     let subtitles = pb.stream.subtitles.clone();
+                    let sources = pb.stream.sources.clone();
+                    let active_src_idx = pb.active_source_idx.min(sources.len().saturating_sub(1));
                     let active_var = pb.active_variant_idx.min(variants.len().saturating_sub(1));
                     let active_sub = pb.active_subtitle_idx;
-                    let source_lbl = pb.stream.source_label.clone();
+                    let is_iframe = pb.is_iframe_mode;
+                    let p_err = pb.player_err.clone();
+                    let source_lbl = sources
+                        .get(active_src_idx)
+                        .map(|s| s.label.clone())
+                        .unwrap_or_else(|| pb.stream.source_label.clone());
                     let auto_lbl = if cur_hls_lvl == -1 && !cur_hls_info.is_empty() {
                         format!("Авто ({cur_hls_info})")
                     } else {
@@ -398,7 +456,14 @@ pub fn CinemaView() -> Element {
                     };
 
                     rsx! {
-                        div { class: "cinema-player-overlay",
+                        div {
+                            class: "cinema-player-overlay hud-visible",
+                            onmousemove: move |_| {
+                                let _ = document::eval("window.__spCinemaPlayer?.pokeHud()");
+                            },
+                            onclick: move |_| {
+                                let _ = document::eval("window.__spCinemaPlayer?.pokeHud()");
+                            },
                             div { class: "cinema-player-topbar",
                                 button {
                                     class: "imm-pill-btn",
@@ -407,13 +472,49 @@ pub fn CinemaView() -> Element {
                                         active_playback.set(None);
                                     },
                                     ChevronLeft { size: 15 }
-                                    span { "Назад к описанию" }
+                                    span { "Назад" }
                                 }
                                 div { class: "cinema-player-title-wrap",
                                     div { class: "cinema-player-title", "{title_line}" }
                                     div { class: "cinema-player-sub", "{source_lbl}" }
                                 }
                                 div { style: "display:flex;align-items:center;gap:8px;",
+                                    if sources.len() > 1 {
+                                        {
+                                            let next_s_idx = (active_src_idx + 1) % sources.len();
+                                            let next_src = sources[next_s_idx].clone();
+                                            rsx! {
+                                                button {
+                                                    class: "imm-pill-btn",
+                                                    title: "Переключить источник / зеркало видеопотока",
+                                                    onclick: move |_| {
+                                                        let cur_opt = { active_playback.read().clone() };
+                                                        let sub_js: i32 = cur_opt
+                                                            .as_ref()
+                                                            .and_then(|p| p.active_subtitle_idx)
+                                                            .map(|i| i as i32)
+                                                            .unwrap_or(-1);
+                                                        if let Some(mut cur_pb) = cur_opt {
+                                                            cur_pb.active_source_idx = next_s_idx;
+                                                            cur_pb.is_iframe_mode = next_src.is_iframe;
+                                                            cur_pb.player_err = String::new();
+                                                            active_playback.set(Some(cur_pb));
+                                                        }
+                                                        hls_active_level.set(-1);
+                                                        if !next_src.is_iframe {
+                                                            let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
+                                                            let h_js = if next_src.is_hls { "true" } else { "false" };
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+                                                            ));
+                                                        }
+                                                    },
+                                                    SourceSwitchIcon { size: 14 }
+                                                    span { "Источник ({active_src_idx + 1}/{sources.len()})" }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if let (Some(next_ep), Some(det_n)) = (next_ep_opt, det_for_next) {
                                         button {
                                             class: "green-pill-btn",
@@ -435,7 +536,7 @@ pub fn CinemaView() -> Element {
                                     button {
                                         class: "icon-btn",
                                         style: "color:#fff;",
-                                        title: "Закрыть плеер",
+                                        title: "Закрыть плеер (Esc)",
                                         onclick: move |_| {
                                             let _ = document::eval("window.__spCinemaPlayer?.detach()");
                                             active_playback.set(None);
@@ -446,6 +547,51 @@ pub fn CinemaView() -> Element {
                             }
 
                             div { class: "cinema-video-stage",
+                                // Плавающая кнопка «← Назад» поверх видео (z-index выше плеера, появляется при движении мыши / тапе)
+                                button {
+                                    class: "cinema-floating-back",
+                                    title: "Назад (Esc)",
+                                    onclick: move |ev| {
+                                        ev.stop_propagation();
+                                        let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                                        active_playback.set(None);
+                                    },
+                                    ChevronLeft { size: 18 }
+                                    span { "Назад" }
+                                }
+
+                                if !p_err.is_empty() {
+                                    div { class: "cinema-error-toast",
+                                        span { "{p_err}" }
+                                        if sources.len() > 1 {
+                                            {
+                                                let next_s_idx = (active_src_idx + 1) % sources.len();
+                                                let next_src = sources[next_s_idx].clone();
+                                                rsx! {
+                                                    button {
+                                                        class: "green-pill-btn",
+                                                        style: "padding:6px 12px;font-size:12px;",
+                                                        onclick: move |_| {
+                                                            let cur_opt = { active_playback.read().clone() };
+                                                            if let Some(mut cur_pb) = cur_opt {
+                                                                cur_pb.active_source_idx = next_s_idx;
+                                                                cur_pb.player_err = String::new();
+                                                                active_playback.set(Some(cur_pb));
+                                                            }
+                                                            let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
+                                                            let h_js = if next_src.is_hls { "true" } else { "false" };
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, -1)"
+                                                            ));
+                                                        },
+                                                        "Сменить источник"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 video {
                                     id: "sp-cinema-video",
                                     class: "cinema-video-el",
@@ -467,7 +613,8 @@ pub fn CinemaView() -> Element {
                                 }
                             }
 
-                            // Панель управления качеством (4K/1080p/720p/480p/Авто), русской озвучкой и субтитрами (.vtt)
+                            // Панель управления качеством (скрыта в iframe-режиме), русской озвучкой и субтитрами (.vtt)
+                            if !is_iframe {
                             div { class: "cinema-player-controls-bar",
                                 // Качество видео:
                                 // 1) для hls.js (.m3u8 на Desktop/Android) — живые hls.levels (`hls.currentLevel = index`, `-1` Авто)
@@ -659,6 +806,7 @@ pub fn CinemaView() -> Element {
                                     }
                                 }
                             }
+                            }
                         }
                     }
                 }
@@ -836,7 +984,10 @@ pub fn CinemaView() -> Element {
                                                                         stream,
                                                                         active_translation_idx: def_tr,
                                                                         active_variant_idx: 0,
+                                                                        active_source_idx: 0,
                                                                         active_subtitle_idx: def_sub,
+                                                                        is_iframe_mode: false,
+                                                                        player_err: String::new(),
                                                                         resume_sec: 0.0,
                                                                     }));
                                                                     resolving_stream.set(false);
@@ -875,6 +1026,7 @@ pub fn CinemaView() -> Element {
                                                 let snum = s.season_number;
                                                 let sname = s.name.clone();
                                                 let tid_s = det.item.id;
+                                                let imdb_s = det.imdb_id.clone().or_else(|| det.item.imdb_id.clone());
                                                 let src_s = det.item.catalog_source.clone();
                                                 rsx! {
                                                     button {
@@ -885,8 +1037,9 @@ pub fn CinemaView() -> Element {
                                                             episodes_loading.set(true);
                                                             let k = state.tmdb_api_key.read().clone();
                                                             let src = src_s.clone();
+                                                            let im = imdb_s.clone();
                                                             spawn(async move {
-                                                                let eps = tmdb::fetch_season_episodes(&k, tid_s, snum, &src)
+                                                                let eps = tmdb::fetch_season_episodes(&k, tid_s, im.as_deref(), snum, &src)
                                                                     .await
                                                                     .unwrap_or_default();
                                                                 season_episodes.set(eps);
@@ -1030,21 +1183,9 @@ pub fn CinemaView() -> Element {
                             }
                             button {
                                 class: "icon-btn",
-                                title: "Настройки TMDB и провайдера потоков",
+                                title: "Настройки «Кино»",
                                 onclick: move |_| state.navigate(Page::Settings),
                                 SettingsIcon { size: 18 }
-                            }
-                        }
-                    }
-
-                    if tmdb_key.trim().is_empty() {
-                        div { class: "cinema-hint-banner",
-                            span { "Работает открытый каталог без ключа. Для полного русскоязычного каталога Netflix (TMDB `with_watch_providers=8`) укажи бесплатный TMDB API Key в Настройках." }
-                            button {
-                                class: "pill active",
-                                style: "flex-shrink:0;",
-                                onclick: move |_| state.navigate(Page::Settings),
-                                "Указать TMDB Key"
                             }
                         }
                     }
