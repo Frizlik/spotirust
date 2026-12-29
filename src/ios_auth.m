@@ -287,49 +287,6 @@ static BOOL gLastKnownPlaying = NO;
 static double gNowPlayingUpdatedAt = 0.0;
 static __weak WKWebView *gMainWebView = nil;
 
-static UIColor *spotirust_bg_color(void) {
-    return [UIColor colorWithRed:0.0706 green:0.0706 blue:0.0706 alpha:1.0]; // #121212
-}
-
-static void spotirust_apply_dark_window_bg(void) {
-    UIColor *bg = spotirust_bg_color();
-    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
-    for (UIScene *scene in scenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        for (UIWindow *w in ws.windows) {
-            w.backgroundColor = bg;
-            if (w.rootViewController && w.rootViewController.view) {
-                w.rootViewController.view.backgroundColor = bg;
-            }
-        }
-    }
-}
-
-static void spotirust_web_content_did_terminate(id self, SEL _cmd, WKWebView *webView) {
-    (void)self;
-    (void)_cmd;
-    if (!webView) return;
-    NSLog(@"[SpotiRust][iOS] WKWebView WebContent process terminated — reloading and restoring playback");
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIColor *bg = spotirust_bg_color();
-        webView.opaque = YES;
-        webView.backgroundColor = bg;
-        webView.scrollView.backgroundColor = bg;
-        [webView reload];
-
-        __weak WKWebView *weakWV = webView;
-        void (^tryRestore)(void) = ^{
-            __strong WKWebView *strongWV = weakWV;
-            if (!strongWV) return;
-            [strongWV evaluateJavaScript:@"window.__spDeck?.restoreAfterProcessTerminate?.()" completionHandler:nil];
-        };
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(650 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
-    });
-}
-
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 
 static void spotirust_media_init_globals(void) {
@@ -696,7 +653,6 @@ void spotirust_ios_configure_audio(void) {
 
 @interface WKWebView (SpotiRustAudio)
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
-- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate;
 @end
 
 @implementation WKWebView (SpotiRustAudio)
@@ -704,27 +660,19 @@ void spotirust_ios_configure_audio(void) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 1. Swizzle WKWebView initWithFrame:configuration: and setNavigationDelegate:
-        //    so Dioxus/wry's main WKWebView automatically allows inline media playback,
-        //    has opaque #121212 background (no black flash on foreground resume), and
-        //    recovers automatically if iOS terminates the WebContent process.
+        // 1. Swizzle ONLY WKWebView initWithFrame:configuration: (NEVER swizzle navigationDelegate
+        //    and NEVER call [webView reload], which breaks Dioxus IPC and causes a blank screen!).
         Class wkClass = [WKWebView class];
         Method origMethod = class_getInstanceMethod(wkClass, @selector(initWithFrame:configuration:));
         Method swizMethod = class_getInstanceMethod(wkClass, @selector(initWithSpotiRustFrame:configuration:));
         if (origMethod && swizMethod) {
             method_exchangeImplementations(origMethod, swizMethod);
         }
-        Method origNavDel = class_getInstanceMethod(wkClass, @selector(setNavigationDelegate:));
-        Method swizNavDel = class_getInstanceMethod(wkClass, @selector(setSpotiRustNavigationDelegate:));
-        if (origNavDel && swizNavDel) {
-            method_exchangeImplementations(origNavDel, swizNavDel);
-        }
 
         // 2. Activate AVAudioSessionCategoryPlayback once at launch and re-activate ONLY after
         //    real system audio interruptions (phone call / Siri) — never re-set category on normal
         //    foreground return / Dynamic Island tap so active playback is never interrupted!
         dispatch_async(dispatch_get_main_queue(), ^{
-            spotirust_apply_dark_window_bg();
             spotirust_activate_playback_session(YES);
             spotirust_widget_init_globals();
             spotirust_media_init_globals();
@@ -762,27 +710,12 @@ void spotirust_ios_configure_audio(void) {
                                 }
                             }
                         }];
-            [nc addObserverForName:UIApplicationWillEnterForegroundNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification * _Nonnull note) {
-                            (void)note;
-                            // Никогда не пересоздаём/не перезагружаем WKWebView и не трогаем AVAudioSession.setCategory!
-                            spotirust_apply_dark_window_bg();
-                            spotirust_ios_enforce_remote_commands_main(NO);
-                            NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
-                            if (title && title.length > 0) {
-                                spotirust_ios_apply_now_playing_main();
-                            }
-                        }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                             object:nil
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             (void)note;
-                            // НЕ вызываем AVAudioSession.setCategory на didBecomeActive — повторный setCategory
-                            // прерывает играющий <audio> в WKWebView!
-                            spotirust_apply_dark_window_bg();
+                            // НЕ вызываем reload() и НЕ вызываем AVAudioSession.setCategory на didBecomeActive!
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
                             spotirust_ios_enforce_remote_commands_main(NO);
@@ -836,17 +769,6 @@ void spotirust_ios_configure_audio(void) {
     });
 }
 
-- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate {
-    if (self == gMainWebView && navigationDelegate != nil) {
-        Class cls = object_getClass(navigationDelegate);
-        SEL termSel = @selector(webViewWebContentProcessDidTerminate:);
-        if (cls && !class_getInstanceMethod(cls, termSel)) {
-            class_addMethod(cls, termSel, (IMP)spotirust_web_content_did_terminate, "v@:@");
-        }
-    }
-    [self setSpotiRustNavigationDelegate:navigationDelegate];
-}
-
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
@@ -857,12 +779,8 @@ void spotirust_ios_configure_audio(void) {
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {
-        UIColor *bg = spotirust_bg_color();
         if (cfg.websiteDataStore.isPersistent) {
             gMainWebView = self;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                spotirust_apply_dark_window_bg();
-            });
         }
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
@@ -872,13 +790,9 @@ void spotirust_ios_configure_audio(void) {
         if (self.scrollView.pinchGestureRecognizer) {
             self.scrollView.pinchGestureRecognizer.enabled = NO;
         }
-        // Непрозрачный фон #121212 предотвращает 1-секундную чёрную вспышку при пробуждении GPU-слоя
-        self.opaque = YES;
-        self.backgroundColor = bg;
-        self.scrollView.backgroundColor = bg;
-        if (@available(iOS 15.0, *)) {
-            self.underPageBackgroundColor = bg;
-        }
+        self.opaque = NO;
+        self.backgroundColor = [UIColor blackColor];
+        self.scrollView.backgroundColor = [UIColor blackColor];
     }
     return self;
 }

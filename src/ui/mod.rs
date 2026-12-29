@@ -2809,7 +2809,17 @@ impl AppState {
         lyr_off_sig.set(lyr_off);
         let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
         self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
-        // При старте нового трека обновляем только метаданные (НЕ шлём playbackRate=0.0 в MPNowPlayingInfoCenter!)
+        // При старте нового трека сразу заполняем и нативный MPNowPlayingInfoCenter, и WKWebView
+        // navigator.mediaSession (metadata + |< / >| без ±15с), чтобы никогда не мигал «Dioxus app».
+        {
+            let title_js = serde_json::to_string(&track.title).unwrap_or_else(|_| "\"\"".into());
+            let artist_js = serde_json::to_string(&track.artist).unwrap_or_else(|_| "\"\"".into());
+            let album_js = serde_json::to_string(&track.album_name).unwrap_or_else(|_| "\"\"".into());
+            let cover_js = serde_json::to_string(&track.cover_url).unwrap_or_else(|_| "\"\"".into());
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, true)"
+            ));
+        }
         media_controls::set_metadata(
             &track.title,
             &track.artist,

@@ -392,7 +392,7 @@ window.__spDeck = window.__spDeck || (function() {
     let iosSpuriousPauseGuardActive = false;
     let autoResumeTimestamps = [];
     let resumeCoalesceUntilMs = 0;
-    let lastResumeSaveMs = 0;
+    let lastMediaMeta = null;
     let deckEls = [null, null];
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
@@ -409,27 +409,18 @@ window.__spDeck = window.__spDeck || (function() {
         autoResumeTimestamps.push(Date.now());
     }
 
-    function saveRecoverySnapshot(force) {
-        const now = Date.now();
-        if (!force && now - lastResumeSaveMs < 2000) return;
-        lastResumeSaveMs = now;
+    function applyMediaSessionMetadata() {
+        if (!('mediaSession' in navigator) || !lastMediaMeta || !lastMediaMeta.title) return;
         try {
-            const cur = getAudio(activeDeck);
-            const src = cur ? (cur.getAttribute('src') || '') : '';
-            if (!cur || !src || src.startsWith('data:audio/wav')) {
-                localStorage.removeItem('spotirust_deck_resume');
-                return;
-            }
-            const payload = {
-                src: src,
-                fallbacks: Array.isArray(deckFallbacks[activeDeck]) ? deckFallbacks[activeDeck].slice(0, 4) : [],
-                trackId: activeTrackId || '',
-                time: isFinite(cur.currentTime) ? Number(cur.currentTime) : 0,
-                userPaused: !!userPaused,
-                shouldPlay: !!shouldBePlaying,
-                ts: now
-            };
-            localStorage.setItem('spotirust_deck_resume', JSON.stringify(payload));
+            const artwork = lastMediaMeta.coverUrl
+                ? [{ src: lastMediaMeta.coverUrl, sizes: '512x512', type: 'image/jpeg' }]
+                : [];
+            navigator.mediaSession.metadata = new MediaMetadata({
+                title: String(lastMediaMeta.title),
+                artist: String(lastMediaMeta.artist || ''),
+                album: String(lastMediaMeta.album || ''),
+                artwork
+            });
         } catch (_) {}
     }
 
@@ -664,10 +655,6 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function syncMediaSessionPlaybackState(playing) {
-        // На iOS WKWebView встроенный navigator.mediaSession конфликтует с нативным
-        // MPNowPlayingInfoCenter (сбрасывает playbackRate в 0.0 и ломает Dynamic Island).
-        // Единый источник правды на iOS — нативный MPNowPlayingInfoCenter в ios_auth.m!
-        if (IS_IOS) return;
         if (!('mediaSession' in navigator)) return;
         try {
             navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
@@ -675,7 +662,6 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function syncMediaSessionPosition(force, overridePlaying) {
-        if (IS_IOS) return;
         if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
         const el = getAudio(activeDeck);
         const src = el ? (el.getAttribute('src') || '') : '';
@@ -933,7 +919,6 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function applyMediaSessionHandlers() {
-        if (IS_IOS) return;
         if (!('mediaSession' in navigator)) return;
         const bind = (act, fn) => {
             try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
@@ -1773,11 +1758,8 @@ window.__spDeck = window.__spDeck || (function() {
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
                 resumeIfUnexpectedlyPaused('visibilitychange');
-            } else {
-                saveRecoverySnapshot(true);
             }
         });
-        window.addEventListener('pagehide', () => saveRecoverySnapshot(true));
         window.addEventListener('pageshow', () => {
             if (document.visibilityState === 'visible') {
                 resumeIfUnexpectedlyPaused('pageshow');
@@ -1897,6 +1879,7 @@ window.__spDeck = window.__spDeck || (function() {
                 lastPauseCaller = 'external/os';
                 lastPauseStack = '';
                 applyMediaSessionHandlers();
+                applyMediaSessionMetadata();
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
@@ -1917,6 +1900,7 @@ window.__spDeck = window.__spDeck || (function() {
                 lastPauseStack = '';
                 deckUnlocked[idx] = true;
                 applyMediaSessionHandlers();
+                applyMediaSessionMetadata();
                 resumeAnalyser();
                 applyRateToElement(el);
                 if (!fading) {
@@ -1929,28 +1913,26 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
                 triggerState(true);
-                saveRecoverySnapshot(true);
                 if (!perfReported && perfStartMs > 0) {
                     perfReported = true;
                     const playingMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                     const fbMs = perfFirstByteMs != null ? perfFirstByteMs : playingMs;
                     logDeckLine('[Perf] resolve: ' + perfResolveMs + 'ms | first_byte: ' + fbMs + 'ms | playing: ' + playingMs + 'ms');
                 }
-                // Переприменяем MPNowPlayingInfoCenter через 250мс и 300мс после playing,
-                // чтобы перебить отложенный сброс playbackRate=0.0 от WKWebView AVPlayer
-                // (БЕЗ перенастройки AVAudioSession!).
+                // Повторно применяем mediaSession (metadata + |< / >| + playbackState='playing' + positionState)
+                // и нативный MPNowPlayingInfoCenter через 300мс после playing.
                 const reapplyPlayingState = () => {
                     if (el !== getAudio(activeDeck)) return;
                     if (el.paused || el.ended) return;
                     const s = el.getAttribute('src') || '';
                     if (!s || s.startsWith('data:audio/wav')) return;
                     applyMediaSessionHandlers();
+                    applyMediaSessionMetadata();
                     syncMediaSessionPlaybackState(true);
                     syncMediaSessionPosition(true, true);
                     pushNativeMediaSync(true, true);
                     triggerState(true);
                 };
-                setTimeout(reapplyPlayingState, 250);
                 setTimeout(reapplyPlayingState, 300);
             });
             el.addEventListener('pause', () => {
@@ -2037,13 +2019,15 @@ window.__spDeck = window.__spDeck || (function() {
                             triggerListen30s(listenAccumSec);
                         }
                     }
-                    // Раз в ~1.2с сверяем реальное состояние !activeDeck.paused с Dioxus UI и MPNowPlayingInfoCenter:
+                    // Раз в ~1.2с сверяем реальное состояние !activeDeck.paused с Dioxus UI и mediaSession/MPNowPlayingInfoCenter:
                     // если дека реально играет, а UI или mediaSession показывают паузу — принудительно синхронизируем в playing!
                     const nowMs = Date.now();
                     if (nowMs - lastStateReconcileMs >= 1200) {
                         lastStateReconcileMs = nowMs;
-                        const msDesynced = !IS_IOS && ('mediaSession' in navigator) && navigator.mediaSession.playbackState !== 'playing';
+                        const msDesynced = ('mediaSession' in navigator) && navigator.mediaSession.playbackState !== 'playing';
                         if (!lastPlaying || msDesynced) {
+                            applyMediaSessionHandlers();
+                            applyMediaSessionMetadata();
                             syncMediaSessionPlaybackState(true);
                             syncMediaSessionPosition(true, true);
                             pushNativeMediaSync(true, true);
@@ -2051,7 +2035,6 @@ window.__spDeck = window.__spDeck || (function() {
                         } else {
                             pushNativeMediaSync(false, true);
                         }
-                        saveRecoverySnapshot(false);
                     }
                 }
                 listenLastTime = cur;
@@ -2376,32 +2359,6 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             resumeIfUnexpectedlyPaused('didBecomeActive');
         },
-        restoreAfterProcessTerminate() {
-            ensureAudioListeners();
-            try {
-                const raw = localStorage.getItem('spotirust_deck_resume');
-                if (!raw) return;
-                const saved = JSON.parse(raw);
-                if (!saved || !saved.src || saved.userPaused || !saved.shouldPlay) return;
-                if (Date.now() - (Number(saved.ts) || 0) > 180000) return;
-                const cur = getAudio(activeDeck);
-                if (!cur) return;
-                const existingSrc = cur.getAttribute('src') || '';
-                if (existingSrc && !existingSrc.startsWith('data:audio/wav') && !cur.paused) return;
-                localStorage.removeItem('spotirust_deck_resume');
-                logDeckLine('[Deck] restoring track after WKWebView WebContent reload (time=' + Number(saved.time || 0).toFixed(1) + 's)');
-                activeTrackId = String(saved.trackId || '');
-                deckTrackIds[activeDeck] = activeTrackId;
-                deckFallbacks[activeDeck] = Array.isArray(saved.fallbacks) ? saved.fallbacks.slice() : [];
-                userPaused = false;
-                shouldBePlaying = true;
-                pendingSeekSec = isFinite(Number(saved.time)) && Number(saved.time) > 1 ? Number(saved.time) : null;
-                cur.src = String(saved.src);
-                cur.load();
-                applyRateToElement(cur);
-                safePlay(cur, currentReqId);
-            } catch (_) {}
-        },
         systemPause(reason) {
             ensureAudioListeners();
             userPaused = true;
@@ -2446,7 +2403,6 @@ window.__spDeck = window.__spDeck || (function() {
             syncMediaSessionPosition(true, false);
             pushNativeMediaSync(false, false);
             triggerState(false);
-            saveRecoverySnapshot(true);
         },
         stopAndReset() {
             currentReqId++;
@@ -2486,7 +2442,6 @@ window.__spDeck = window.__spDeck || (function() {
             syncMediaSessionPlaybackState(false);
             updateImmersiveProgress(0, 0);
             syncClipVideo(0, false);
-            try { localStorage.removeItem('spotirust_deck_resume'); } catch (_) {}
         },
         toggle() {
             ensureAudioListeners();
@@ -2515,7 +2470,6 @@ window.__spDeck = window.__spDeck || (function() {
                 syncMediaSessionPosition(true, false);
                 pushNativeMediaSync(false, false);
                 triggerState(false);
-                saveRecoverySnapshot(true);
             }
         },
         seek(pct) {
@@ -2664,20 +2618,21 @@ window.__spDeck = window.__spDeck || (function() {
             return !!lastPlaying;
         },
         setMediaSession(title, artist, album, coverUrl, playing) {
-            if (IS_IOS) return;
+            if (title) {
+                lastMediaMeta = {
+                    title: String(title),
+                    artist: String(artist || ''),
+                    album: String(album || ''),
+                    coverUrl: String(coverUrl || '')
+                };
+            } else {
+                lastMediaMeta = null;
+            }
             if (!('mediaSession' in navigator)) return;
             try {
                 applyMediaSessionHandlers();
                 if (title) {
-                    const artwork = coverUrl
-                        ? [{ src: coverUrl, sizes: '512x512', type: 'image/jpeg' }]
-                        : [];
-                    navigator.mediaSession.metadata = new MediaMetadata({
-                        title: String(title),
-                        artist: String(artist || ''),
-                        album: String(album || ''),
-                        artwork
-                    });
+                    applyMediaSessionMetadata();
                     const el = getAudio(activeDeck);
                     const realPlaying = (el && el.getAttribute('src') && !el.paused && !el.ended) ? true : !!playing;
                     navigator.mediaSession.playbackState = realPlaying ? 'playing' : 'paused';
