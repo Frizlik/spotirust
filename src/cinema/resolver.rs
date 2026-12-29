@@ -1,12 +1,13 @@
 //! Модульный резолвер видеопотоков для вкладки «Кино» (`src/cinema/resolver.rs`).
 //!
 //! Возможности:
-//! - Жёсткий таймаут `6s` на каждый источник и автоматический переход к следующему рабочему потоку.
+//! - Параллельный опрос источников с таймаутом `12s` и автоматическим фолбэком без тупиковых ошибок.
 //! - Приоритет русскоязычных озвучек (`translations: Vec<CinemaTranslation>` -> автовыбор RU -> оригинал + авто-RU субтитры `.vtt`).
 //! - Серверный разбор master HLS `.m3u8` (`#EXT-X-STREAM-INF` + `#EXT-X-MEDIA:TYPE=AUDIO`) с синтезом
 //!   аудио+видео мини-манифестов под каждое разрешение (`2160p`/`1080p`/`720p`/`480p`/`360p`) —
 //!   работает и с `hls.js` (Windows/Android), и нативно на iOS без потери звука!
-//! - Поддержка смены источника/зеркала в 1 клик (`sources: Vec<CinemaSourceEntry>`) и подробный лог `[Cinema] provider=... url=... status=...`.
+//! - Обязательный авто-фолбэк на встроенный iOS-безопасный iframe-плеер (`/yt-embed?v=...&mute=0` или
+//!   пользовательский embed-шаблон из Настроек), плюс переключатель источников в 1 клик.
 
 use crate::audio_source;
 use crate::auth::WEB_UA;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(6);
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CinemaResolveRequest {
@@ -71,6 +72,8 @@ pub struct CinemaSourceEntry {
 pub struct ResolvedCinemaStream {
     pub primary_url: String,
     pub is_hls: bool,
+    #[serde(default)]
+    pub primary_is_iframe: bool,
     pub source_label: String,
     pub is_trailer: bool,
     pub translations: Vec<CinemaTranslation>,
@@ -86,6 +89,10 @@ struct ProviderJsonResponse {
     stream_url: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    iframe_url: Option<String>,
+    #[serde(default)]
+    embed_url: Option<String>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -556,9 +563,12 @@ pub(crate) fn finalize_translations_and_subtitles(
         None
     };
 
+    let primary_is_iframe = sources.first().map(|s| s.is_iframe).unwrap_or(false);
+
     Some(ResolvedCinemaStream {
         primary_url: first_v.url.clone(),
         is_hls: first_v.is_hls,
+        primary_is_iframe,
         source_label,
         is_trailer,
         translations,
@@ -567,6 +577,72 @@ pub(crate) fn finalize_translations_and_subtitles(
         subtitles,
         sources,
     })
+}
+
+fn build_iframe_only_stream(
+    embed_url: String,
+    source_label: String,
+    is_trailer: bool,
+    extra_sources: Vec<CinemaSourceEntry>,
+) -> ResolvedCinemaStream {
+    let mut sources = vec![CinemaSourceEntry {
+        label: source_label.clone(),
+        url: embed_url.clone(),
+        is_hls: false,
+        is_iframe: true,
+    }];
+    for s in extra_sources {
+        if !sources.iter().any(|x| x.url == s.url) {
+            sources.push(s);
+        }
+    }
+    ResolvedCinemaStream {
+        primary_url: embed_url,
+        is_hls: false,
+        primary_is_iframe: true,
+        source_label,
+        is_trailer,
+        translations: Vec::new(),
+        default_translation_idx: 0,
+        default_subtitle_idx: None,
+        subtitles: Vec::new(),
+        sources,
+    }
+}
+
+/// Подставляет плейсхолдеры `{imdb_id}`, `{tmdb_id}`, `{kp_id}`, `{season}`, `{episode}`, `{type}`, `{title}`
+/// если пользователь указал собственный embed/iframe URL-шаблон в Настройках (`cinema_provider_url`).
+pub(crate) fn expand_custom_iframe_template(
+    template: &str,
+    req: &CinemaResolveRequest,
+) -> Option<String> {
+    let t = template.trim();
+    if !(t.starts_with("http://") || t.starts_with("https://")) {
+        return None;
+    }
+    let has_placeholder = t.contains("{imdb_id}")
+        || t.contains("{tmdb_id}")
+        || t.contains("{kp_id}")
+        || t.contains("{season}")
+        || t.contains("{episode}")
+        || t.contains("{type}")
+        || t.contains("{title}");
+    if !has_placeholder {
+        return None;
+    }
+    let imdb = req.imdb_id.as_deref().unwrap_or("");
+    let kp = req.kp_id.as_deref().unwrap_or("");
+    let season = req.season.map(|n| n.to_string()).unwrap_or_default();
+    let episode = req.episode.map(|n| n.to_string()).unwrap_or_default();
+    let expanded = t
+        .replace("{imdb_id}", &urlencoding::encode(imdb))
+        .replace("{tmdb_id}", &req.tmdb_id.to_string())
+        .replace("{kp_id}", &urlencoding::encode(kp))
+        .replace("{season}", &season)
+        .replace("{episode}", &episode)
+        .replace("{type}", req.media_type.as_str())
+        .replace("{title}", &urlencoding::encode(&req.title));
+    Some(expanded)
 }
 
 /// Проксирует прямую ссылку пользователя (`.m3u8` HLS или `.mp4`) через локальный `127.0.0.1/stream`
@@ -637,6 +713,15 @@ async fn resolve_via_custom_provider(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return None;
     }
+    if let Some(iframe_url) = expand_custom_iframe_template(base, req) {
+        eprintln!("[Cinema] provider=CustomIframe url={iframe_url} status=ok");
+        return Some(build_iframe_only_stream(
+            iframe_url,
+            "Встроенный плеер (пользовательский)".to_string(),
+            false,
+            Vec::new(),
+        ));
+    }
     let sep = if base.contains('?') { '&' } else { '?' };
     let mut url = format!(
         "{base}{sep}tmdb_id={}&type={}&title={}&original_title={}&year={}&lang=ru",
@@ -674,7 +759,7 @@ async fn resolve_via_custom_provider(
             return None;
         }
         Err(_) => {
-            eprintln!("[Cinema] provider=CustomJSON url={base} status=timeout_6s");
+            eprintln!("[Cinema] provider=CustomJSON url={base} status=timeout_12s");
             return None;
         }
     };
@@ -945,12 +1030,48 @@ async fn resolve_via_custom_provider(
         .source
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Пользовательский провайдер".to_string());
+    let iframe_fallback = parsed
+        .iframe_url
+        .or(parsed.embed_url)
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+    if translations.is_empty() {
+        if let Some(iframe_u) = iframe_fallback {
+            eprintln!("[Cinema] provider=CustomJSON url={base} status=ok_iframe");
+            return Some(build_iframe_only_stream(
+                iframe_u,
+                format!("{source_label} • Встроенный плеер"),
+                false,
+                Vec::new(),
+            ));
+        }
+        return None;
+    }
+
+    let mut extra_sources = Vec::new();
+    if let Some(first_v) = translations.first().and_then(|t| t.variants.first()) {
+        extra_sources.push(CinemaSourceEntry {
+            label: source_label.clone(),
+            url: first_v.url.clone(),
+            is_hls: first_v.is_hls,
+            is_iframe: false,
+        });
+    }
+    if let Some(iframe_u) = iframe_fallback {
+        extra_sources.push(CinemaSourceEntry {
+            label: format!("{source_label} • Iframe"),
+            url: iframe_u,
+            is_hls: false,
+            is_iframe: true,
+        });
+    }
 
     eprintln!(
         "[Cinema] provider=CustomJSON url={base} status=ok translations={}",
         translations.len()
     );
-    finalize_translations_and_subtitles(translations, subtitles, source_label, false, Vec::new())
+    finalize_translations_and_subtitles(translations, subtitles, source_label, false, extra_sources)
 }
 
 async fn build_variants_for_yt_video(
@@ -1068,14 +1189,66 @@ async fn resolve_official_trailers_ru_first(
 
     let (ru_found, en_found) = tokio::join!(ru_vid_fut, en_vid_fut);
 
+    let ru_vid_for_embed = ru_found.as_ref().map(|(v, _)| v.clone());
+    let en_vid_for_embed = en_found.as_ref().map(|(v, _)| v.clone());
+    let distinct_en = match (&ru_found, &en_found) {
+        (Some((rv, _)), Some((ev, _))) if rv == ev => None,
+        (_, e) => e.clone(),
+    };
+
+    // Параллельно извлекаем потоки для русского и оригинального видео + готовим локальный iOS-безопасный iframe-фолбэк
+    let ru_streams_fut = async {
+        match ru_found.as_ref() {
+            Some((vid, lbl)) => {
+                let (vars, srcs) = build_variants_for_yt_video(vid).await;
+                Some((vid.clone(), lbl.clone(), vars, srcs))
+            }
+            None => None,
+        }
+    };
+    let en_streams_fut = async {
+        match distinct_en.as_ref() {
+            Some((vid, lbl)) => {
+                let (vars, srcs) = build_variants_for_yt_video(vid).await;
+                Some((vid.clone(), lbl.clone(), vars, srcs))
+            }
+            None => None,
+        }
+    };
+    let embed_fut = async {
+        let mut embeds: Vec<CinemaSourceEntry> = Vec::new();
+        if let Some(ref rv) = ru_vid_for_embed {
+            if let Some(u) = audio_source::build_cinema_yt_embed_proxy_url(rv).await {
+                embeds.push(CinemaSourceEntry {
+                    label: "Встроенный плеер (RU)".to_string(),
+                    url: u,
+                    is_hls: false,
+                    is_iframe: true,
+                });
+            }
+        }
+        if let Some(ref ev) = en_vid_for_embed {
+            if ru_vid_for_embed.as_deref() != Some(ev.as_str()) {
+                if let Some(u) = audio_source::build_cinema_yt_embed_proxy_url(ev).await {
+                    embeds.push(CinemaSourceEntry {
+                        label: "Встроенный плеер (EN)".to_string(),
+                        url: u,
+                        is_hls: false,
+                        is_iframe: true,
+                    });
+                }
+            }
+        }
+        embeds
+    };
+
+    let (ru_built, en_built, iframe_sources) = tokio::join!(ru_streams_fut, en_streams_fut, embed_fut);
+
     let mut translations: Vec<CinemaTranslation> = Vec::new();
     let mut all_sources: Vec<CinemaSourceEntry> = Vec::new();
-    let mut ru_id_used: Option<String> = None;
 
-    if let Some((ru_vid, ru_lbl)) = ru_found {
-        let (vars, srcs) = build_variants_for_yt_video(&ru_vid).await;
+    if let Some((_ru_vid, ru_lbl, vars, srcs)) = ru_built {
         if !vars.is_empty() {
-            ru_id_used = Some(ru_vid);
             all_sources.extend(srcs);
             translations.push(CinemaTranslation {
                 id: "ru_trailer".to_string(),
@@ -1087,49 +1260,87 @@ async fn resolve_official_trailers_ru_first(
         }
     }
 
-    if let Some((en_vid, en_lbl)) = en_found {
-        if ru_id_used.as_deref() != Some(en_vid.as_str()) {
-            let (vars, srcs) = build_variants_for_yt_video(&en_vid).await;
-            if !vars.is_empty() {
-                if all_sources.is_empty() {
-                    all_sources.extend(srcs);
-                }
-                translations.push(CinemaTranslation {
-                    id: "en_trailer".to_string(),
-                    label: en_lbl,
-                    lang: "en".to_string(),
-                    is_russian: false,
-                    variants: vars,
-                });
+    if let Some((_en_vid, en_lbl, vars, srcs)) = en_built {
+        if !vars.is_empty() {
+            if all_sources.is_empty() {
+                all_sources.extend(srcs);
             }
+            translations.push(CinemaTranslation {
+                id: "en_trailer".to_string(),
+                label: en_lbl,
+                lang: "en".to_string(),
+                is_russian: false,
+                variants: vars,
+            });
         }
     }
 
-    finalize_translations_and_subtitles(
+    // Всегда добавляем встроенный iframe-плеер в список источников для бесшовного авто-фолбэка и ручного переключения
+    for emb in &iframe_sources {
+        if !all_sources.iter().any(|s| s.url == emb.url) {
+            all_sources.push(emb.clone());
+        }
+    }
+
+    if let Some(direct_stream) = finalize_translations_and_subtitles(
         translations,
         Vec::new(),
-        "Официальный HD-трейлер (VISIONOS HLS / MP4)".to_string(),
+        "HD-поток (HLS / MP4)".to_string(),
         true,
         all_sources,
-    )
+    ) {
+        return Some(direct_stream);
+    }
+
+    // Обязательный авто-фолбэк: если прямые `.m3u8`/`.mp4` не извлеклись — сразу открываем
+    // рабочий встроенный iframe-плеер вместо красной ошибки!
+    if let Some(first_iframe) = iframe_sources.first().cloned() {
+        let rest = iframe_sources.into_iter().skip(1).collect();
+        eprintln!(
+            "[Cinema] provider=IframeAutoFallback url={} status=ok",
+            first_iframe.url
+        );
+        return Some(build_iframe_only_stream(
+            first_iframe.url,
+            first_iframe.label,
+            true,
+            rest,
+        ));
+    }
+
+    None
 }
 
-/// Главная точка входа модульного резолвера (жёсткий таймаут `6s` на каждый источник):
-/// 1) опрашивает пользовательский JSON-провайдер (`cinema_provider_url`);
-/// 2) при недоступности переходит к официальному HD-трейлеру (`VISIONOS` HLS 1080p/720p/480p + `ANDROID_VR` MP4 со звуком).
+/// Главная точка входа модульного резолвера (параллельный опрос, таймаут `12s`, обязательный iframe авто-фолбэк):
+/// 1) если задан пользовательский провайдер (`cinema_provider_url`) — опрашивает его параллельно с официальным потоком;
+/// 2) при недоступности прямого `.m3u8`/`.mp4` автоматически открывает встроенный iOS-безопасный iframe-плеер.
 pub async fn resolve_cinema_stream(
     req: CinemaResolveRequest,
     custom_provider_url: &str,
 ) -> Result<ResolvedCinemaStream, String> {
-    if !custom_provider_url.trim().is_empty() {
-        if let Some(resolved) = resolve_via_custom_provider(&req, custom_provider_url).await {
+    let custom_url = custom_provider_url.trim();
+    if !custom_url.is_empty() {
+        let (custom_res, official_res) = tokio::join!(
+            resolve_via_custom_provider(&req, custom_url),
+            resolve_official_trailers_ru_first(&req)
+        );
+        if let Some(mut resolved) = custom_res {
+            if let Some(off) = official_res {
+                for src in off.sources {
+                    if !resolved.sources.iter().any(|s| s.url == src.url) {
+                        resolved.sources.push(src);
+                    }
+                }
+            }
             return Ok(resolved);
         }
+        if let Some(fallback) = official_res {
+            return Ok(fallback);
+        }
+    } else if let Some(resolved) = resolve_official_trailers_ru_first(&req).await {
+        return Ok(resolved);
     }
-    if let Some(trailer) = resolve_official_trailers_ru_first(&req).await {
-        return Ok(trailer);
-    }
-    Err("Не удалось получить воспроизводимый видеопоток за 6 сек. Попробуй сменить источник или вставь прямую .m3u8/.mp4 ссылку.".to_string())
+    Err("Не удалось найти воспроизводимый поток. Проверь интернет-соединение или укажи источник в меню «Провайдер / Настройки».".to_string())
 }
 
 #[cfg(test)]
@@ -1261,6 +1472,97 @@ mod tests {
         .unwrap();
         assert_eq!(res_en.translations[0].label, "Оригинал");
         assert_eq!(res_en.default_subtitle_idx, Some(1));
+    }
+
+    #[test]
+    fn expands_user_configured_iframe_url_template() {
+        let req = CinemaResolveRequest {
+            tmdb_id: 66732,
+            imdb_id: Some("tt4574334".into()),
+            kp_id: Some("915196".into()),
+            title: "Stranger Things".into(),
+            original_title: "Stranger Things".into(),
+            year: "2016".into(),
+            media_type: CinemaMediaType::Tv,
+            season: Some(1),
+            episode: Some(2),
+            ru_trailer_youtube_key: None,
+            en_trailer_youtube_key: None,
+        };
+        let url = expand_custom_iframe_template(
+            "https://player.example.org/embed/{type}/{imdb_id}?s={season}&e={episode}",
+            &req,
+        )
+        .unwrap();
+        assert_eq!(url, "https://player.example.org/embed/tv/tt4574334?s=1&e=2");
+        assert!(expand_custom_iframe_template("https://api.example.org/resolve", &req).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "live test: Stranger Things & Squid Game detail + stream launch without 6s error"]
+    async fn live_stranger_things_and_squid_game_resolve_without_6s_error() {
+        for (imdb, title) in [("tt4574334", "Stranger Things"), ("tt10919420", "Squid Game")] {
+            let stub = crate::cinema::CinemaItem {
+                id: 0,
+                media_type: CinemaMediaType::Tv,
+                title: title.to_string(),
+                original_title: title.to_string(),
+                overview: String::new(),
+                poster_url: String::new(),
+                backdrop_url: String::new(),
+                year: String::new(),
+                rating: 0.0,
+                genres: Vec::new(),
+                imdb_id: Some(imdb.to_string()),
+                catalog_source: "cinemeta".to_string(),
+                trailer_youtube_key: None,
+            };
+            let detail = crate::cinema::tmdb::fetch_detail("", &stub)
+                .await
+                .expect("Cinemeta detail should load");
+            assert!(!detail.seasons.is_empty(), "{title} must have seasons");
+            assert!(!detail.initial_episodes.is_empty(), "{title} must have episodes");
+
+            let first_released = detail
+                .initial_episodes
+                .iter()
+                .find(|e| !e.is_unreleased())
+                .expect("must have at least one released episode");
+
+            let req = CinemaResolveRequest {
+                tmdb_id: detail.item.id,
+                imdb_id: detail.imdb_id.clone(),
+                kp_id: detail.kp_id.clone(),
+                title: detail.item.title.clone(),
+                original_title: detail.item.original_title.clone(),
+                year: detail.item.year.clone(),
+                media_type: CinemaMediaType::Tv,
+                season: Some(first_released.season_number),
+                episode: Some(first_released.episode_number),
+                ru_trailer_youtube_key: detail.ru_trailer_youtube_key.clone(),
+                en_trailer_youtube_key: detail
+                    .en_trailer_youtube_key
+                    .clone()
+                    .or_else(|| detail.trailer_youtube_key.clone()),
+            };
+            let resolved = resolve_cinema_stream(req, "")
+                .await
+                .expect("series must resolve to a playable direct or iframe stream");
+            assert!(!resolved.primary_url.is_empty());
+            assert!(!resolved.sources.is_empty());
+            assert!(
+                resolved.sources.iter().any(|s| s.is_iframe),
+                "{title} should include an iOS-safe iframe auto-fallback source"
+            );
+            eprintln!(
+                "[LIVE SERIES] {title} ({imdb}): seasons={} eps_s1={} primary_iframe={} sources={} url={}",
+                detail.seasons.len(),
+                detail.initial_episodes.len(),
+                resolved.primary_is_iframe,
+                resolved.sources.len(),
+                resolved.primary_url
+            );
+        }
     }
 
     #[tokio::test]

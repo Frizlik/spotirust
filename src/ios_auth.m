@@ -289,6 +289,7 @@ static __weak WKWebView *gMainWebView = nil;
 static UIBackgroundTaskIdentifier gBgResolveTaskId = 0;
 static BOOL gBgResolveTaskActive = NO;
 static uint64_t gBgResolveTaskGen = 0;
+static BOOL gSkipResolveInFlight = NO;
 
 static void spotirust_ios_end_bg_resolve_task_main(void) {
     if (gBgResolveTaskActive) {
@@ -299,6 +300,18 @@ static void spotirust_ios_end_bg_resolve_task_main(void) {
             [[UIApplication sharedApplication] endBackgroundTask:tid];
         }
     }
+}
+
+static void spotirust_ios_schedule_bg_task_grace_end_main(void) {
+    if (!gBgResolveTaskActive) return;
+    uint64_t myGen = gBgResolveTaskGen;
+    // Держим фоновую задачу ещё 5с после старта реального трека, чтобы 2-секундная
+    // фоновая предзагрузка следующего трека в Rust гарантированно успела завершиться при заблокированном экране!
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gBgResolveTaskGen == myGen && !gSkipResolveInFlight) {
+            spotirust_ios_end_bg_resolve_task_main();
+        }
+    });
 }
 
 static void spotirust_ios_begin_bg_resolve_task_main(void) {
@@ -319,6 +332,7 @@ static void spotirust_ios_begin_bg_resolve_task_main(void) {
         // Автоматически закрываем фоновую задачу по страховочному таймауту 20с, чтобы iOS не ругался
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (gBgResolveTaskGen == myGen) {
+                gSkipResolveInFlight = NO;
                 spotirust_ios_end_bg_resolve_task_main();
             }
         });
@@ -368,6 +382,7 @@ static void spotirust_apply_window_bg_once(void) {
 }
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
+static void spotirust_ios_apply_now_playing_main(void);
 
 static void spotirust_media_init_globals(void) {
     static dispatch_once_t once;
@@ -417,9 +432,27 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.previousTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            // Открываем фоновую задачу SpotiRustBgResolve, чтобы iOS не задушил резолвер при скипах с экрана блокировки
-            spotirust_ios_begin_bg_resolve_task();
+            // Держим AVAudioSession, MPNowPlayingInfoCenter (rate=1.0) и фоновую задачу SpotiRustBgResolve
+            // активными на всё время переключения, чтобы iOS не ронял экран блокировки в «Нет аудио»!
             spotirust_enqueue_media_event(@"prev");
+            void (^onMain)(void) = ^{
+                gSkipResolveInFlight = YES;
+                gLastKnownPlaying = YES;
+                spotirust_ios_begin_bg_resolve_task_main();
+                spotirust_activate_playback_session(YES);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+                spotirust_ios_apply_now_playing_main();
+                WKWebView *wv = gMainWebView;
+                if (wv) {
+                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.(true)" completionHandler:nil];
+                }
+            };
+            if ([NSThread isMainThread]) {
+                onMain();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), onMain);
+            }
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
 
@@ -427,8 +460,25 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.nextTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            spotirust_ios_begin_bg_resolve_task();
             spotirust_enqueue_media_event(@"next");
+            void (^onMain)(void) = ^{
+                gSkipResolveInFlight = YES;
+                gLastKnownPlaying = YES;
+                spotirust_ios_begin_bg_resolve_task_main();
+                spotirust_activate_playback_session(YES);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+                spotirust_ios_apply_now_playing_main();
+                WKWebView *wv = gMainWebView;
+                if (wv) {
+                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.(true)" completionHandler:nil];
+                }
+            };
+            if ([NSThread isMainThread]) {
+                onMain();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), onMain);
+            }
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
 
@@ -445,6 +495,9 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.pauseCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                gSkipResolveInFlight = NO;
+            });
             spotirust_enqueue_media_event(@"pause");
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
@@ -557,9 +610,10 @@ void spotirust_ios_media_set_metadata(
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
         gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
-        // При смене трека во время воспроизведения сохраняем playbackRate = 1.0,
-        // чтобы Dynamic Island и экран блокировки не мигали паузой во время буферизации.
-        if (gLastKnownPlaying) {
+        // При смене трека во время воспроизведения или скипа с экрана блокировки сохраняем playbackRate = 1.0,
+        // чтобы Dynamic Island и экран блокировки никогда не сбрасывались в «Нет аудио» или паузу во время буферизации.
+        if (gLastKnownPlaying || gSkipResolveInFlight) {
+            gLastKnownPlaying = YES;
             gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
         }
 
@@ -579,6 +633,14 @@ void spotirust_ios_media_set_metadata(
             spotirust_ios_enforce_remote_commands_main(NO);
             spotirust_ios_apply_now_playing_main();
         });
+        if (gSkipResolveInFlight) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (gSkipResolveInFlight) {
+                    spotirust_ios_enforce_remote_commands_main(NO);
+                    spotirust_ios_apply_now_playing_main();
+                }
+            });
+        }
 
         if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"]) &&
             ![coverUrl isEqualToString:gNowPlayingCoverURL]) {
@@ -670,6 +732,8 @@ void spotirust_ios_media_set_stopped(void) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
         gLastKnownPlaying = NO;
+        gSkipResolveInFlight = NO;
+        spotirust_ios_end_bg_resolve_task_main();
         [gNowPlayingInfo removeAllObjects];
         gNowPlayingCoverURL = nil;
         gNowPlayingArtworkImage = nil;
@@ -754,6 +818,8 @@ void spotirust_ios_configure_audio(void) {
         double pos = [dict[@"pos"] respondsToSelector:@selector(doubleValue)] ? [dict[@"pos"] doubleValue] : 0.0;
         double dur = [dict[@"dur"] respondsToSelector:@selector(doubleValue)] ? [dict[@"dur"] doubleValue] : 0.0;
         int force = [dict[@"force"] respondsToSelector:@selector(intValue)] ? [dict[@"force"] intValue] : 0;
+        int keepAlive = [dict[@"keepAlive"] respondsToSelector:@selector(intValue)] ? [dict[@"keepAlive"] intValue] : 0;
+        int started = [dict[@"started"] respondsToSelector:@selector(intValue)] ? [dict[@"started"] intValue] : 0;
         if (force) {
             NSString *title = [dict[@"title"] isKindOfClass:[NSString class]] ? dict[@"title"] : nil;
             if (title.length > 0) {
@@ -769,14 +835,39 @@ void spotirust_ios_configure_audio(void) {
                 );
             }
         }
-        spotirust_ios_media_set_playback_ex(playing, pos, dur, force);
-        if (playing && (pos > 0.05 || force)) {
-            spotirust_ios_end_bg_resolve_task_main();
+        // Во время keep-alive переключения держим rate=1.0; явная пауза пользователя (playing=0 && !keepAlive)
+        // сбрасывает gSkipResolveInFlight, чтобы кнопка паузы работала мгновенно даже во время резолва.
+        if (!playing && !keepAlive) {
+            gSkipResolveInFlight = NO;
+        }
+        int effectivePlaying = keepAlive ? 1 : playing;
+        spotirust_ios_media_set_playback_ex(effectivePlaying, pos, dur, force);
+
+        BOOL hasPendingEvents = NO;
+        spotirust_media_init_globals();
+        [gMediaLock lock];
+        hasPendingEvents = (gMediaEventQueue.count > 0);
+        [gMediaLock unlock];
+
+        // Закрываем SpotiRustBgResolve ТОЛЬКО после реального старта нового трека (started=1, keepAlive=0, очередь событий пуста)
+        // с 5-секундным окном, чтобы успела отработать фоновая 2с предзагрузка следующего трека!
+        if (started && playing && !keepAlive && !hasPendingEvents) {
+            gSkipResolveInFlight = NO;
+            spotirust_ios_schedule_bg_task_grace_end_main();
         }
     } else if ([type isEqualToString:@"beginBgTask"]) {
+        gSkipResolveInFlight = YES;
         spotirust_ios_begin_bg_resolve_task_main();
     } else if ([type isEqualToString:@"endBgTask"]) {
-        spotirust_ios_end_bg_resolve_task_main();
+        BOOL hasPendingEvents = NO;
+        spotirust_media_init_globals();
+        [gMediaLock lock];
+        hasPendingEvents = (gMediaEventQueue.count > 0);
+        [gMediaLock unlock];
+        if (!hasPendingEvents) {
+            gSkipResolveInFlight = NO;
+            spotirust_ios_schedule_bg_task_grace_end_main();
+        }
     } else if ([type isEqualToString:@"haptic"]) {
         int style = [dict[@"style"] respondsToSelector:@selector(intValue)] ? [dict[@"style"] intValue] : 0;
         spotirust_ios_haptic(style);

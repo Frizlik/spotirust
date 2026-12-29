@@ -98,6 +98,59 @@ pub struct CinemaEpisode {
     pub air_date: String,
 }
 
+/// Возвращает текущую UTC-дату в формате `YYYY-MM-DD` без внешних crate-зависимостей
+/// (формула Howard Hinnant `civil_from_days`).
+pub fn today_ymd_utc() -> String {
+    let days = (now_unix_secs() / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+impl CinemaEpisode {
+    /// Возвращает `true` для невышедших серий: статус `TBA`/`TBD`/`To Be Announced`
+    /// или дата выхода (`YYYY-MM-DD`) строго позже сегодняшней UTC-даты.
+    pub fn is_unreleased(&self) -> bool {
+        self.is_unreleased_on(&today_ymd_utc())
+    }
+
+    pub fn is_unreleased_on(&self, today_ymd: &str) -> bool {
+        let up = self.name.trim().to_ascii_uppercase();
+        if up == "TBA"
+            || up == "TBD"
+            || up == "TO BE ANNOUNCED"
+            || up == "TO BE DETERMINED"
+            || up.starts_with("TBA ")
+            || up.starts_with("TBA:")
+            || up.starts_with("TBD ")
+        {
+            return true;
+        }
+        let ad = self.air_date.trim();
+        if ad.len() >= 10 {
+            let prefix = &ad[..10];
+            let b = prefix.as_bytes();
+            let valid_iso = b[0..4].iter().all(|c| c.is_ascii_digit())
+                && b[4] == b'-'
+                && b[5..7].iter().all(|c| c.is_ascii_digit())
+                && b[7] == b'-'
+                && b[8..10].iter().all(|c| c.is_ascii_digit());
+            if valid_iso && prefix > today_ymd {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct CinemaCatalog {
     pub trending: Vec<CinemaItem>,
@@ -317,5 +370,46 @@ mod tests {
         };
         assert_eq!(entry.progress_pct(), 50);
         assert_eq!(entry.to_cinema_item().progress_key(), "tv:66732");
+    }
+
+    #[test]
+    fn detects_tba_and_future_unreleased_episodes() {
+        let tba = CinemaEpisode {
+            season_number: 5,
+            episode_number: 1,
+            name: "TBA".to_string(),
+            overview: String::new(),
+            still_url: String::new(),
+            runtime_min: 0,
+            air_date: String::new(),
+        };
+        assert!(tba.is_unreleased_on("2026-06-01"));
+
+        let future = CinemaEpisode {
+            season_number: 5,
+            episode_number: 2,
+            name: "Episode 2".to_string(),
+            overview: String::new(),
+            still_url: String::new(),
+            runtime_min: 0,
+            air_date: "2027-11-26".to_string(),
+        };
+        assert!(future.is_unreleased_on("2026-06-01"));
+
+        let released = CinemaEpisode {
+            season_number: 1,
+            episode_number: 1,
+            name: "Chapter One: The Vanishing of Will Byers".to_string(),
+            overview: String::new(),
+            still_url: "https://image.tmdb.org/t/p/w500/abc.jpg".to_string(),
+            runtime_min: 48,
+            air_date: "2016-07-15".to_string(),
+        };
+        assert!(!released.is_unreleased_on("2026-06-01"));
+
+        let today = today_ymd_utc();
+        assert_eq!(today.len(), 10);
+        assert_eq!(&today[4..5], "-");
+        assert_eq!(&today[7..8], "-");
     }
 }

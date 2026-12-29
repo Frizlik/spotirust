@@ -973,6 +973,10 @@ impl AppState {
                         audio_source::AudioProvider::badge_label_from_str(&prev_sourced.provider);
                     prev_badge_sig.set(badge.to_string());
                     preloaded_prev_id_sig.set(ptr.id.clone());
+                    eprintln!(
+                        "[Preload] ready track=\"{} - {}\" id={} dir=prev provider={}",
+                        ptr.artist, ptr.title, ptr.id, prev_sourced.provider
+                    );
                     if let (Ok(pjson), Ok(ptid_json)) = (
                         serde_json::to_string(&prev_sourced),
                         serde_json::to_string(&ptr.id),
@@ -1002,13 +1006,19 @@ impl AppState {
                 // Параллельно в фоне сразу прогреваем трек `idx + 2` в кэше (45 мин TTL)
                 if let Some(tr2) = next_tr_2 {
                     tokio::spawn(async move {
-                        let _ = audio_source::pre_resolve_track(
+                        if let Some(s2) = audio_source::pre_resolve_track(
                             &tr2.id,
                             &tr2.artist,
                             &tr2.title,
                             tr2.duration_ms,
                         )
-                        .await;
+                        .await
+                        {
+                            eprintln!(
+                                "[Preload] ready track=\"{} - {}\" id={} dir=next2 provider={}",
+                                tr2.artist, tr2.title, tr2.id, s2.provider
+                            );
+                        }
                     });
                 }
 
@@ -1027,6 +1037,10 @@ impl AppState {
                         audio_source::AudioProvider::badge_label_from_str(&next_sourced.provider);
                     next_badge_sig.set(badge.to_string());
                     preloaded_id_sig.set(tr.id.clone());
+                    eprintln!(
+                        "[Preload] ready track=\"{} - {}\" id={} dir=next provider={}",
+                        tr.artist, tr.title, tr.id, next_sourced.provider
+                    );
                     if let (Ok(njson), Ok(tid_json)) = (
                         serde_json::to_string(&next_sourced),
                         serde_json::to_string(&tr.id),
@@ -1133,6 +1147,49 @@ impl AppState {
                 preload_slot.set(task);
             }
         }
+    }
+
+    /// Гарантированная фоновая проверка предзагрузки через 2 секунды после старта (работает прямо в Rust Tokio,
+    /// не зависит от троттлинга JS `setTimeout` в фоне на iOS и НИКОГДА не затирает уже готовый `next`/`prev` кэш!).
+    pub fn schedule_post_play_preload_check(&self, expected_gen: u64) {
+        let state = *self;
+        let play_gen = self.play_gen;
+        spawn_forever(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if { *play_gen.read() } != expected_gen {
+                return;
+            }
+            let cur_opt = { *state.current_idx.read() };
+            let Some(idx) = cur_opt else {
+                return;
+            };
+            let (expected_prev_id, expected_next_id) = {
+                let q = state.queue.read();
+                let p = if idx > 0 {
+                    q.get(idx - 1).map(|t| t.id.clone())
+                } else {
+                    None
+                };
+                let n = q.get(idx + 1).map(|t| t.id.clone());
+                (p, n)
+            };
+            let cur_next_ready = { state.preloaded_next_track_id.read().clone() };
+            let cur_prev_ready = { state.preloaded_prev_track_id.read().clone() };
+            let next_missing = expected_next_id
+                .as_deref()
+                .map(|id| !id.is_empty() && cur_next_ready != id)
+                .unwrap_or(false);
+            let prev_missing = expected_prev_id
+                .as_deref()
+                .map(|id| !id.is_empty() && cur_prev_ready != id)
+                .unwrap_or(false);
+            if next_missing || prev_missing {
+                eprintln!(
+                    "[Preload] 2s tokio check triggering preload (gen={expected_gen}, next_missing={next_missing}, prev_missing={prev_missing})"
+                );
+                state.preload_upcoming_track();
+            }
+        });
     }
 
     /// Фича 1: Честный Fisher-Yates Shuffle без повторов до конца очереди (с сохранением и восстановлением порядка)
@@ -3067,6 +3124,9 @@ impl AppState {
             &track.cover_url,
             track.duration_ms / 1000,
         );
+        // Сразу закрепляем MPNowPlayingInfoCenter в состоянии Playing (rate=1.0, elapsed=0.0, duration)
+        // даже при кэш-миссе — чтобы экран блокировки никогда не сбрасывался в «Нет аудио» или `--:--`!
+        media_controls::set_playback_ex(true, 0.0, (track.duration_ms as f64) / 1000.0, true);
 
         let bg_clip_ui_on = { *self.bg_clip_ui_enabled.read() };
         if bg_clip_ui_on
@@ -3131,6 +3191,7 @@ impl AppState {
             is_playing.set(true);
             state.sync_external_presence(0.0);
             state.preload_upcoming_track();
+            state.schedule_post_play_preload_check(gen);
 
             let track_dur_ms = track.duration_ms;
             let track_id_fb = track.id.clone();
@@ -3220,9 +3281,8 @@ impl AppState {
             return;
         };
         let gen = { *self.play_gen.read() };
-        let mut is_playing = self.is_playing;
         let mut is_loading_track = self.is_loading_track;
-        is_playing.set(false);
+        // НЕ сбрасываем `is_playing` в false — на iOS тихий keep-alive держит сессию живой до старта URL!
         is_loading_track.set(true);
         Self::cancel_task_slot(self.resolve_task);
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
@@ -3297,8 +3357,9 @@ impl AppState {
                         return;
                     }
 
-                    // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне
+                    // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне + 2с Tokio-страховка на iOS
                     state.preload_upcoming_track();
+                    state.schedule_post_play_preload_check(gen);
 
                     // Гарантированный сторожевой таймер 8с на этап audio.play: спиннер никогда не зависнет вечно!
                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;

@@ -11,6 +11,7 @@ use crate::cinema::{
 use crate::ui::icons::*;
 use crate::ui::{AppState, Page};
 use dioxus::prelude::*;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
 struct ActiveCinemaPlayback {
@@ -64,6 +65,7 @@ pub fn CinemaView() -> Element {
     let mut custom_stream_open = use_signal(|| false);
     let mut custom_stream_url = use_signal(String::new);
     let mut custom_stream_referer = use_signal(String::new);
+    let mut failed_ep_stills = use_signal(HashSet::<String>::new);
 
     let mut active_playback = use_signal(|| Option::<ActiveCinemaPlayback>::None);
     let mut resolving_stream = use_signal(|| false);
@@ -75,7 +77,6 @@ pub fn CinemaView() -> Element {
     let mut hls_active_audio = use_signal(|| 0i32);
 
     let tmdb_key = state.tmdb_api_key.read().clone();
-    let provider_url = state.cinema_provider_url.read().clone();
     let region = state.cinema_region.read().clone();
     let load_sig_key = format!("{}|{}", tmdb_key.trim(), region);
 
@@ -110,10 +111,12 @@ pub fn CinemaView() -> Element {
         let mut selected_detail = selected_detail;
         let mut selected_season = selected_season;
         let mut season_episodes = season_episodes;
+        let mut failed_ep_stills = failed_ep_stills;
         let k = state.tmdb_api_key.read().clone();
         detail_loading.set(true);
         resolve_error.set(String::new());
         custom_stream_open.set(false);
+        failed_ep_stills.write().clear();
         selected_detail.set(Some(CinemaDetail {
             item: item.clone(),
             imdb_id: item.imdb_id.clone(),
@@ -193,6 +196,8 @@ pub fn CinemaView() -> Element {
         spawn(async move {
             match resolver::resolve_cinema_stream(req, &prov).await {
                 Ok(stream) => {
+                    let initial_is_iframe = stream.primary_is_iframe
+                        || stream.sources.first().map(|s| s.is_iframe).unwrap_or(false);
                     let url_js = serde_json::to_string(&stream.primary_url)
                         .unwrap_or_else(|_| "\"\"".to_string());
                     let is_hls_js = if stream.is_hls { "true" } else { "false" };
@@ -209,15 +214,19 @@ pub fn CinemaView() -> Element {
                         active_variant_idx: 0,
                         active_source_idx: 0,
                         active_subtitle_idx: def_sub,
-                        is_iframe_mode: false,
+                        is_iframe_mode: initial_is_iframe,
                         player_err: String::new(),
                         resume_sec: saved_pos,
                     };
                     active_playback.set(Some(pb));
                     resolving_stream.set(false);
-                    let _ = document::eval(&format!(
-                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {url_js}, {is_hls_js}, {saved_pos:.2}, {def_sub_js}); }}, 60);"
-                    ));
+                    if initial_is_iframe {
+                        let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                    } else {
+                        let _ = document::eval(&format!(
+                            "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {url_js}, {is_hls_js}, {saved_pos:.2}, {def_sub_js}); }}, 60);"
+                        ));
+                    }
                 }
                 Err(e) => {
                     resolving_stream.set(false);
@@ -361,7 +370,7 @@ pub fn CinemaView() -> Element {
                     hls_audio_json.set(val);
                 }
             }
-            // Мост автоматического фолбэка при ошибке/таймауте (6с) видеопотока
+            // Мост автоматического фолбэка при ошибке/таймауте видеопотока (переход на следующий источник / iframe)
             input {
                 id: "sp-cinema-stream-error",
                 style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
@@ -374,20 +383,29 @@ pub fn CinemaView() -> Element {
                     let next_idx = pb.active_source_idx + 1;
                     if let Some(next_src) = pb.stream.sources.get(next_idx).cloned() {
                         eprintln!(
-                            "[Cinema] provider=auto-failover from={} to={} reason={reason}",
-                            pb.active_source_idx, next_src.label
+                            "[Cinema] provider=auto-failover from={} to={} iframe={} reason={reason}",
+                            pb.active_source_idx, next_src.label, next_src.is_iframe
                         );
+                        let was_iframe = pb.is_iframe_mode;
                         pb.active_source_idx = next_idx;
                         pb.is_iframe_mode = next_src.is_iframe;
                         pb.player_err = String::new();
                         let sub_js: i32 = pb.active_subtitle_idx.map(|i| i as i32).unwrap_or(-1);
                         active_playback.set(Some(pb));
-                        if !next_src.is_iframe {
+                        if next_src.is_iframe {
+                            let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                        } else {
                             let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
                             let h_js = if next_src.is_hls { "true" } else { "false" };
-                            let _ = document::eval(&format!(
-                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
-                            ));
+                            if was_iframe {
+                                let _ = document::eval(&format!(
+                                    "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {sub_js}); }}, 60);"
+                                ));
+                            } else {
+                                let _ = document::eval(&format!(
+                                    "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+                                ));
+                            }
                         }
                     } else {
                         pb.player_err = format!("Поток не запустился ({reason}). Попробуй сменить источник или качество.");
@@ -414,7 +432,11 @@ pub fn CinemaView() -> Element {
                         if let (Some(s_num), Some(e_num)) = (pb.season, pb.episode) {
                             cur_episodes
                                 .iter()
-                                .find(|e| e.season_number == s_num && e.episode_number == e_num + 1)
+                                .find(|e| {
+                                    e.season_number == s_num
+                                        && e.episode_number > e_num
+                                        && !e.is_unreleased()
+                                })
                                 .cloned()
                         } else {
                             None
@@ -444,6 +466,10 @@ pub fn CinemaView() -> Element {
                     let active_var = pb.active_variant_idx.min(variants.len().saturating_sub(1));
                     let active_sub = pb.active_subtitle_idx;
                     let is_iframe = pb.is_iframe_mode;
+                    let active_iframe_url = sources
+                        .get(active_src_idx)
+                        .map(|s| s.url.clone())
+                        .unwrap_or_else(|| pb.stream.primary_url.clone());
                     let p_err = pb.player_err.clone();
                     let source_lbl = sources
                         .get(active_src_idx)
@@ -457,7 +483,11 @@ pub fn CinemaView() -> Element {
 
                     rsx! {
                         div {
-                            class: "cinema-player-overlay hud-visible",
+                            class: if is_iframe {
+                                "cinema-player-overlay hud-visible iframe-mode"
+                            } else {
+                                "cinema-player-overlay hud-visible"
+                            },
                             onmousemove: move |_| {
                                 let _ = document::eval("window.__spCinemaPlayer?.pokeHud()");
                             },
@@ -489,6 +519,7 @@ pub fn CinemaView() -> Element {
                                                     title: "Переключить источник / зеркало видеопотока",
                                                     onclick: move |_| {
                                                         let cur_opt = { active_playback.read().clone() };
+                                                        let was_iframe = cur_opt.as_ref().map(|p| p.is_iframe_mode).unwrap_or(false);
                                                         let sub_js: i32 = cur_opt
                                                             .as_ref()
                                                             .and_then(|p| p.active_subtitle_idx)
@@ -501,12 +532,20 @@ pub fn CinemaView() -> Element {
                                                             active_playback.set(Some(cur_pb));
                                                         }
                                                         hls_active_level.set(-1);
-                                                        if !next_src.is_iframe {
+                                                        if next_src.is_iframe {
+                                                            let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                                                        } else {
                                                             let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
                                                             let h_js = if next_src.is_hls { "true" } else { "false" };
-                                                            let _ = document::eval(&format!(
-                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
-                                                            ));
+                                                            if was_iframe {
+                                                                let _ = document::eval(&format!(
+                                                                    "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {sub_js}); }}, 60);"
+                                                                ));
+                                                            } else {
+                                                                let _ = document::eval(&format!(
+                                                                    "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+                                                                ));
+                                                            }
                                                         }
                                                     },
                                                     SourceSwitchIcon { size: 14 }
@@ -573,16 +612,28 @@ pub fn CinemaView() -> Element {
                                                         style: "padding:6px 12px;font-size:12px;",
                                                         onclick: move |_| {
                                                             let cur_opt = { active_playback.read().clone() };
+                                                            let was_iframe = cur_opt.as_ref().map(|p| p.is_iframe_mode).unwrap_or(false);
                                                             if let Some(mut cur_pb) = cur_opt {
                                                                 cur_pb.active_source_idx = next_s_idx;
+                                                                cur_pb.is_iframe_mode = next_src.is_iframe;
                                                                 cur_pb.player_err = String::new();
                                                                 active_playback.set(Some(cur_pb));
                                                             }
-                                                            let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
-                                                            let h_js = if next_src.is_hls { "true" } else { "false" };
-                                                            let _ = document::eval(&format!(
-                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, -1)"
-                                                            ));
+                                                            if next_src.is_iframe {
+                                                                let _ = document::eval("window.__spCinemaPlayer?.detach()");
+                                                            } else {
+                                                                let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
+                                                                let h_js = if next_src.is_hls { "true" } else { "false" };
+                                                                if was_iframe {
+                                                                    let _ = document::eval(&format!(
+                                                                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, -1); }}, 60);"
+                                                                    ));
+                                                                } else {
+                                                                    let _ = document::eval(&format!(
+                                                                        "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, -1)"
+                                                                    ));
+                                                                }
+                                                            }
                                                         },
                                                         "Сменить источник"
                                                     }
@@ -592,22 +643,33 @@ pub fn CinemaView() -> Element {
                                     }
                                 }
 
-                                video {
-                                    id: "sp-cinema-video",
-                                    class: "cinema-video-el",
-                                    controls: true,
-                                    autoplay: true,
-                                    playsinline: true,
-                                    "webkit-playsinline": "true",
-                                    "crossorigin": "anonymous",
-                                    for (si, sub) in subtitles.iter().enumerate() {
-                                        track {
-                                            key: "csub-{si}",
-                                            kind: "subtitles",
-                                            label: "{sub.label}",
-                                            srclang: "{sub.lang}",
-                                            src: "{sub.url}",
-                                            default: active_sub == Some(si),
+                                if is_iframe {
+                                    iframe {
+                                        key: "ciframe-{active_src_idx}",
+                                        class: "cinema-iframe-el",
+                                        src: "{active_iframe_url}",
+                                        referrerpolicy: "strict-origin-when-cross-origin",
+                                        allow: "autoplay; fullscreen; encrypted-media; picture-in-picture",
+                                        allowfullscreen: true,
+                                    }
+                                } else {
+                                    video {
+                                        id: "sp-cinema-video",
+                                        class: "cinema-video-el",
+                                        controls: true,
+                                        autoplay: true,
+                                        playsinline: true,
+                                        "webkit-playsinline": "true",
+                                        "crossorigin": "anonymous",
+                                        for (si, sub) in subtitles.iter().enumerate() {
+                                            track {
+                                                key: "csub-{si}",
+                                                kind: "subtitles",
+                                                label: "{sub.label}",
+                                                srclang: "{sub.lang}",
+                                                src: "{sub.url}",
+                                                default: active_sub == Some(si),
+                                            }
                                         }
                                     }
                                 }
@@ -824,9 +886,12 @@ pub fn CinemaView() -> Element {
                     let det_play = det.clone();
                     let det_direct = det.clone();
                     let has_seasons = !det.seasons.is_empty();
-                    let first_ep_num = cur_episodes.first().map(|e| e.episode_number).unwrap_or(1);
-                    let first_ep_name = cur_episodes
-                        .first()
+                    let first_released_ep = cur_episodes
+                        .iter()
+                        .find(|e| !e.is_unreleased())
+                        .or_else(|| cur_episodes.first());
+                    let first_ep_num = first_released_ep.map(|e| e.episode_number).unwrap_or(1);
+                    let first_ep_name = first_released_ep
                         .map(|e| e.name.clone())
                         .unwrap_or_default();
                     let watch_btn_label = if let Some(ref sp) = saved_prog {
@@ -835,10 +900,8 @@ pub fn CinemaView() -> Element {
                         } else {
                             format!("Продолжить ({})", format_cinema_time(sp.position_sec))
                         }
-                    } else if !provider_url.trim().is_empty() {
-                        "Смотреть".to_string()
                     } else {
-                        "Смотреть HD-трейлер".to_string()
+                        "Смотреть".to_string()
                     };
 
                     rsx! {
@@ -926,83 +989,106 @@ pub fn CinemaView() -> Element {
                                             }
                                             button {
                                                 class: "pill",
-                                                style: "padding:10px 16px;",
+                                                style: "padding:10px 16px;display:inline-flex;align-items:center;gap:6px;",
                                                 onclick: move |_| {
-                                                    let cur = *custom_stream_open.read();
-                                                    custom_stream_open.set(!cur);
+                                                    custom_stream_open.set(true);
                                                 },
-                                                "Прямая ссылка .m3u8 / .mp4"
-                                            }
-                                            button {
-                                                class: "pill",
-                                                style: "padding:10px 14px;",
-                                                onclick: move |_| state.navigate(Page::Settings),
                                                 SettingsIcon { size: 15 }
-                                                span { "Провайдер / TMDB" }
+                                                span { "Провайдер / Настройки" }
                                             }
                                         }
 
                                         if *custom_stream_open.read() {
-                                            div { class: "cinema-direct-box",
-                                                input {
-                                                    class: "modal-input",
-                                                    placeholder: "https://.../playlist.m3u8 или video.mp4",
-                                                    value: "{custom_stream_url}",
-                                                    oninput: move |e| custom_stream_url.set(e.value()),
-                                                }
-                                                input {
-                                                    class: "modal-input",
-                                                    placeholder: "Referer (опционально, например https://example.com/)",
-                                                    value: "{custom_stream_referer}",
-                                                    oninput: move |e| custom_stream_referer.set(e.value()),
-                                                }
-                                                button {
-                                                    class: "green-pill-btn",
-                                                    onclick: move |_| {
-                                                        let raw_u = custom_stream_url.read().clone();
-                                                        let raw_r = custom_stream_referer.read().trim().to_string();
-                                                        let ref_opt = if raw_r.is_empty() { None } else { Some(raw_r) };
-                                                        let item_d = det_direct.item.clone();
-                                                        let _ = document::eval("window.__spDeck?.pause()");
-                                                        let mut p_sig = state.is_playing;
-                                                        p_sig.set(false);
-                                                        resolving_stream.set(true);
-                                                        resolve_error.set(String::new());
-                                                        spawn(async move {
-                                                            match resolver::proxy_direct_cinema_url(&raw_u, ref_opt).await {
-                                                                Ok(stream) => {
-                                                                    let u_js = serde_json::to_string(&stream.primary_url).unwrap_or_else(|_| "\"\"".into());
-                                                                    let h_js = if stream.is_hls { "true" } else { "false" };
-                                                                    let def_tr = stream.default_translation_idx;
-                                                                    let def_sub = stream.default_subtitle_idx;
-                                                                    let def_sub_js: i32 = def_sub.map(|i| i as i32).unwrap_or(-1);
-                                                                    active_playback.set(Some(ActiveCinemaPlayback {
-                                                                        item: item_d,
-                                                                        season: None,
-                                                                        episode: None,
-                                                                        episode_title: String::new(),
-                                                                        stream,
-                                                                        active_translation_idx: def_tr,
-                                                                        active_variant_idx: 0,
-                                                                        active_source_idx: 0,
-                                                                        active_subtitle_idx: def_sub,
-                                                                        is_iframe_mode: false,
-                                                                        player_err: String::new(),
-                                                                        resume_sec: 0.0,
-                                                                    }));
-                                                                    resolving_stream.set(false);
-                                                                    let _ = document::eval(&format!(
-                                                                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {def_sub_js}); }}, 60);"
-                                                                    ));
-                                                                }
-                                                                Err(e) => {
-                                                                    resolving_stream.set(false);
-                                                                    resolve_error.set(e);
-                                                                }
-                                                            }
-                                                        });
-                                                    },
-                                                    "Запустить через прокси"
+                                            div {
+                                                class: "modal-bg",
+                                                onclick: move |_| custom_stream_open.set(false),
+                                                div {
+                                                    class: "modal",
+                                                    onclick: move |ev| ev.stop_propagation(),
+                                                    div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;",
+                                                        h3 { style: "margin:0;", "Провайдер / Настройки потока" }
+                                                        button {
+                                                            class: "icon-btn",
+                                                            onclick: move |_| custom_stream_open.set(false),
+                                                            CloseIcon { size: 18 }
+                                                        }
+                                                    }
+                                                    div { style: "font-size:12.5px;color:var(--text-subdued);line-height:1.45;",
+                                                        "Укажи прямую ссылку .m3u8 / .mp4 для проксирования через 127.0.0.1/stream или настрой свой провайдер / TMDB Key в Настройках."
+                                                    }
+                                                    input {
+                                                        class: "modal-input",
+                                                        placeholder: "https://.../playlist.m3u8 или video.mp4",
+                                                        value: "{custom_stream_url}",
+                                                        oninput: move |e| custom_stream_url.set(e.value()),
+                                                    }
+                                                    input {
+                                                        class: "modal-input",
+                                                        placeholder: "Referer (опционально, например https://example.com/)",
+                                                        value: "{custom_stream_referer}",
+                                                        oninput: move |e| custom_stream_referer.set(e.value()),
+                                                    }
+                                                    div { style: "display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;",
+                                                        button {
+                                                            class: "pill",
+                                                            style: "padding:9px 14px;display:inline-flex;align-items:center;gap:6px;",
+                                                            onclick: move |_| {
+                                                                custom_stream_open.set(false);
+                                                                state.navigate(Page::Settings);
+                                                            },
+                                                            SettingsIcon { size: 14 }
+                                                            span { "Настройки провайдера / TMDB" }
+                                                        }
+                                                        button {
+                                                            class: "green-pill-btn",
+                                                            onclick: move |_| {
+                                                                let raw_u = custom_stream_url.read().clone();
+                                                                let raw_r = custom_stream_referer.read().trim().to_string();
+                                                                let ref_opt = if raw_r.is_empty() { None } else { Some(raw_r) };
+                                                                let item_d = det_direct.item.clone();
+                                                                let _ = document::eval("window.__spDeck?.pause()");
+                                                                let mut p_sig = state.is_playing;
+                                                                p_sig.set(false);
+                                                                custom_stream_open.set(false);
+                                                                resolving_stream.set(true);
+                                                                resolve_error.set(String::new());
+                                                                spawn(async move {
+                                                                    match resolver::proxy_direct_cinema_url(&raw_u, ref_opt).await {
+                                                                        Ok(stream) => {
+                                                                            let u_js = serde_json::to_string(&stream.primary_url).unwrap_or_else(|_| "\"\"".into());
+                                                                            let h_js = if stream.is_hls { "true" } else { "false" };
+                                                                            let def_tr = stream.default_translation_idx;
+                                                                            let def_sub = stream.default_subtitle_idx;
+                                                                            let def_sub_js: i32 = def_sub.map(|i| i as i32).unwrap_or(-1);
+                                                                            active_playback.set(Some(ActiveCinemaPlayback {
+                                                                                item: item_d,
+                                                                                season: None,
+                                                                                episode: None,
+                                                                                episode_title: String::new(),
+                                                                                stream,
+                                                                                active_translation_idx: def_tr,
+                                                                                active_variant_idx: 0,
+                                                                                active_source_idx: 0,
+                                                                                active_subtitle_idx: def_sub,
+                                                                                is_iframe_mode: false,
+                                                                                player_err: String::new(),
+                                                                                resume_sec: 0.0,
+                                                                            }));
+                                                                            resolving_stream.set(false);
+                                                                            let _ = document::eval(&format!(
+                                                                                "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {def_sub_js}); }}, 60);"
+                                                                            ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            resolving_stream.set(false);
+                                                                            resolve_error.set(e);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                            "Запустить через прокси"
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1065,11 +1151,36 @@ pub fn CinemaView() -> Element {
                                                     let ep_s = ep.season_number;
                                                     let ep_name = ep.name.clone();
                                                     let det_ep = det.clone();
+                                                    let is_unreleased = ep.is_unreleased();
+                                                    let still_key = format!("{}-{}-{}", det.item.id, ep_s, ep_num);
+                                                    let still_key_err = still_key.clone();
+                                                    let show_still_img = !is_unreleased
+                                                        && ep.still_url.starts_with("https://")
+                                                        && !failed_ep_stills.read().contains(&still_key);
+                                                    let fallback_bg = if !det.item.backdrop_url.is_empty() {
+                                                        det.item.backdrop_url.clone()
+                                                    } else {
+                                                        det.item.poster_url.clone()
+                                                    };
+                                                    let placeholder_style = if !fallback_bg.is_empty() {
+                                                        format!(
+                                                            "background-image: linear-gradient(135deg, rgba(16,16,22,0.72), rgba(16,16,22,0.92)), url('{fallback_bg}'); background-size: cover; background-position: center;"
+                                                        )
+                                                    } else {
+                                                        String::new()
+                                                    };
                                                     rsx! {
                                                         div {
                                                             key: "cep-{ep_s}-{ep_num}",
-                                                            class: "cinema-episode-row",
+                                                            class: if is_unreleased {
+                                                                "cinema-episode-row unreleased"
+                                                            } else {
+                                                                "cinema-episode-row"
+                                                            },
                                                             onclick: move |_| {
+                                                                if is_unreleased {
+                                                                    return;
+                                                                }
                                                                 launch_stream(
                                                                     det_ep.clone(),
                                                                     Some(ep_s),
@@ -1079,24 +1190,43 @@ pub fn CinemaView() -> Element {
                                                                 );
                                                             },
                                                             div { class: "cinema-ep-num", "{ep_num}" }
-                                                            if !ep.still_url.is_empty() {
-                                                                img { class: "cinema-ep-still", src: "{ep.still_url}", loading: "lazy" }
+                                                            if show_still_img {
+                                                                img {
+                                                                    class: "cinema-ep-still",
+                                                                    src: "{ep.still_url}",
+                                                                    loading: "lazy",
+                                                                    onerror: move |_| {
+                                                                        failed_ep_stills.write().insert(still_key_err.clone());
+                                                                    },
+                                                                }
                                                             } else {
-                                                                div { class: "cinema-ep-still placeholder", CinemaIcon { size: 22 } }
+                                                                div {
+                                                                    class: "cinema-ep-still placeholder",
+                                                                    style: "{placeholder_style}",
+                                                                    span { class: "cinema-ep-placeholder-num", "S{ep_s}E{ep_num}" }
+                                                                }
                                                             }
                                                             div { class: "cinema-ep-meta",
                                                                 div { class: "cinema-ep-title",
                                                                     "{ep.name}"
                                                                     if ep.runtime_min > 0 {
                                                                         span { class: "cinema-ep-dur", " • {ep.runtime_min} мин" }
+                                                                    } else if is_unreleased && !ep.air_date.is_empty() {
+                                                                        span { class: "cinema-ep-dur", " • {ep.air_date}" }
                                                                     }
                                                                 }
                                                                 if !ep.overview.is_empty() {
                                                                     div { class: "cinema-ep-desc", "{ep.overview}" }
+                                                                } else if is_unreleased {
+                                                                    div { class: "cinema-ep-desc", "Премьера ещё не состоялась." }
                                                                 }
                                                             }
-                                                            div { class: "cinema-ep-play",
-                                                                PlayIcon { size: 15, color: "#ffffff" }
+                                                            if is_unreleased {
+                                                                div { class: "cinema-ep-play soon", title: "Серия ещё не вышла", "Скоро" }
+                                                            } else {
+                                                                div { class: "cinema-ep-play",
+                                                                    PlayIcon { size: 15, color: "#ffffff" }
+                                                                }
                                                             }
                                                         }
                                                     }

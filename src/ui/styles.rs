@@ -1143,24 +1143,29 @@ body.dynamic-theme .home-grad,
 .cinema-episodes-list { display: flex; flex-direction: column; gap: 10px; }
 .cinema-episode-row { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.06); cursor: pointer; transition: background 0.14s ease; }
 .cinema-episode-row:hover { background: rgba(255,255,255,0.1); }
+.cinema-episode-row.unreleased { opacity: 0.56; cursor: not-allowed; }
+.cinema-episode-row.unreleased:hover { background: rgba(255,255,255,0.04); }
 .cinema-ep-num { width: 28px; text-align: center; font-size: 15px; font-weight: 800; color: var(--text-subdued); flex-shrink: 0; }
 .cinema-ep-still { width: 140px; height: 80px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #1e1e24; }
-.cinema-ep-still.placeholder { display: flex; align-items: center; justify-content: center; color: #666; }
+.cinema-ep-still.placeholder { display: flex; align-items: center; justify-content: center; color: rgba(255,255,255,0.78); background: linear-gradient(135deg, #22222b 0%, #141419 100%); border: 1px solid rgba(255,255,255,0.08); }
+.cinema-ep-placeholder-num { font-size: 13px; font-weight: 800; letter-spacing: 0.6px; padding: 4px 9px; border-radius: 6px; background: rgba(0,0,0,0.55); border: 1px solid rgba(255,255,255,0.14); color: rgba(255,255,255,0.88); }
 .cinema-ep-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .cinema-ep-title { font-size: 14px; font-weight: 700; color: #fff; }
 .cinema-ep-dur { font-size: 12px; font-weight: 500; color: var(--text-subdued); }
 .cinema-ep-desc { font-size: 12.5px; color: var(--text-subdued); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .cinema-ep-play { width: 34px; height: 34px; border-radius: 50%; background: rgba(229,9,20,0.88); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.cinema-ep-play.soon { width: auto; height: auto; padding: 5px 10px; border-radius: 9999px; background: rgba(229,9,20,0.22); border: 1px solid rgba(229,9,20,0.38); color: rgba(255,255,255,0.82); font-size: 11px; font-weight: 700; letter-spacing: 0.2px; }
 .cinema-player-overlay { position: fixed; inset: 0; z-index: 950; background: #050507; display: flex; flex-direction: column; }
 .cinema-player-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; background: rgba(10,10,14,0.92); border-bottom: 1px solid rgba(255,255,255,0.08); }
 .cinema-player-title-wrap { flex: 1; min-width: 0; text-align: center; }
 .cinema-player-title { font-size: 15px; font-weight: 800; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cinema-player-sub { font-size: 11.5px; color: var(--text-subdued); }
 .cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
-.cinema-video-el { width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; }
+.cinema-video-el, .cinema-iframe-el { width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; border: 0; }
 .cinema-floating-back { position: absolute; top: 16px; left: 16px; z-index: 980; display: inline-flex; align-items: center; gap: 6px; padding: 9px 15px; border-radius: 9999px; border: 1px solid rgba(255,255,255,0.22); background: rgba(12,12,16,0.72); color: #fff; font-size: 13px; font-weight: 800; cursor: pointer; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: 0 8px 24px rgba(0,0,0,0.48); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.14s ease, background 0.14s ease; }
 .cinema-player-overlay.hud-visible .cinema-floating-back,
 .cinema-player-overlay.is-paused .cinema-floating-back,
+.cinema-player-overlay.iframe-mode .cinema-floating-back,
 .cinema-video-stage:hover .cinema-floating-back { opacity: 1; pointer-events: auto; }
 .cinema-floating-back:hover { background: rgba(229,9,20,0.88); transform: scale(1.03); }
 .cinema-error-toast { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 985; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px); padding: 10px 14px; border-radius: 12px; background: rgba(28,14,18,0.92); border: 1px solid rgba(243,114,127,0.42); color: #ffd4d8; font-size: 12.5px; font-weight: 600; backdrop-filter: blur(12px); }

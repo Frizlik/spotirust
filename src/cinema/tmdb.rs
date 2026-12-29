@@ -77,10 +77,36 @@ fn tmdb_genre_name_ru(id: u64) -> Option<&'static str> {
     }
 }
 
+/// Нормализует URL изображения для iOS/Desktop: отбрасывает пустые и мусорные значения (`null`, `none`, `N/A`),
+/// переводит `http://` -> `https://` (требование iOS ATS), возвращая `""` при невалидном URL,
+/// чтобы `<img>` никогда не рендерился с битой ссылкой (иконка `?` на iOS).
+pub(crate) fn sanitize_image_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("undefined")
+        || s.eq_ignore_ascii_case("n/a")
+    {
+        return String::new();
+    }
+    if let Some(rest) = s.strip_prefix("http://") {
+        return format!("https://{rest}");
+    }
+    if s.starts_with("https://") {
+        return s.to_string();
+    }
+    String::new()
+}
+
 fn tmdb_image(prefix: &str, path: Option<&str>) -> String {
-    match path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) if p.starts_with("http://") || p.starts_with("https://") => p.to_string(),
-        Some(p) => format!("{prefix}{p}"),
+    match path.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("null")
+            && !s.eq_ignore_ascii_case("none")
+    }) {
+        Some(p) if p.starts_with("http://") || p.starts_with("https://") => sanitize_image_url(p),
+        Some(p) => sanitize_image_url(&format!("{prefix}{p}")),
         None => String::new(),
     }
 }
@@ -161,12 +187,14 @@ pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) ->
     let poster_url = val
         .get("poster")
         .and_then(|v| v.as_str())
-        .map(|s| s.replace("/poster/small/", "/poster/medium/"))
+        .map(|s| sanitize_image_url(&s.replace("/poster/small/", "/poster/medium/")))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("https://images.metahub.space/poster/medium/{imdb_raw}/img"));
     let backdrop_url = val
         .get("background")
         .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+        .map(sanitize_image_url)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("https://images.metahub.space/background/medium/{imdb_raw}/img"));
 
     let genres = val
@@ -592,18 +620,18 @@ fn parse_tvmaze_show(v: &Value) -> Option<CinemaItem> {
     if title.is_empty() {
         return None;
     }
-    let poster_url = v
-        .pointer("/image/medium")
-        .or_else(|| v.pointer("/image/original"))
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let backdrop_url = v
-        .pointer("/image/original")
-        .or_else(|| v.pointer("/image/medium"))
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let poster_url = sanitize_image_url(
+        v.pointer("/image/medium")
+            .or_else(|| v.pointer("/image/original"))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default(),
+    );
+    let backdrop_url = sanitize_image_url(
+        v.pointer("/image/original")
+            .or_else(|| v.pointer("/image/medium"))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default(),
+    );
     let overview = strip_html_tags(v.get("summary").and_then(|s| s.as_str()).unwrap_or_default());
     let year = v
         .get("premiered")
@@ -807,11 +835,11 @@ fn parse_cinemeta_seasons_and_episodes(meta: &Value) -> (Vec<CinemaSeason>, Vec<
             .unwrap_or_default()
             .trim()
             .to_string();
-        let still_url = v
-            .get("thumbnail")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let still_url = sanitize_image_url(
+            v.get("thumbnail")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default(),
+        );
         let air_date = v
             .get("released")
             .or_else(|| v.get("firstAired"))
@@ -1041,7 +1069,11 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                                     .unwrap_or_else(|| format!("Сезон {num}"));
                                 let ep_cnt = s.get("episodeOrder").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                                 let air_date = s.get("premiereDate").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                                let poster_url = s.pointer("/image/medium").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                                let poster_url = sanitize_image_url(
+                                    s.pointer("/image/medium")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default(),
+                                );
                                 Some(CinemaSeason {
                                     season_number: num,
                                     name,
@@ -1107,12 +1139,12 @@ fn parse_tvmaze_episode(ep: &Value) -> Option<CinemaEpisode> {
         .trim()
         .to_string();
     let overview = strip_html_tags(ep.get("summary").and_then(|v| v.as_str()).unwrap_or_default());
-    let still_url = ep
-        .pointer("/image/medium")
-        .or_else(|| ep.pointer("/image/original"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let still_url = sanitize_image_url(
+        ep.pointer("/image/medium")
+            .or_else(|| ep.pointer("/image/original"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+    );
     let runtime_min = ep.get("runtime").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let air_date = ep
         .get("airdate")
@@ -1241,11 +1273,11 @@ pub async fn fetch_season_episodes(
                             .unwrap_or_default()
                             .trim()
                             .to_string();
-                        let still_url = v
-                            .get("thumbnail")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .to_string();
+                        let still_url = sanitize_image_url(
+                            v.get("thumbnail")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_default(),
+                        );
                         let air_date = v
                             .get("released")
                             .or_else(|| v.get("firstAired"))
@@ -1337,5 +1369,21 @@ mod tests {
         assert_eq!(item.imdb_id.as_deref(), Some("tt0133093"));
         assert_eq!(item.genres, vec!["Боевик", "Фантастика"]);
         assert_eq!(item.trailer_youtube_key.as_deref(), Some("vKQi3bBA1y8"));
+    }
+
+    #[test]
+    fn sanitizes_image_urls_for_ios_ats_and_empty_placeholders() {
+        assert_eq!(sanitize_image_url(""), "");
+        assert_eq!(sanitize_image_url("null"), "");
+        assert_eq!(sanitize_image_url("N/A"), "");
+        assert_eq!(sanitize_image_url("/relative.jpg"), "");
+        assert_eq!(
+            sanitize_image_url("http://images.example.com/ep1.jpg"),
+            "https://images.example.com/ep1.jpg"
+        );
+        assert_eq!(
+            sanitize_image_url("https://images.metahub.space/poster/medium/tt4574334/img"),
+            "https://images.metahub.space/poster/medium/tt4574334/img"
+        );
     }
 }

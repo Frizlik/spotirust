@@ -1006,8 +1006,13 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
                 .await;
             return;
         }
+        let mute_flag = if eq.split('&').any(|kv| kv == "mute=0") {
+            "0"
+        } else {
+            "1"
+        };
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no\"><meta name=\"referrer\" content=\"strict-origin-when-cross-origin\"><style>html,body,iframe{{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden;}}</style></head><body><iframe src=\"https://www.youtube.com/embed/{vid}?playsinline=1&amp;rel=0&amp;autoplay=1&amp;mute=1&amp;origin=https://www.youtube.com\" referrerpolicy=\"strict-origin-when-cross-origin\" allow=\"autoplay; encrypted-media; picture-in-picture; fullscreen\" allowfullscreen></iframe></body></html>"
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no\"><meta name=\"referrer\" content=\"strict-origin-when-cross-origin\"><style>html,body,iframe{{margin:0;padding:0;width:100%;height:100%;background:#000;border:0;overflow:hidden;}}</style></head><body><iframe src=\"https://www.youtube.com/embed/{vid}?playsinline=1&amp;rel=0&amp;autoplay=1&amp;mute={mute_flag}&amp;origin=https://www.youtube.com\" referrerpolicy=\"strict-origin-when-cross-origin\" allow=\"autoplay; encrypted-media; picture-in-picture; fullscreen\" allowfullscreen></iframe></body></html>"
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -6897,6 +6902,19 @@ pub async fn build_yt_embed_proxy_url(video_id: &str) -> Option<String> {
     ))
 }
 
+/// Локальный iOS-безопасный YouTube embed-прокси со звуком (`mute=0`) для резервного плеера вкладки «Кино».
+pub async fn build_cinema_yt_embed_proxy_url(video_id: &str) -> Option<String> {
+    let vid = video_id.trim();
+    if vid.is_empty() {
+        return None;
+    }
+    let port = ensure_proxy_server_port().await.ok()?;
+    Some(format!(
+        "http://127.0.0.1:{port}/yt-embed?v={}&mute=0",
+        urlencoding::encode(vid)
+    ))
+}
+
 fn score_clip_candidate(
     cand: &MatchCandidate,
     expected_duration_sec: u64,
@@ -7883,7 +7901,7 @@ pub async fn resolve_cinema_video_with_audio(
             if let Some(ref v) = vis {
                 req = req.header("X-Goog-Visitor-Id", v);
             }
-            let resp = tokio::time::timeout(Duration::from_secs(6), req.json(&body).send())
+            let resp = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send())
                 .await
                 .ok()?
                 .ok()?;
@@ -7931,7 +7949,7 @@ pub async fn resolve_cinema_video_with_audio(
             if let Some(ref v) = vis {
                 req = req.header("X-Goog-Visitor-Id", v);
             }
-            let resp = tokio::time::timeout(Duration::from_secs(6), req.json(&body).send())
+            let resp = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send())
                 .await
                 .ok()?
                 .ok()?;
@@ -7978,7 +7996,7 @@ pub async fn resolve_cinema_video_with_audio(
             if let Some(ref v) = vis {
                 req = req.header("X-Goog-Visitor-Id", v);
             }
-            let resp = tokio::time::timeout(Duration::from_secs(5), req.json(&body).send())
+            let resp = tokio::time::timeout(Duration::from_secs(8), req.json(&body).send())
                 .await
                 .ok()?
                 .ok()?;
