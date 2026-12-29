@@ -1160,8 +1160,14 @@ body.dynamic-theme .home-grad,
 .cinema-player-title-wrap { flex: 1; min-width: 0; text-align: center; }
 .cinema-player-title { font-size: 15px; font-weight: 800; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cinema-player-sub { font-size: 11.5px; color: var(--text-subdued); }
+.cinema-source-bar { position: absolute; top: 16px; left: 120px; right: 16px; z-index: 981; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cinema-source-btn { display: inline-flex; flex-direction: column; align-items: flex-start; padding: 6px 12px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.22); background: rgba(12,12,16,0.72); color: #fff; font-size: 12px; font-weight: 800; cursor: pointer; }
+.cinema-source-btn.active { background: rgba(229,9,20,0.88); }
+.cinema-source-btn.retry { flex-direction: row; background: rgba(255,255,255,0.14); }
+.cinema-source-host { font-size: 10px; font-weight: 600; opacity: 0.75; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cinema-source-status { color: #ffd4d8; font-size: 12px; font-weight: 600; }
 .cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; }
-.cinema-video-el, .cinema-iframe-el { width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; border: 0; }
+.cinema-video-el, .cinema-iframe-el { flex: 1; min-height: 0; width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; border: 0; }
 .cinema-floating-back { position: absolute; top: 16px; left: 16px; z-index: 980; display: inline-flex; align-items: center; gap: 6px; padding: 9px 15px; border-radius: 9999px; border: 1px solid rgba(255,255,255,0.22); background: rgba(12,12,16,0.72); color: #fff; font-size: 13px; font-weight: 800; cursor: pointer; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: 0 8px 24px rgba(0,0,0,0.48); opacity: 0; pointer-events: none; transition: opacity 0.2s ease, transform 0.14s ease, background 0.14s ease; }
 .cinema-player-overlay.hud-visible .cinema-floating-back,
 .cinema-player-overlay.is-paused .cinema-floating-back,

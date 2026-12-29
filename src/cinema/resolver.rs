@@ -1325,8 +1325,15 @@ const BUILD_PROVIDERS_URL: Option<&'static str> = option_env!("CINEMA_PROVIDERS_
 
 const PROVIDERS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(not(test))]
 fn remote_providers_cache_path() -> std::path::PathBuf {
     crate::cinema::cinema_dir().join("remote_providers.txt")
+}
+
+/// В тестах кэш изолирован во временной директории (не зависит от локального remote_providers.txt).
+#[cfg(test)]
+fn remote_providers_cache_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("spotirust_test_isolated_dir").join("remote_providers.txt")
 }
 
 fn remote_providers_mem() -> &'static RwLock<Vec<String>> {
@@ -1734,6 +1741,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failing_api_source_does_not_drop_template_entries() {
+        let req = CinemaResolveRequest {
+            tmdb_id: 603,
+            imdb_id: Some("tt0133093".into()),
+            kp_id: None,
+            title: "The Matrix".into(),
+            original_title: "The Matrix".into(),
+            year: "1999".into(),
+            media_type: CinemaMediaType::Movie,
+            season: None,
+            episode: None,
+        };
+        let res = resolve_cinema_stream(
+            req,
+            "api:http://127.0.0.1:1/players?imdb={imdb_id}\nmovie:https://m1.example.org/e/{tmdb_id}\ntv:https://t1.example.org/e/{tmdb_id}/{season}/{episode}\nmovie:https://m2.example.org/e/{imdb_id}",
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.sources.len(), 2);
+        assert_eq!(res.primary_url, "https://m1.example.org/e/603");
+    }
     #[tokio::test]
     #[ignore = "live test: keyless Cinemeta catalog filters unreleased items and loads Stranger Things / Squid Game episodes"]
     async fn live_cinema_catalog_and_series_details() {

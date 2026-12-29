@@ -27,8 +27,45 @@ struct ActiveCinemaPlayback {
     is_iframe_mode: bool,
     player_err: String,
     resume_sec: f64,
+    reload_nonce: u32,
 }
 
+/// Переключает активный источник (или перезагружает текущий при `reload = true`).
+fn apply_cinema_source(
+    mut active_playback: Signal<Option<ActiveCinemaPlayback>>,
+    mut hls_active_level: Signal<i32>,
+    idx: usize,
+    reload: bool,
+) {
+    let cur_opt = { active_playback.read().clone() };
+    let Some(mut pb) = cur_opt else { return };
+    let Some(src) = pb.stream.sources.get(idx).cloned() else { return };
+    let was_iframe = pb.is_iframe_mode;
+    let sub_js: i32 = pb.active_subtitle_idx.map(|i| i as i32).unwrap_or(-1);
+    pb.active_source_idx = idx;
+    pb.is_iframe_mode = src.is_iframe;
+    pb.player_err = String::new();
+    if reload {
+        pb.reload_nonce = pb.reload_nonce.wrapping_add(1);
+    }
+    active_playback.set(Some(pb));
+    hls_active_level.set(-1);
+    if src.is_iframe {
+        let _ = document::eval("window.__spCinemaPlayer?.detach()");
+    } else {
+        let u_js = serde_json::to_string(&src.url).unwrap_or_else(|_| "\"\"".into());
+        let h_js = if src.is_hls { "true" } else { "false" };
+        if was_iframe || reload {
+            let _ = document::eval(&format!(
+                "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {sub_js}); }}, 60);"
+            ));
+        } else {
+            let _ = document::eval(&format!(
+                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+            ));
+        }
+    }
+}
 fn format_cinema_time(secs: f64) -> String {
     let total = secs.max(0.0).floor() as u64;
     let h = total / 3600;
@@ -221,6 +258,7 @@ pub fn CinemaView() -> Element {
                         is_iframe_mode: initial_is_iframe,
                         player_err: String::new(),
                         resume_sec: saved_pos,
+                        reload_nonce: 0,
                     };
                     active_playback.set(Some(pb));
                     resolving_stream.set(false);
@@ -475,6 +513,7 @@ pub fn CinemaView() -> Element {
                         .map(|s| s.url.clone())
                         .unwrap_or_else(|| pb.stream.primary_url.clone());
                     let p_err = pb.player_err.clone();
+                    let reload_nonce = pb.reload_nonce;
                     let source_lbl = sources
                         .get(active_src_idx)
                         .map(|s| s.label.clone())
@@ -603,6 +642,36 @@ pub fn CinemaView() -> Element {
                                     span { "Назад" }
                                 }
 
+                                div { class: "cinema-source-bar",
+                                    onclick: move |ev| ev.stop_propagation(),
+                                    if sources.is_empty() {
+                                        span { class: "cinema-source-status", "Список источников пуст" }
+                                    }
+                                    for (si, s) in sources.iter().enumerate() {
+                                        button {
+                                            key: "csrc-{si}",
+                                            class: if si == active_src_idx { "cinema-source-btn active" } else { "cinema-source-btn" },
+                                            title: "{s.url}",
+                                            onclick: move |ev| {
+                                                ev.stop_propagation();
+                                                apply_cinema_source(active_playback, hls_active_level, si, si == active_src_idx);
+                                            },
+                                            span { "Источник {si + 1}" }
+                                            span { class: "cinema-source-host", "{s.label}" }
+                                        }
+                                    }
+                                    if !p_err.is_empty() {
+                                        span { class: "cinema-source-status err", "{p_err}" }
+                                        button {
+                                            class: "cinema-source-btn retry",
+                                            onclick: move |ev| {
+                                                ev.stop_propagation();
+                                                apply_cinema_source(active_playback, hls_active_level, active_src_idx, true);
+                                            },
+                                            "Повторить"
+                                        }
+                                    }
+                                }
                                 if !p_err.is_empty() {
                                     div { class: "cinema-error-toast",
                                         span { "{p_err}" }
@@ -649,10 +718,11 @@ pub fn CinemaView() -> Element {
 
                                 if is_iframe {
                                     iframe {
-                                        key: "ciframe-{active_src_idx}",
+                                        key: "ciframe-{active_src_idx}-{reload_nonce}",
                                         class: "cinema-iframe-el",
+                                        style: "flex:1;width:100%;height:100%;min-height:0;border:none;",
                                         src: "{active_iframe_url}",
-                                        referrerpolicy: "origin",
+                                        referrerpolicy: "no-referrer",
                                         allow: "autoplay; fullscreen; encrypted-media; picture-in-picture",
                                         allowfullscreen: true,
                                         onerror: move |_| {
@@ -1160,6 +1230,7 @@ pub fn CinemaView() -> Element {
                                                                                 is_iframe_mode: false,
                                                                                 player_err: String::new(),
                                                                                 resume_sec: 0.0,
+                                                                                reload_nonce: 0,
                                                                             }));
                                                                             resolving_stream.set(false);
                                                                             let _ = document::eval(&format!(
