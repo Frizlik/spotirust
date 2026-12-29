@@ -6,6 +6,8 @@
 pub enum MediaKeyEvent {
     Play,
     Pause,
+    #[allow(dead_code)]
+    OsInterruptPause,
     Toggle,
     Next,
     Previous,
@@ -470,6 +472,7 @@ mod imp {
             let mapped = match ev_str.trim() {
                 "play" => Some(MediaKeyEvent::Play),
                 "pause" => Some(MediaKeyEvent::Pause),
+                "os_pause" => Some(MediaKeyEvent::OsInterruptPause),
                 "toggle" => Some(MediaKeyEvent::Toggle),
                 "next" => Some(MediaKeyEvent::Next),
                 "prev" => Some(MediaKeyEvent::Previous),

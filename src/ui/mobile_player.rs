@@ -444,6 +444,7 @@ pub fn MobileChrome() -> Element {
                                 button {
                                     class: "ctrl-btn",
                                     style: "color:#fff;",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| state.play_prev_track(),
                                     PrevIcon { size: 28 }
                                 }
@@ -461,6 +462,7 @@ pub fn MobileChrome() -> Element {
                                 button {
                                     class: "ctrl-btn",
                                     style: "color:#fff;",
+                                    "data-sp-play-track": "1",
                                     onclick: move |_| state.play_next_track(),
                                     NextIcon { size: 28 }
                                 }

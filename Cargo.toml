@@ -1,6 +1,6 @@
 [package]
 name = "spotirust"
-version = "1.20.16"
+version = "1.20.17"
 edition = "2021"
 
 [features]

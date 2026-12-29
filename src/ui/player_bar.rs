@@ -422,6 +422,7 @@ pub fn PlayerBar() -> Element {
                     button {
                         class: "ctrl-btn",
                         title: "Предыдущий трек",
+                        "data-sp-play-track": "1",
                         onclick: move |_| state.play_prev_track(),
                         PrevIcon { size: 17 }
                     }
@@ -440,6 +441,7 @@ pub fn PlayerBar() -> Element {
                     button {
                         class: "ctrl-btn",
                         title: "Следующий трек",
+                        "data-sp-play-track": "1",
                         onclick: move |_| state.play_next_track(),
                         NextIcon { size: 17 }
                     }

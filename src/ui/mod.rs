@@ -1902,7 +1902,7 @@ impl AppState {
         play_gen.set(gen);
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
         let _ = document::eval(&format!(
-            "window.__spDeck?.stopAll({gen}, {tid_json});window.__spDeck?.unlock()"
+            "window.__spDeck?.stopAll({gen}, {tid_json})"
         ));
         self.show_toast(format!("Переключаю на: {}...", cand.title), false);
 
@@ -2796,9 +2796,8 @@ impl AppState {
                 "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
             ));
         } else {
-            // МГНОВЕННО глушим активную деку, чтобы прошлый трек не играл пока грузится новый.
-            // Флаг `is_loading_track = true` показывает спиннер загрузки; не шлём лишний unlock() поверх stopAll.
-            is_playing.set(false);
+            // На iOS `stopAll(gen, tid)` НЕ вызывает d0.pause() (просто глушит d0.muted = true),
+            // сохраняя живую аудиосессию; не сбрасываем `is_playing` в false (спиннер даёт `is_loading_track`).
             let _ = document::eval(&format!(
                 "window.__spDeck?.stopAll({gen}, {tid_json})"
             ));
@@ -2906,7 +2905,7 @@ impl AppState {
                 // Предзагруженная дека не стартанула за 4с -> подстраховываемся полноценным резолвом (таймаут 8с)
                 eprintln!("[AUDIO][watchdog] preloaded deck stalled 4s, re-resolving \"{track_artist_fb} - {track_title_fb}\"");
                 let _ = document::eval(&format!(
-                    "window.__spDeck?.stopAll({gen}, {tid_json_wd});window.__spDeck?.unlock()"
+                    "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
                 ));
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(8),
@@ -2937,7 +2936,7 @@ impl AppState {
                             is_loading_track.set(false);
                             is_playing.set(false);
                             let _ = document::eval(&format!(
-                                "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                                "window.__spDeck?.stopAll({gen}, '')"
                             ));
                             state.show_toast("Таймаут запуска аудио (этап: audio.play).", true);
                         }
@@ -2949,7 +2948,7 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                            "window.__spDeck?.stopAll({gen}, '')"
                         ));
                         state.show_toast(e, true);
                     }
@@ -2960,7 +2959,7 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
+                            "window.__spDeck?.stopAll({gen}, '')"
                         ));
                         state.show_toast("Таймаут поиска аудиопотока (8с, этап: resolve).", true);
                     }
@@ -3052,7 +3051,7 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, {tid_json})"
+                            "window.__spDeck?.stopAll({gen}, '')"
                         ));
                         state.show_toast("Ошибка сериализации аудиопотока.", true);
                         return;
@@ -3067,7 +3066,7 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, {tid_json})"
+                            "window.__spDeck?.stopAll({gen}, '')"
                         ));
                         state.show_toast(
                             "Таймаут запуска аудио (8с, этап: audio.play). Попробуй ещё раз.",
@@ -3079,7 +3078,7 @@ impl AppState {
                     is_playing.set(false);
                     is_loading_track.set(false);
                     let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({gen}, {tid_json})"
+                        "window.__spDeck?.stopAll({gen}, '')"
                     ));
                     state.show_toast(e, true);
                 }
@@ -3087,7 +3086,7 @@ impl AppState {
                     is_playing.set(false);
                     is_loading_track.set(false);
                     let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({gen}, {tid_json})"
+                        "window.__spDeck?.stopAll({gen}, '')"
                     ));
                     state.show_toast(
                         "Таймаут загрузки трека (8с, этап: resolve). Источники не ответили.",
@@ -3149,9 +3148,8 @@ impl AppState {
             is_playing.set(false);
             let mut loading_sig = self.is_loading_track;
             loading_sig.set(false);
-            let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
             let _ = document::eval(&format!(
-                "window.__spDeck?.stopAll({cur_gen}, {tid_json})"
+                "window.__spDeck?.stopAll({cur_gen}, '')"
             ));
             state.sync_external_presence(0.0);
             let diag = audio_source::get_last_track_diag(&track.id);
@@ -3227,7 +3225,7 @@ impl AppState {
                         loading_sig.set(false);
                         is_playing.set(false);
                         let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({cur_gen}, {tid_json_retry})"
+                            "window.__spDeck?.stopAll({cur_gen}, '')"
                         ));
                         state.show_toast("Таймаут запуска аудио после смены источника (этап: audio.play).", true);
                     }
@@ -3236,7 +3234,7 @@ impl AppState {
                     is_playing.set(false);
                     loading_sig.set(false);
                     let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({cur_gen}, {tid_json_retry})"
+                        "window.__spDeck?.stopAll({cur_gen}, '')"
                     ));
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
@@ -4371,6 +4369,7 @@ impl AppState {
             } else {
                 let mut playing = self.is_playing;
                 playing.set(false);
+                let _ = document::eval("window.__spDeck?.stopAll(null, '')");
                 self.sync_external_presence(0.0);
             }
         }

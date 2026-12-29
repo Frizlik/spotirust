@@ -335,26 +335,23 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
     spotirust_media_init_globals();
     MPRemoteCommandCenter *rcc = [MPRemoteCommandCenter sharedCommandCenter];
 
-    // 1. Always keep ±10s skip/seek disabled so Lock Screen & Dynamic Island show |< and >|
-    BOOL wkOverrodeSkip = rcc.skipBackwardCommand.enabled
-        || rcc.skipForwardCommand.enabled
-        || rcc.seekBackwardCommand.enabled
-        || rcc.seekForwardCommand.enabled;
-
-    if (wkOverrodeSkip || !gRemoteCommandsBound || forceRebind) {
-        [rcc.skipBackwardCommand removeTarget:nil];
-        rcc.skipBackwardCommand.enabled = NO;
-        [rcc.skipForwardCommand removeTarget:nil];
-        rcc.skipForwardCommand.enabled = NO;
-        [rcc.seekBackwardCommand removeTarget:nil];
-        rcc.seekBackwardCommand.enabled = NO;
-        [rcc.seekForwardCommand removeTarget:nil];
-        rcc.seekForwardCommand.enabled = NO;
-    }
+    // 1. UNCONDITIONALLY disable all skip/seek commands (±10s / ±15s / << / >>) on every call
+    //    so Lock Screen & Control Center ALWAYS display |< (previousTrack) and >| (nextTrack)
+    //    even after WKWebView attaches its default HTML5 <audio> remote command handlers.
+    [rcc.skipBackwardCommand removeTarget:nil];
+    rcc.skipBackwardCommand.preferredIntervals = @[];
+    rcc.skipBackwardCommand.enabled = NO;
+    [rcc.skipForwardCommand removeTarget:nil];
+    rcc.skipForwardCommand.preferredIntervals = @[];
+    rcc.skipForwardCommand.enabled = NO;
+    [rcc.seekBackwardCommand removeTarget:nil];
+    rcc.seekBackwardCommand.enabled = NO;
+    [rcc.seekForwardCommand removeTarget:nil];
+    rcc.seekForwardCommand.enabled = NO;
 
     // 2. Bind play/pause/toggle/next/prev/seek handlers ONCE at init (or explicit forceRebind).
-    //    NEVER tear down primary command targets when WKWebView re-enables skip commands on track
-    //    switch — removing targets causes iOS SpringBoard to drop Dynamic Island!
+    //    NEVER tear down primary command targets on track switch — removing targets causes
+    //    iOS SpringBoard to drop Dynamic Island!
     if (!gRemoteCommandsBound || forceRebind) {
         [gRemoteCommandTokens removeAllObjects];
 
@@ -515,8 +512,12 @@ void spotirust_ios_media_set_metadata(
                     }];
         }
 
-        spotirust_ios_apply_now_playing_main();
         spotirust_ios_enforce_remote_commands_main(NO);
+        spotirust_ios_apply_now_playing_main();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            spotirust_ios_enforce_remote_commands_main(NO);
+            spotirust_ios_apply_now_playing_main();
+        });
 
         if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"]) &&
             ![coverUrl isEqualToString:gNowPlayingCoverURL]) {
@@ -548,13 +549,10 @@ void spotirust_ios_media_set_metadata(
 void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
-        // IMPORTANT: NEVER call AVAudioSession setCategory repeatedly during active playback!
-        // Re-configuring AVAudioSession while WKWebView <audio> is playing triggers an iOS interruption
-        // that pauses playback. Only ensure it once at launch / if category drifted / after real OS interruption.
+        // IMPORTANT: NEVER call AVAudioSession setCategory repeatedly during active playback or
+        // foreground transitions! Only initialize once if not yet activated.
         if (!gAudioSessionActivatedOnce) {
             spotirust_activate_playback_session(YES);
-        } else if (is_playing) {
-            spotirust_activate_playback_session(NO);
         }
 
         gLastKnownPlaying = (is_playing != 0);
@@ -566,24 +564,20 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
         if (isfinite(duration_sec) && duration_sec > 0.0) {
             gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
         }
-        spotirust_ios_apply_now_playing_main();
         spotirust_ios_enforce_remote_commands_main(NO);
+        spotirust_ios_apply_now_playing_main();
 
         if (force_enforce) {
-            // Re-apply ONLY MPNowPlayingInfoCenter metadata/rate + RemoteCommand check after WKWebView settles
-            // (250ms, 300ms, 600ms) so Control Center, Lock Screen, and Dynamic Island always show playing state!
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_ios_apply_now_playing_main();
-                spotirust_ios_enforce_remote_commands_main(NO);
-            });
+            // Re-apply MPRemoteCommandCenter (strictly |< and >|, zero skip/seek) + MPNowPlayingInfoCenter
+            // after WKWebView settles (300ms and 900ms) so Control Center, Lock Screen, and Dynamic Island stay synced!
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
+                spotirust_ios_apply_now_playing_main();
             });
             if (is_playing) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    spotirust_ios_apply_now_playing_main();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     spotirust_ios_enforce_remote_commands_main(NO);
+                    spotirust_ios_apply_now_playing_main();
                 });
             }
         }
@@ -646,20 +640,26 @@ char * _Nullable spotirust_ios_media_pop_event(void) {
 static void spotirust_activate_playback_session(BOOL forceReactivate) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    // Check ONLY actual category mismatch or the MixWithOthers bit (NOT != 0, because iOS sets
-    // harmless bits like AllowAirPlay / AllowBluetoothA2DP which must not trigger reconfiguration mid-track!).
-    BOOL hasMixWithOthers = (session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) != 0;
-    BOOL needsCategoryFix = ![session.category isEqualToString:AVAudioSessionCategoryPlayback]
-        || hasMixWithOthers;
-    if (!gAudioSessionActivatedOnce || needsCategoryFix) {
+    // Конфигурируем категорию ОДИН раз при запуске (или при реальном сбросе после звонка/Siri).
+    // Никогда не перенастраиваем setCategory во время активной игры / возврата из фона!
+    if (!gAudioSessionActivatedOnce) {
         [session setCategory:AVAudioSessionCategoryPlayback
                         mode:AVAudioSessionModeDefault
                      options:0
                        error:&err];
-    }
-    if (forceReactivate || !gAudioSessionActivatedOnce || needsCategoryFix) {
         [session setActive:YES error:&err];
         gAudioSessionActivatedOnce = YES;
+        return;
+    }
+    if (forceReactivate) {
+        BOOL hasMixWithOthers = (session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers) != 0;
+        if (![session.category isEqualToString:AVAudioSessionCategoryPlayback] || hasMixWithOthers) {
+            [session setCategory:AVAudioSessionCategoryPlayback
+                            mode:AVAudioSessionModeDefault
+                         options:0
+                           error:&err];
+        }
+        [session setActive:YES error:&err];
     }
 }
 
@@ -772,10 +772,26 @@ void spotirust_ios_configure_audio(void) {
                             if (!typeVal) return;
                             AVAudioSessionInterruptionType itype = (AVAudioSessionInterruptionType)typeVal.unsignedIntegerValue;
                             if (itype == AVAudioSessionInterruptionTypeBegan) {
-                                // Реальное системное прерывание (звонок, Siri, другое аудио-приложение)
-                                spotirust_enqueue_media_event(@"pause");
+                                // КРИТИЧНО: iOS присылает InterruptionBegan с AppWasSuspended / WasSuspendedKey
+                                // при возврате приложения из фона — Apple явно предписывает ИГНОРИРОВАТЬ его,
+                                // иначе трек самопроизвольно ставится на паузу при сворачивании/разворачивании!
+                                NSNumber *wasSusp = note.userInfo[@"AVAudioSessionInterruptionWasSuspendedKey"];
+                                if (wasSusp && wasSusp.boolValue) {
+                                    return;
+                                }
+                                if (@available(iOS 14.5, *)) {
+                                    NSNumber *reasonVal = note.userInfo[AVAudioSessionInterruptionReasonKey];
+                                    if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonAppWasSuspended) {
+                                        return;
+                                    }
+                                }
+                                // Реальное внешнее прерывание (звонок / Siri / другое приложение):
+                                // НЕ выставляем userPaused = true — используем os_pause, чтобы после окончания
+                                // прерывания или возврата в приложение воспроизведение могло восстановиться.
+                                spotirust_enqueue_media_event(@"os_pause");
                             } else if (itype == AVAudioSessionInterruptionTypeEnded) {
                                 spotirust_activate_playback_session(YES);
+                                spotirust_ios_enforce_remote_commands_main(NO);
                                 spotirust_ios_apply_now_playing_main();
                                 NSNumber *optVal = note.userInfo[AVAudioSessionInterruptionOptionKey];
                                 if (optVal && (optVal.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume) != 0) {

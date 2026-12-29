@@ -386,6 +386,8 @@ window.__spDeck = window.__spDeck || (function() {
     let loadingNotifiedReqId = -1;
     let suppressPauseNotify = false;
     let suppressPauseUntilMs = 0;
+    let switchingTrack = false;
+    let switchEpoch = 0;
     let lastPauseCaller = 'external/os';
     let lastPauseStack = '';
     let lastInputFocusMs = 0;
@@ -889,6 +891,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (isEnd && lockedX && Math.abs(dx) > 50) {
                 const outDir = dx < 0 ? -1 : 1;
                 window.__spHaptic?.('light');
+                window.__spDeck?.prepareSwitch?.();
                 el.style.transition = 'transform 0.16s ease-out, opacity 0.16s ease-out';
                 el.style.transform = 'translateX(' + (outDir * 110) + '%)';
                 el.style.opacity = '0';
@@ -1047,10 +1050,12 @@ window.__spDeck = window.__spDeck || (function() {
         bind('play', () => window.__spDeck?.play());
         bind('pause', () => window.__spDeck?.pause());
         bind('previoustrack', () => {
+            window.__spDeck?.prepareSwitch?.();
             const b = document.getElementById('sp-ms-prev');
             if (b) b.click();
         });
         bind('nexttrack', () => {
+            window.__spDeck?.prepareSwitch?.();
             const b = document.getElementById('sp-ms-next');
             if (b) b.click();
         });
@@ -1170,10 +1175,12 @@ window.__spDeck = window.__spDeck || (function() {
         }, 4000);
     }
 
-    function safePlay(el, reqId, retryCount) {
+    function ensurePlay(el, reqId, retryCount) {
         if (!el) return;
         const expectedReq = reqId != null ? reqId : currentReqId;
+        const expectedSwitch = switchEpoch;
         const attempt = retryCount || 0;
+        if (userPaused || !shouldBePlaying || expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
         try {
             const pr = el.play();
             if (pr && typeof pr.then === 'function') {
@@ -1194,31 +1201,29 @@ window.__spDeck = window.__spDeck || (function() {
                     const src = String(el.currentSrc || el.getAttribute('src') || '');
                     const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
                     logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
-                    if (name === 'AbortError' || (IS_IOS && name === 'NotAllowedError')) {
-                        // При AbortError после подстановки нового src автоматически повторяем play()
-                        // на событии canplay (и резервно по таймеру, если readyState уже >= 3).
-                        if (shouldBePlaying && !userPaused && attempt < 3) {
+                    if (name === 'AbortError' || name === 'NotAllowedError') {
+                        // При AbortError / NotAllowedError после смены src или пробуждения WebKit
+                        // повторяем play() на loadeddata и canplay + резервно по таймеру (пока !userPaused).
+                        if (shouldBePlaying && !userPaused && attempt < 4) {
                             let fired = false;
                             const retryOnce = () => {
                                 if (fired) return;
                                 fired = true;
-                                if (expectedReq !== currentReqId || !shouldBePlaying || userPaused || el !== getAudio(activeDeck)) return;
+                                if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || !shouldBePlaying || userPaused || el !== getAudio(activeDeck)) return;
                                 if (el.paused && !el.ended) {
-                                    safePlay(el, expectedReq, attempt + 1);
+                                    ensurePlay(el, expectedReq, attempt + 1);
                                 }
                             };
                             if (el.readyState >= 3) {
-                                setTimeout(retryOnce, [140, 320, 750][attempt]);
+                                setTimeout(retryOnce, [140, 260, 500, 800][attempt] || 400);
                             } else {
+                                el.addEventListener('loadeddata', retryOnce, { once: true });
                                 el.addEventListener('canplay', retryOnce, { once: true });
-                                setTimeout(retryOnce, [240, 500, 900][attempt]);
+                                setTimeout(retryOnce, [200, 450, 750, 1100][attempt] || 600);
                             }
                             return;
                         }
                         clearStallWatchdog();
-                        if (!IS_IOS && shouldBePlaying && el.paused) {
-                            triggerState(false);
-                        }
                         return;
                     }
                     clearStallWatchdog();
@@ -1235,6 +1240,26 @@ window.__spDeck = window.__spDeck || (function() {
                 triggerError('Audio play() error (этап: audio.play): ' + String(err.message || err));
             }
         }
+        // На первом вызове (attempt === 0) ставим страховочную проверку через 200ms и 600ms:
+        // если !userPaused && d0.paused, повторно стартуем воспроизведение (даже если Promise не реджектнулся).
+        if (attempt === 0) {
+            [200, 600].forEach((delayMs) => {
+                setTimeout(() => {
+                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || userPaused || !shouldBePlaying || switchingTrack) return;
+                    if (el !== getAudio(activeDeck)) return;
+                    const src = el.getAttribute('src') || '';
+                    if (!src || src.startsWith('data:audio/wav')) return;
+                    if (el.paused && !el.ended) {
+                        logDeckLine('[Deck] ensurePlay guard (' + delayMs + 'ms, rs=' + el.readyState + ')');
+                        ensurePlay(el, expectedReq, 1);
+                    }
+                }, delayMs);
+            });
+        }
+    }
+
+    function safePlay(el, reqId, retryCount) {
+        ensurePlay(el, reqId, retryCount);
     }
 
     function resumeAnalyser() {
@@ -1717,9 +1742,12 @@ window.__spDeck = window.__spDeck || (function() {
             pendingPreload = null;
             const cur = getAudio(activeDeck);
             if (!cur) return false;
+            switchingTrack = false;
+            switchEpoch++;
             activeTrackId = swappedTid;
             deckTrackIds[activeDeck] = swappedTid;
             deckFallbacks[activeDeck] = Array.isArray(nextSrcObj.fallbackUrls) ? nextSrcObj.fallbackUrls.slice() : [];
+            cur.muted = false;
             cur.src = nextSrcObj.streamUrl;
             cur.load();
             applyRateToElement(cur);
@@ -1731,7 +1759,7 @@ window.__spDeck = window.__spDeck || (function() {
             userPaused = false;
             shouldBePlaying = true;
             armStallWatchdog(cur, currentReqId);
-            safePlay(cur, currentReqId);
+            ensurePlay(cur, currentReqId, 0);
             notifyCrossfadeAdvance(swappedTid);
             return true;
         }
@@ -1810,6 +1838,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function checkAutoTransition() {
+        if (switchingTrack) return;
         const el = getAudio(activeDeck);
         if (!el || el.paused || !el.getAttribute('src')) return;
         const dur = el.duration;
@@ -1817,7 +1846,7 @@ window.__spDeck = window.__spDeck || (function() {
         if (!isFinite(dur) || dur <= 0) return;
         const rem = dur - cur;
 
-        // Резервная предзагрузка за 20 сек до конца, если nextAudioReady ещё false
+        // За 18–20 сек до конца трека заранее резолвим URL следующего трека в памяти (nextPrepared)
         if (!nextAudioReady && !fading && !suppressAutoAdvance && preloadAskedEpoch !== listenTrackEpoch && rem <= 20 && rem > 1.0) {
             preloadAskedEpoch = listenTrackEpoch;
             const preBtn = document.getElementById('sp-preload-next-trigger');
@@ -1847,44 +1876,28 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function resumeIfUnexpectedlyPaused(source) {
-        if (userPaused || !shouldBePlaying) return;
+        if (userPaused || !shouldBePlaying || switchingTrack) return;
         const now = Date.now();
-        // Склеиваем одновременный залп visibilitychange + pageshow + focus + didBecomeActive,
-        // чтобы не делать 4 конфликтующих el.play() за 0ms и не ловить AbortError.
+        // Короткий debounce (50ms), чтобы не блокировать нативный didBecomeActive после visibilitychange
         if (now < resumeCoalesceUntilMs) return;
-        resumeCoalesceUntilMs = now + 140;
+        resumeCoalesceUntilMs = now + 50;
 
         const expectedGen = currentReqId;
-        const attempt = (label, retryOnReject) => {
-            if (userPaused || !shouldBePlaying || expectedGen !== currentReqId) return;
+        const expectedSwitch = switchEpoch;
+        const attempt = (label) => {
+            if (userPaused || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch) return;
             const cur = getAudio(activeDeck);
             const src = cur ? (cur.getAttribute('src') || '') : '';
             if (!cur || !src || src.startsWith('data:audio/wav') || cur.ended) return;
             if (activeTrackId && deckTrackIds[activeDeck] && deckTrackIds[activeDeck] !== activeTrackId) return;
             if (cur.paused) {
                 logDeckLine('[Deck] auto-resume (' + source + '/' + label + ', userPaused=' + userPaused + ', tab=' + currentTab + ')');
-                try {
-                    const pr = cur.play();
-                    if (pr && typeof pr.then === 'function') {
-                        pr.then(() => {
-                            if (expectedGen !== currentReqId || cur !== getAudio(activeDeck)) return;
-                            if (!cur.paused && !cur.ended) {
-                                pushNativeMediaSync(true, true);
-                                triggerState(true);
-                            }
-                        }).catch(() => {
-                            if (retryOnReject && !userPaused && shouldBePlaying && expectedGen === currentReqId) {
-                                setTimeout(() => attempt('reject-200ms', false), 200);
-                            }
-                        });
-                    }
-                } catch (_) {
-                    if (retryOnReject) {
-                        setTimeout(() => attempt('catch-200ms', false), 200);
-                    }
-                }
+                cur.muted = false;
+                ensurePlay(cur, expectedGen, 1);
             } else {
                 // Трек реально играет — синхронизируем Lock Screen / Dynamic Island (через async spBridge на iOS)
+                applyMediaSessionHandlers();
+                applyMediaSessionMetadata();
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
@@ -1893,8 +1906,9 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             }
         };
-        attempt('immediate', true);
-        setTimeout(() => attempt('250ms', false), 250);
+        attempt('immediate');
+        setTimeout(() => attempt('150ms'), 150);
+        setTimeout(() => attempt('400ms'), 400);
     }
 
     function ensureAudioListeners() {
@@ -1925,8 +1939,8 @@ window.__spDeck = window.__spDeck || (function() {
         document.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
         document.addEventListener('click', onFirstGesture, { capture: true, passive: true });
 
-        // Синхронный unlock / prepareForNewTrack() прямо внутри реального DOM-клика по строке трека
-        // (фаза capture, ДО IPC в Rust и ДО async-резолвера), чтобы iOS WKWebView сохранил разрешение на autoplay!
+        // Синхронный prepareSwitch() прямо внутри реального DOM-клика по строке трека / Next / Prev
+        // (фаза capture, ДО IPC в Rust и ДО async-резолвера): глушит звук БЕЗ d0.pause() на iOS!
         document.addEventListener('click', (e) => {
             const t = e.target;
             if (!t || !t.closest) return;
@@ -1934,7 +1948,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (!playHost) return;
             const nestedCtrl = t.closest('button, a, input, .artist-link, .track-album, .dl-btn, .row-action-btn, .icon-btn');
             if (nestedCtrl && nestedCtrl !== playHost && playHost.contains(nestedCtrl)) return;
-            window.__spDeck?.prepareForNewTrack?.();
+            window.__spDeck?.prepareSwitch?.();
         }, true);
 
         // Восстановление Dioxus /__edits и воспроизведения при возврате из фона на iOS WKWebView
@@ -2004,12 +2018,13 @@ window.__spDeck = window.__spDeck || (function() {
                     try { el.currentTime = target; } catch (_) {}
                 }
                 // Не отправляем playbackRate = 0.0 в MPNowPlayingInfoCenter пока трек только буферизуется перед play()
+                applyMediaSessionHandlers();
                 if (!el.paused) {
                     syncMediaSessionPosition(true);
                     pushNativeMediaSync(true);
-                } else if (shouldBePlaying && !userPaused && !el.ended) {
+                } else if (shouldBePlaying && !userPaused && !switchingTrack && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
-                        safePlay(el, currentReqId);
+                        ensurePlay(el, currentReqId, 1);
                     }
                 }
             });
@@ -2020,9 +2035,9 @@ window.__spDeck = window.__spDeck || (function() {
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
-                if (shouldBePlaying && !userPaused && el.paused && !el.ended) {
+                if (shouldBePlaying && !userPaused && !switchingTrack && el.paused && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
-                        safePlay(el, currentReqId);
+                        ensurePlay(el, currentReqId, 1);
                     }
                 }
             });
@@ -2031,12 +2046,12 @@ window.__spDeck = window.__spDeck || (function() {
                 const src = el.getAttribute('src') || '';
                 if (!src || src.startsWith('data:audio/wav')) return;
                 clearStallWatchdog();
-                if (shouldBePlaying) {
+                if (shouldBePlaying && !userPaused && !switchingTrack) {
                     if (!el.paused && !el.ended) {
                         loadingNotifiedReqId = currentReqId;
                         triggerState(true);
                     } else {
-                        safePlay(el, currentReqId);
+                        ensurePlay(el, currentReqId, 1);
                     }
                 }
             });
@@ -2126,11 +2141,11 @@ window.__spDeck = window.__spDeck || (function() {
                     const fbMs = perfFirstByteMs != null ? perfFirstByteMs : playingMs;
                     logDeckLine('[Perf] resolve: ' + perfResolveMs + 'ms | first_byte: ' + fbMs + 'ms | playing: ' + playingMs + 'ms');
                 }
-                // Повторно применяем mediaSession (metadata + |< / >| + playbackState='playing' + positionState)
-                // и нативный MPNowPlayingInfoCenter через 300мс после playing.
+                // Повторно применяем mediaSession (metadata + строго |< / >| без seekbackward/seekforward
+                // + playbackState='playing' + positionState) и нативный MPNowPlayingInfoCenter через 300ms и 900ms.
                 const reapplyPlayingState = () => {
                     if (el !== getAudio(activeDeck)) return;
-                    if (el.paused || el.ended) return;
+                    if (el.paused || el.ended || switchingTrack) return;
                     const s = el.getAttribute('src') || '';
                     if (!s || s.startsWith('data:audio/wav')) return;
                     applyMediaSessionHandlers();
@@ -2141,18 +2156,25 @@ window.__spDeck = window.__spDeck || (function() {
                     triggerState(true);
                 };
                 setTimeout(reapplyPlayingState, 300);
+                setTimeout(reapplyPlayingState, 900);
             });
             el.addEventListener('pause', () => {
                 if (el !== getAudio(activeDeck)) return;
-                if (el.ended || fading || !el.paused) return;
+                if (!el.paused) return;
                 const src = el.getAttribute('src') || '';
                 if (!src || src.startsWith('data:audio/wav')) return;
+                // КРИТИЧНО: игнорируем системный pause, который iOS всегда стреляет перед ended,
+                // а также во время кроссфейда или переключения трека!
+                const nearEnd = isFinite(el.duration) && el.duration > 0 && (el.duration - (el.currentTime || 0)) < 1.5;
+                if (el.ended || nearEnd || fading || switchingTrack) return;
+
                 const curT = isFinite(el.currentTime) ? el.currentTime.toFixed(2) : '0.00';
                 const callerSnapshot = lastPauseCaller;
                 const isInternalSwitchPause = suppressPauseNotify
                     || Date.now() < suppressPauseUntilMs
                     || callerSnapshot === 'stopAll'
                     || callerSnapshot === 'playNow_replace'
+                    || callerSnapshot === 'prepareSwitch'
                     || callerSnapshot === 'prepareForNewTrack'
                     || callerSnapshot.startsWith('resetAudioDeck_');
                 logDeckLine(
@@ -2162,44 +2184,31 @@ window.__spDeck = window.__spDeck || (function() {
                 lastPauseStack = '';
                 if (isInternalSwitchPause) return;
 
-                // Защита на iOS WKWebView: если пользователь НЕ нажимал Pause (userPaused === false)
-                // и системная пауза прилетела неожиданно при смене вкладки («Поиск»), фокусе <input>
-                // или возврате из фона — автоматически восстанавливаем activeDeck.play()!
-                const nowMs = Date.now();
-                const activeElTag = document.activeElement ? String(document.activeElement.tagName || '').toUpperCase() : '';
-                const nearTabOrInput = (nowMs - lastInputFocusMs < 3000)
-                    || (nowMs - lastNavInteractionMs < 3000)
-                    || (nowMs - lastTabSwitchMs < 3000)
-                    || currentTab === 'Search'
-                    || /^(INPUT|TEXTAREA)$/.test(activeElTag);
-                if (IS_IOS && !userPaused && shouldBePlaying && callerSnapshot === 'external/os' && canAutoResumeNow() && (nearTabOrInput || document.visibilityState === 'visible') && !iosSpuriousPauseGuardActive) {
-                    iosSpuriousPauseGuardActive = true;
-                    recordAutoResume();
-                    const expectedGen = currentReqId;
-                    logDeckLine('[Deck] auto-recovering unexpected iOS pause (userPaused=false, tab=' + currentTab + ', gen=' + expectedGen + ')');
-                    setTimeout(() => {
-                        iosSpuriousPauseGuardActive = false;
-                        if (userPaused || !shouldBePlaying || expectedGen !== currentReqId || el !== getAudio(activeDeck)) return;
-                        if (el.paused && !el.ended) {
-                            safePlay(el, expectedGen);
-                        }
-                    }, 35);
-                    setTimeout(() => {
-                        if (userPaused || !shouldBePlaying || expectedGen !== currentReqId || el !== getAudio(activeDeck)) return;
-                        if (el.paused && !el.ended) {
-                            safePlay(el, expectedGen);
-                        }
-                    }, 180);
-                    setTimeout(() => {
-                        if (userPaused || !shouldBePlaying || expectedGen !== currentReqId || el !== getAudio(activeDeck)) return;
-                        if (el.paused && !el.ended) {
-                            stopTransitionMonitor();
-                            syncMediaSessionPlaybackState(false);
-                            syncMediaSessionPosition(true, false);
-                            pushNativeMediaSync(false, false);
-                            triggerState(false);
-                        }
-                    }, 480);
+                // ЕДИНЫЙ ИСТОЧНИК ПРАВДЫ: если пользователь НЕ нажимал Pause (userPaused === false),
+                // системный onpause НИКОГДА не имеет права выставлять userPaused=true или is_playing=false —
+                // на iOS автоматически восстанавливаем воспроизведение!
+                if (!userPaused && shouldBePlaying) {
+                    if (IS_IOS && callerSnapshot === 'external/os' && canAutoResumeNow() && !iosSpuriousPauseGuardActive) {
+                        iosSpuriousPauseGuardActive = true;
+                        recordAutoResume();
+                        const expectedGen = currentReqId;
+                        const expectedSwitch = switchEpoch;
+                        logDeckLine('[Deck] auto-recovering unexpected iOS pause (userPaused=false, tab=' + currentTab + ', gen=' + expectedGen + ')');
+                        setTimeout(() => {
+                            iosSpuriousPauseGuardActive = false;
+                            if (userPaused || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
+                            if (el.paused && !el.ended) {
+                                ensurePlay(el, expectedGen, 1);
+                            }
+                        }, 60);
+                        setTimeout(() => {
+                            if (userPaused || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
+                            if (el.paused && !el.ended) {
+                                ensurePlay(el, expectedGen, 1);
+                            }
+                        }, 250);
+                    }
+                    // Не переводим UI и Lock Screen в паузу на системном pause при userPaused === false!
                     return;
                 }
 
@@ -2211,6 +2220,7 @@ window.__spDeck = window.__spDeck || (function() {
             });
             el.addEventListener('timeupdate', () => {
                 if (el !== getAudio(activeDeck)) return;
+                if (switchingTrack) return;
                 const dur = el.duration;
                 const cur = el.currentTime || 0;
                 const src = el.getAttribute('src') || '';
@@ -2232,8 +2242,7 @@ window.__spDeck = window.__spDeck || (function() {
                             triggerListen30s(listenAccumSec);
                         }
                     }
-                    // Раз в ~1.2с сверяем реальное состояние !activeDeck.paused с Dioxus UI и mediaSession/MPNowPlayingInfoCenter:
-                    // если дека реально играет, а UI или mediaSession показывают паузу — принудительно синхронизируем в playing!
+                    // Раз в ~1.2с сверяем реальное состояние !activeDeck.paused с Dioxus UI и mediaSession/MPNowPlayingInfoCenter
                     const nowMs = Date.now();
                     if (nowMs - lastStateReconcileMs >= 1200) {
                         lastStateReconcileMs = nowMs;
@@ -2263,25 +2272,27 @@ window.__spDeck = window.__spDeck || (function() {
             });
             el.addEventListener('ended', () => {
                 if (el !== getAudio(activeDeck)) return;
+                if (switchingTrack) return;
                 const src = el.getAttribute('src') || '';
                 if (!src || src.startsWith('data:audio/wav')) return;
                 if (hasActiveLoopAB()) {
                     try { el.currentTime = loopA; } catch (_) {}
-                    safePlay(el, currentReqId);
+                    ensurePlay(el, currentReqId, 0);
                     return;
                 }
                 if (fading) {
                     finishAudioFadeNow();
                     return;
                 }
+                // Синхронная подстановка уже предзагруженного следующего трека прямо внутри onended
+                // без ожидания сети, чтобы iOS не успел усыпить аудиосессию в фоне!
                 if (!suppressAutoAdvance && nextAudioReady) {
                     if (startGaplessSwap()) return;
                 }
                 stopTransitionMonitor();
                 lastActiveLyricIdx = -1;
-                syncMediaSessionPlaybackState(false);
-                syncMediaSessionPosition(true);
-                pushNativeMediaSync(false);
+                // НЕ отправляем paused в mediaSession/MPNowPlayingInfoCenter перед автопереходом —
+                // держим аудиосессию живой пока Rust отдаст следующий URL (или остановит в конце очереди).
                 const btn = document.getElementById('sp-ended-trigger');
                 if (btn) btn.click();
             });
@@ -2330,55 +2341,64 @@ window.__spDeck = window.__spDeck || (function() {
         get gen() {
             return currentReqId;
         },
+        get userPaused() {
+            return userPaused;
+        },
         unlock() {
             ensureAudioListeners();
             unlockDecks();
         },
-        prepareForNewTrack() {
+        prepareSwitch() {
             ensureAudioListeners();
             userPaused = false;
             shouldBePlaying = true;
+            switchingTrack = true;
+            switchEpoch++;
             resumeAnalyser();
             const cur = getAudio(activeDeck);
             if (!cur) return;
             try {
-                if (!cur.paused) {
-                    suppressPauseNotify = true;
-                    suppressPauseUntilMs = Date.now() + 120;
-                    notePauseReason('prepareForNewTrack');
-                    cur.pause();
-                    suppressPauseNotify = false;
-                }
-                // На iOS разблокируем единственную деку (#sp-audio-0) тихим WAV ТОЛЬКО один раз
-                // при самом первом тапе, если она ещё не разблокирована. Если дека уже разблокирована
-                // (или только что играл предыдущий трек), НЕ подменяем src на SILENT_WAV, чтобы не
-                // создавать асинхронную гонку pause/abort с playNow()!
-                if (IS_IOS && !deckUnlocked[activeDeck]) {
-                    const existingSrc = cur.getAttribute('src') || '';
-                    if (!existingSrc) {
-                        cur.playsInline = true;
-                        cur.setAttribute('playsinline', '');
-                        cur.setAttribute('webkit-playsinline', 'true');
-                        cur.removeAttribute('crossorigin');
-                        cur.src = SILENT_WAV;
-                        const pr = cur.play();
-                        if (pr && typeof pr.then === 'function') {
-                            pr.then(() => {
+                if (IS_IOS) {
+                    // На iOS НЕ вызываем d0.pause() при переключении трека!
+                    // Просто мгновенно глушим звук (d0.muted = true), сохраняя живую аудиосессию AVPlayer
+                    // и разрешение на автозапуск нового src после async-резолвера!
+                    if (!cur.paused) {
+                        cur.muted = true;
+                        deckUnlocked[activeDeck] = true;
+                    } else if (!deckUnlocked[activeDeck]) {
+                        const existingSrc = cur.getAttribute('src') || '';
+                        if (!existingSrc) {
+                            cur.playsInline = true;
+                            cur.setAttribute('playsinline', '');
+                            cur.setAttribute('webkit-playsinline', 'true');
+                            cur.removeAttribute('crossorigin');
+                            cur.muted = false;
+                            cur.src = SILENT_WAV;
+                            const pr = cur.play();
+                            if (pr && typeof pr.then === 'function') {
+                                pr.then(() => {
+                                    deckUnlocked[activeDeck] = true;
+                                }).catch(() => {});
+                            } else {
                                 deckUnlocked[activeDeck] = true;
-                                if ((cur.getAttribute('src') || '').startsWith('data:audio/wav')) {
-                                    suppressPauseNotify = true;
-                                    try { cur.pause(); } catch (_) {}
-                                    finally { suppressPauseNotify = false; }
-                                }
-                            }).catch(() => {});
-                        } else {
-                            deckUnlocked[activeDeck] = true;
+                            }
                         }
+                    }
+                } else {
+                    if (!cur.paused) {
+                        suppressPauseNotify = true;
+                        suppressPauseUntilMs = Date.now() + 120;
+                        notePauseReason('prepareSwitch');
+                        cur.pause();
+                        suppressPauseNotify = false;
                     }
                 }
             } catch (_) {
                 suppressPauseNotify = false;
             }
+        },
+        prepareForNewTrack() {
+            this.prepareSwitch();
         },
         clearPreload() {
             preloadedTrackId = '';
@@ -2404,14 +2424,17 @@ window.__spDeck = window.__spDeck || (function() {
             perfReported = false;
             preloadedTrackId = '';
             preloadedNextSourced = null;
-            // При смене трека (activeTrackId задан) НЕ сбрасываем целевое состояние в паузу:
-            // userPaused обязан оставаться false, а shouldBePlaying = true!
+            // При смене трека (activeTrackId задан) НЕ сбрасываем userPaused/shouldBePlaying
+            // и на iOS НЕ вызываем d0.pause() — только глушим d0.muted = true до прихода нового src!
             if (activeTrackId) {
                 userPaused = false;
                 shouldBePlaying = true;
+                switchingTrack = true;
             } else {
+                switchingTrack = false;
                 shouldBePlaying = false;
             }
+            switchEpoch++;
             lastActiveLyricIdx = -1;
             listenTrackEpoch++;
             preloadAskedEpoch = -1;
@@ -2422,41 +2445,51 @@ window.__spDeck = window.__spDeck || (function() {
             nextAudioReady = false;
             deckTrackIds = ['', ''];
             deckFallbacks = [[], []];
-            // На iOS активна строго одна дека (#sp-audio-0): ставим её на паузу, не снося src при смене трека,
-            // и вообще не трогаем #sp-audio-1 (чтобы не рвать медиа-сессию WKWebView).
-            const keepIosActiveEl = IS_IOS && !!activeTrackId;
-            suppressPauseNotify = true;
-            suppressPauseUntilMs = Date.now() + 120;
-            notePauseReason('stopAll');
-            try {
+            const keepIosSessionAlive = IS_IOS && !!activeTrackId;
+            if (keepIosSessionAlive) {
                 const d0 = getAudio(0);
-                const d1 = IS_IOS ? null : getAudio(1);
                 if (d0) {
-                    try {
-                        const d0Src = d0.getAttribute('src') || '';
-                        if (!d0.paused) d0.pause();
-                        try { d0.currentTime = 0; } catch (_) {}
-                        if (!(keepIosActiveEl && activeDeck === 0) && d0Src) {
-                            d0.removeAttribute('src');
-                            d0.load();
-                        }
-                    } catch (_) {}
+                    try { d0.muted = true; } catch (_) {}
                 }
-                if (d1) {
-                    try {
-                        const d1Src = d1.getAttribute('src') || '';
-                        if (!d1.paused) d1.pause();
-                        try { d1.currentTime = 0; } catch (_) {}
-                        if (!(keepIosActiveEl && activeDeck === 1) && d1Src) {
-                            d1.removeAttribute('src');
-                            d1.load();
-                        }
-                    } catch (_) {}
+            } else {
+                suppressPauseNotify = true;
+                suppressPauseUntilMs = Date.now() + 120;
+                notePauseReason('stopAll');
+                try {
+                    const d0 = getAudio(0);
+                    const d1 = IS_IOS ? null : getAudio(1);
+                    if (d0) {
+                        try {
+                            const d0Src = d0.getAttribute('src') || '';
+                            d0.muted = false;
+                            if (!d0.paused) d0.pause();
+                            try { d0.currentTime = 0; } catch (_) {}
+                            if (d0Src) {
+                                d0.removeAttribute('src');
+                                d0.load();
+                            }
+                        } catch (_) {}
+                    }
+                    if (d1) {
+                        try {
+                            const d1Src = d1.getAttribute('src') || '';
+                            if (!d1.paused) d1.pause();
+                            try { d1.currentTime = 0; } catch (_) {}
+                            if (d1Src) {
+                                d1.removeAttribute('src');
+                                d1.load();
+                            }
+                        } catch (_) {}
+                    }
+                    setDeckGain(0, 0, true);
+                    if (!IS_IOS) setDeckGain(1, 0, true);
+                } finally {
+                    suppressPauseNotify = false;
                 }
-                setDeckGain(0, 0, true);
-                if (!IS_IOS) setDeckGain(1, 0, true);
-            } finally {
-                suppressPauseNotify = false;
+                if (!activeTrackId) {
+                    syncMediaSessionPlaybackState(false);
+                    pushNativeMediaSync(false, false);
+                }
             }
             resetProgressUi();
         },
@@ -2603,7 +2636,9 @@ window.__spDeck = window.__spDeck || (function() {
             if (!cur) return;
             initAudioGraphOnce();
             resumeAnalyser();
-            if (!cur.paused) {
+            switchingTrack = false;
+            switchEpoch++;
+            if (!IS_IOS && !cur.paused) {
                 suppressPauseNotify = true;
                 suppressPauseUntilMs = Date.now() + 80;
                 notePauseReason('playNow_replace');
@@ -2615,6 +2650,7 @@ window.__spDeck = window.__spDeck || (function() {
             deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
             deckTrackIds[activeDeck] = activeTrackId;
             setDeckGain(activeDeck, masterVol / 100, true);
+            cur.muted = false;
             cur.src = sourced.streamUrl;
             cur.load();
             if (seekAfter > 0) {
@@ -2631,24 +2667,7 @@ window.__spDeck = window.__spDeck || (function() {
             userPaused = false;
             shouldBePlaying = true;
             armStallWatchdog(cur, currentReqId);
-            safePlay(cur, currentReqId, 0);
-            if (IS_IOS) {
-                // Страховка для iOS WKWebView: если WebKit тихо поставил <audio> на паузу во время
-                // смены AVPlayerItem без отклонения Promise — повторно стартуем без повторного тапа Play.
-                const expectedGen = currentReqId;
-                const expectedUrl = sourced.streamUrl;
-                const verifyIosStarted = (tag) => {
-                    if (expectedGen !== currentReqId || userPaused || !shouldBePlaying) return;
-                    if (cur !== getAudio(activeDeck)) return;
-                    if ((cur.getAttribute('src') || '') !== expectedUrl) return;
-                    if (cur.paused && !cur.ended) {
-                        logDeckLine('[Deck] iOS post-playNow resume (' + tag + ', rs=' + cur.readyState + ')');
-                        safePlay(cur, expectedGen, 1);
-                    }
-                };
-                setTimeout(() => verifyIosStarted('250ms'), 250);
-                setTimeout(() => verifyIosStarted('800ms'), 800);
-            }
+            ensurePlay(cur, currentReqId, 0);
         },
         preloadNext(sourced, reqId, trackId) {
             ensureAudioListeners();
@@ -2686,20 +2705,24 @@ window.__spDeck = window.__spDeck || (function() {
             }
             resumeIfUnexpectedlyPaused('didBecomeActive');
         },
-        systemPause(reason) {
+        osInterruptPause() {
+            // Реальное внешнее прерывание ОС (звонок / Siri): ставим <audio> на паузу,
+            // НЕ выставляя userPaused = true, чтобы после окончания звонка или возврата можно было продолжить.
             ensureAudioListeners();
-            userPaused = true;
-            shouldBePlaying = false;
-            notePauseReason(reason || 'system_pause');
+            notePauseReason('os_interrupt');
             clearStallWatchdog();
             if (fading) finishAudioFadeNow();
             stopTransitionMonitor();
             const cur = getAudio(activeDeck);
-            if (cur) { try { cur.pause(); } catch (_) {} }
+            if (cur && !cur.paused) {
+                suppressPauseNotify = true;
+                suppressPauseUntilMs = Date.now() + 120;
+                try { cur.pause(); } catch (_) {}
+                finally { suppressPauseNotify = false; }
+            }
             syncMediaSessionPlaybackState(false);
             syncMediaSessionPosition(true, false);
             pushNativeMediaSync(false, false);
-            triggerState(false);
         },
         play() {
             ensureAudioListeners();
@@ -2711,10 +2734,12 @@ window.__spDeck = window.__spDeck || (function() {
             resumeAnalyser();
             applyRateToElement(cur);
             setDeckGain(activeDeck, masterVol / 100, true);
+            switchingTrack = false;
+            cur.muted = false;
             userPaused = false;
             shouldBePlaying = true;
             armStallWatchdog(cur, currentReqId);
-            safePlay(cur, currentReqId);
+            ensurePlay(cur, currentReqId, 0);
         },
         pause() {
             ensureAudioListeners();
@@ -2815,6 +2840,8 @@ window.__spDeck = window.__spDeck || (function() {
             if (fading) finishAudioFadeNow();
             const cur = getAudio(activeDeck);
             if (cur && cur.getAttribute('src')) {
+                switchingTrack = false;
+                cur.muted = false;
                 initAudioGraphOnce();
                 resumeAnalyser();
                 const hasDur = isFinite(cur.duration) && cur.duration > 0;
@@ -2832,7 +2859,7 @@ window.__spDeck = window.__spDeck || (function() {
                 syncClipVideo(target, true);
                 userPaused = false;
                 shouldBePlaying = true;
-                safePlay(cur);
+                ensurePlay(cur, currentReqId, 0);
                 syncMediaSessionPosition(true, true);
                 pushNativeMediaSync(true, true);
                 checkAutoTransition();
@@ -3465,6 +3492,9 @@ if (!window.__spEscFsBound) {
                         }
                         media_controls::MediaKeyEvent::Pause | media_controls::MediaKeyEvent::Stop => {
                             let _ = document::eval("window.__spDeck?.pause()");
+                        }
+                        media_controls::MediaKeyEvent::OsInterruptPause => {
+                            let _ = document::eval("window.__spDeck?.osInterruptPause()");
                         }
                         media_controls::MediaKeyEvent::Toggle => {
                             state.toggle_play();
