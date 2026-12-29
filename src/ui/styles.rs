@@ -203,6 +203,15 @@ input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-ca
 .shell.lyrics-fs .workspace { padding: 0; gap: 0; }
 .shell.lyrics-fs .center-col { border-radius: 0; border: none; }
 
+/* === РЕЖИМ ВКЛАДКИ «КИНО»: ПОЛНОЕ СКРЫТИЕ НИЖНЕГО МУЗЫКАЛЬНОГО ПЛЕЕРА (100% ВЫСОТЫ КОНТЕНТУ) === */
+.shell.cinema-mode .player-bar,
+.shell.cinema-mode .dsp-popover,
+.shell.cinema-mode .right-col,
+.shell.cinema-mode .mob-mini-shell,
+.shell.cinema-mode .mobile-mini-player { display: none !important; }
+.shell.cinema-mode .workspace { flex: 1; min-height: 0; height: calc(100vh - 64px); height: calc(100dvh - 64px); padding-bottom: 8px; }
+.shell.cinema-mode .sp-toast { bottom: 24px; }
+
 /* === OVERLAY SCROLLBARS (ENCORE SPOTIFY DESKTOP) === */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -1154,6 +1163,10 @@ body.dynamic-theme .home-grad,
 .cinema-ctrl-label { font-size: 12px; font-weight: 700; color: var(--text-subdued); margin-right: 2px; }
 
 @media (max-width: 900px) {
+  .shell.cinema-mode .workspace { height: 100%; padding-bottom: 0; }
+  .shell.cinema-mode .center-pad { padding-bottom: calc(74px + env(safe-area-inset-bottom)); }
+  .shell.cinema-mode .cinema-seasons-section { padding: 14px 16px calc(74px + env(safe-area-inset-bottom)); }
+  .shell.cinema-mode .sp-toast { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .cinema-header-bar { flex-direction: column; align-items: stretch; }
   .cinema-header-controls { width: 100%; flex-wrap: wrap; }
   .cinema-search-wrap { flex: 1; min-width: 160px; }

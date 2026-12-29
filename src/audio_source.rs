@@ -7704,6 +7704,200 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
     None
 }
 
+/// Поиск YouTube `video_id` для официальных трейлеров во вкладке «Кино» (чистый Rust HTTP, без yt-dlp).
+pub async fn search_cinema_youtube_id(
+    query: &str,
+    fallback_title: &str,
+) -> Option<(String, String, String)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let (html_cands, (pipe_cands, _)) = tokio::join!(
+        search_youtube_clip_mobile_html(q, fallback_title),
+        search_clip_piped_or_invidious(q),
+    );
+    let pick = html_cands
+        .into_iter()
+        .chain(pipe_cands.into_iter())
+        .find(|c| c.id.len() == 11)?;
+    Some((pick.id, pick.title, pick.artist_or_channel))
+}
+
+/// Извлекает ВСЕ доступные видеопотоки СО ЗВУКОМ для `video_id` (HLS master `.m3u8` + прогрессивные MP4 720p/360p):
+/// возвращает `(label, height, raw_url, ua, is_hls)` для вкладки «Кино».
+pub async fn resolve_cinema_video_with_audio(
+    vid: &str,
+) -> Vec<(String, u32, String, String, bool)> {
+    let clean = vid.trim();
+    if clean.len() != 11 {
+        return Vec::new();
+    }
+    let visitor_opt = get_yt_visitor_data(false).await;
+    const IOS_UA: &str =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    const VR_UA: &str =
+        "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+
+    let fetch_it = |client_name: &'static str,
+                    client_ver: &'static str,
+                    client_id: &'static str,
+                    ua: &'static str| {
+        let vid_s = clean.to_string();
+        let vis = visitor_opt.clone();
+        async move {
+            let client_obj = match client_name {
+                "IOS" => serde_json::json!({
+                    "clientName": "IOS",
+                    "clientVersion": client_ver,
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "ru",
+                    "gl": "RU"
+                }),
+                _ => serde_json::json!({
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": client_ver,
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "ru",
+                    "gl": "RU"
+                }),
+            };
+            let mut ctx = serde_json::json!({ "client": client_obj });
+            if let Some(ref v) = vis {
+                ctx["client"]["visitorData"] = serde_json::Value::String(v.clone());
+            }
+            let body = serde_json::json!({
+                "context": ctx,
+                "videoId": vid_s,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let mut req = http_client()
+                .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+                .header(USER_AGENT, ua)
+                .header(CONTENT_TYPE, "application/json")
+                .header("X-YouTube-Client-Name", client_id)
+                .header("X-YouTube-Client-Version", client_ver);
+            if let Some(ref v) = vis {
+                req = req.header("X-Goog-Visitor-Id", v);
+            }
+            let resp = tokio::time::timeout(Duration::from_secs(4), req.json(&body).send())
+                .await
+                .ok()?
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json = resp.json::<serde_json::Value>().await.ok()?;
+            Some((json, ua.to_string()))
+        }
+    };
+
+    let (ios_res, vr_res) = tokio::join!(
+        fetch_it("IOS", "20.10.4", "5", IOS_UA),
+        fetch_it("ANDROID_VR", "1.71.26", "28", VR_UA),
+    );
+
+    let mut out: Vec<(String, u32, String, String, bool)> = Vec::new();
+    let mut seen_heights = HashSet::new();
+
+    for res in [ios_res, vr_res].into_iter().flatten() {
+        let (json, ua) = res;
+        if let Some(hls_url) = json
+            .pointer("/streamingData/hlsManifestUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http"))
+        {
+            if !out.iter().any(|(_, _, _, _, is_h)| *is_h) {
+                out.push((
+                    "Авто (HLS)".to_string(),
+                    0,
+                    hls_url.to_string(),
+                    ua.clone(),
+                    true,
+                ));
+            }
+        }
+        if let Some(formats) = json.pointer("/streamingData/formats").and_then(|v| v.as_array()) {
+            for f in formats {
+                let mime = f["mimeType"].as_str().unwrap_or_default().to_ascii_lowercase();
+                if !mime.starts_with("video/mp4") {
+                    continue;
+                }
+                let Some(url) = f["url"].as_str().filter(|s| s.starts_with("http")) else {
+                    continue;
+                };
+                let itag = f["itag"].as_u64().unwrap_or(0);
+                let h = f["height"]
+                    .as_u64()
+                    .map(|n| n as u32)
+                    .unwrap_or(match itag {
+                        22 => 720,
+                        18 => 360,
+                        _ => 480,
+                    });
+                if h > 0 && seen_heights.insert(h) {
+                    out.push((format!("{h}p"), h, url.to_string(), ua.clone(), false));
+                }
+            }
+        }
+    }
+
+    // Фолбэк через Piped / Invidious (прогрессивные MP4 со звуком)
+    if out.is_empty() {
+        for &base in PIPED_INSTANCES.iter().take(2) {
+            let url = format!("{base}/streams/{clean}");
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send()).await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(hls) = json["hls"].as_str().filter(|s| s.starts_with("http")) {
+                        out.push((
+                            "Авто (HLS)".to_string(),
+                            0,
+                            hls.to_string(),
+                            WEB_UA.to_string(),
+                            true,
+                        ));
+                    }
+                    if let Some(streams) = json["videoStreams"].as_array() {
+                        for s in streams {
+                            if s["videoOnly"].as_bool().unwrap_or(true) {
+                                continue;
+                            }
+                            let mime = s["mimeType"].as_str().unwrap_or_default().to_ascii_lowercase();
+                            let h = s["height"].as_u64().unwrap_or(0) as u32;
+                            if mime.contains("video/mp4") && h > 0 && seen_heights.insert(h) {
+                                if let Some(u) = s["url"].as_str().filter(|u| u.starts_with("http")) {
+                                    out.push((
+                                        format!("{h}p"),
+                                        h,
+                                        u.to_string(),
+                                        WEB_UA.to_string(),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
 /// Ищет официальный клип чистым Rust HTTP (без зависимости от `yt-dlp` на iOS/Android):
 /// 1. YouTube InnerTube `/youtubei/v1/search` (`WEB` + `MWEB`, `hl: "ru"`).
 /// 2. Фолбэк 1: парсинг HTML `https://m.youtube.com/results?search_query=...`.

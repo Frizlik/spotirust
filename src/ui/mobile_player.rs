@@ -247,8 +247,8 @@ pub fn MobileChrome() -> Element {
             }
         }
 
-        // Плавающий мини-плеер над нижней навигацией (обёрнут в .mob-mini-shell с overflow:hidden для свайпа всей карточки целиком)
-        if cur_page != Page::Lyrics {
+        // Плавающий мини-плеер над нижней навигацией (полностью скрыт на экране текста и во вкладке «Кино»)
+        if cur_page != Page::Lyrics && cur_page != Page::Cinema {
             if let Some(tr) = cur_track.clone() {
                 {
                     let liked = state.is_liked(&tr.id);

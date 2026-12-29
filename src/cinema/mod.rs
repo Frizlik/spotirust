@@ -116,6 +116,8 @@ pub struct CinemaDetail {
     #[serde(default)]
     pub imdb_id: Option<String>,
     #[serde(default)]
+    pub kp_id: Option<String>,
+    #[serde(default)]
     pub runtime_min: u32,
     #[serde(default)]
     pub tagline: String,
@@ -125,6 +127,10 @@ pub struct CinemaDetail {
     pub initial_episodes: Vec<CinemaEpisode>,
     #[serde(default)]
     pub trailer_youtube_key: Option<String>,
+    #[serde(default)]
+    pub ru_trailer_youtube_key: Option<String>,
+    #[serde(default)]
+    pub en_trailer_youtube_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

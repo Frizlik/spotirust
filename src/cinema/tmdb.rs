@@ -696,8 +696,12 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
             .unwrap_or_default()
             .trim()
             .to_string();
-        let trailer_youtube_key = pick_trailer_youtube_key(primary.get("videos"))
-            .or_else(|| en_val.as_ref().and_then(|e| pick_trailer_youtube_key(e.get("videos"))));
+        let ru_trailer_youtube_key = pick_trailer_youtube_key(primary.get("videos"));
+        let en_trailer_youtube_key =
+            en_val.as_ref().and_then(|e| pick_trailer_youtube_key(e.get("videos")));
+        let trailer_youtube_key = ru_trailer_youtube_key
+            .clone()
+            .or_else(|| en_trailer_youtube_key.clone());
 
         let mut seasons = Vec::new();
         if let Some(arr) = primary.get("seasons").and_then(|v| v.as_array()) {
@@ -742,11 +746,14 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
         return Ok(CinemaDetail {
             item: merged_item,
             imdb_id,
+            kp_id: None,
             runtime_min,
             tagline,
             seasons,
             initial_episodes,
             trailer_youtube_key,
+            ru_trailer_youtube_key,
+            en_trailer_youtube_key,
         });
     }
 
@@ -820,11 +827,14 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                 return Ok(CinemaDetail {
                     item: merged,
                     imdb_id,
+                    kp_id: None,
                     runtime_min,
                     tagline: String::new(),
                     seasons,
                     initial_episodes,
                     trailer_youtube_key: None,
+                    ru_trailer_youtube_key: None,
+                    en_trailer_youtube_key: None,
                 });
             }
         }
@@ -833,11 +843,14 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
     Ok(CinemaDetail {
         item: item.clone(),
         imdb_id: item.imdb_id.clone(),
+        kp_id: None,
         runtime_min: 0,
         tagline: String::new(),
         seasons: Vec::new(),
         initial_episodes: Vec::new(),
         trailer_youtube_key: None,
+        ru_trailer_youtube_key: None,
+        en_trailer_youtube_key: None,
     })
 }
 

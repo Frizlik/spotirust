@@ -2798,8 +2798,18 @@ window.__spDeck = window.__spDeck || (function() {
         },
         setActiveTab(tabName) {
             ensureAudioListeners();
+            const prevTab = currentTab;
             currentTab = String(tabName || 'Home');
             lastTabSwitchMs = Date.now();
+            if (prevTab === 'Cinema' && currentTab !== 'Cinema') {
+                // При возврате из «Кино» на музыкальную вкладку восстанавливаем ползунок и время в нижней панели
+                setTimeout(() => {
+                    const cur = getAudio(activeDeck);
+                    const c = (cur && isFinite(cur.currentTime)) ? cur.currentTime : lastCurSec;
+                    const d = (cur && isFinite(cur.duration) && cur.duration > 0) ? cur.duration : lastDurSec;
+                    updateProgressUi(c, d);
+                }, 40);
+            }
             if (IS_IOS && !userPaused && shouldBePlaying) {
                 const expectedGen = currentReqId;
                 const guardTabResume = (delayLabel) => {
@@ -3589,27 +3599,71 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
         return hlsScriptPromise;
     }
 
-    function reportProgress(v) {
-        if (!v || !isFinite(v.currentTime) || v.currentTime < 2) return;
-        const inp = document.getElementById('sp-cinema-progress-input');
+    function dispatchHiddenInput(id, val) {
+        const inp = document.getElementById(id);
         if (!inp) return;
-        const dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
-        inp.value = v.currentTime.toFixed(1) + '|' + dur.toFixed(1);
+        inp.value = String(val);
         inp.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
+    function reportProgress(v) {
+        if (!v || !isFinite(v.currentTime) || v.currentTime < 2) return;
+        const dur = (isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+        dispatchHiddenInput('sp-cinema-progress-input', v.currentTime.toFixed(1) + '|' + dur.toFixed(1));
+    }
+
+    function formatHeightLabel(h, idx) {
+        if (h >= 2160) return '2160p (4K)';
+        if (h >= 1440) return '1440p';
+        if (h >= 1080) return '1080p';
+        if (h >= 720) return '720p';
+        if (h >= 480) return '480p';
+        if (h > 0) return h + 'p';
+        return 'Качество ' + (idx + 1);
+    }
+
     function reportHlsLevels(levels) {
-        const inp = document.getElementById('sp-cinema-hls-levels');
-        if (!inp) return;
         try {
-            const mapped = (levels || []).map((l, idx) => {
+            const raw = (levels || []).map((l, idx) => {
                 const h = Number(l && l.height) || 0;
-                const label = h >= 2160 ? '4K' : (h > 0 ? (h + 'p') : ('Качество ' + (idx + 1)));
-                return [idx, label];
+                const br = Number(l && l.bitrate) || 0;
+                return { idx, h, br, label: formatHeightLabel(h, idx) };
             });
-            inp.value = JSON.stringify(mapped);
-            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            // Убираем дубликаты одного разрешения, оставляя поток с максимальным битрейтом, и сортируем от высокого к низкому
+            const byHeight = new Map();
+            for (const item of raw) {
+                const key = item.h > 0 ? ('h' + item.h) : ('i' + item.idx);
+                const prev = byHeight.get(key);
+                if (!prev || item.br > prev.br) {
+                    byHeight.set(key, item);
+                }
+            }
+            const sorted = Array.from(byHeight.values()).sort((a, b) => (b.h - a.h) || (b.br - a.br));
+            const mapped = sorted.map((x) => [x.idx, x.label]);
+            dispatchHiddenInput('sp-cinema-hls-levels', JSON.stringify(mapped));
         } catch (_) {}
+    }
+
+    function reportHlsAudioTracks(tracks, activeIdx) {
+        try {
+            const mapped = (tracks || []).map((t, idx) => {
+                const label = String((t && (t.name || t.lang)) || ('Дорожка ' + (idx + 1)));
+                const lang = String((t && t.lang) || '');
+                return [idx, label, lang];
+            });
+            dispatchHiddenInput('sp-cinema-hls-audio', JSON.stringify({
+                active: (typeof activeIdx === 'number') ? activeIdx : 0,
+                tracks: mapped
+            }));
+        } catch (_) {}
+    }
+
+    function applySubtitleSelection(v, idx) {
+        if (!v || !v.textTracks) return;
+        const target = Number(idx);
+        for (let i = 0; i < v.textTracks.length; i++) {
+            try { v.textTracks[i].mode = (i === target) ? 'showing' : 'disabled'; } catch (_) {}
+        }
     }
 
     function cleanupHls() {
@@ -3623,27 +3677,41 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
         }
     }
 
-    function attachSource(video, url, isHls, seekSec) {
+    function attachSource(video, url, isHls, seekSec, autoPlayFlag, defaultSubIdx) {
         cleanupHls();
         if (!video || !url) return;
         activeVideo = video;
-        const startAt = (isFinite(Number(seekSec)) && Number(seekSec) > 2) ? Number(seekSec) : 0;
+        const startAt = (isFinite(Number(seekSec)) && Number(seekSec) > 1.5) ? Number(seekSec) : 0;
+        const shouldPlay = (autoPlayFlag !== false);
+        const subIdx = (typeof defaultSubIdx === 'number') ? defaultSubIdx : -1;
+
+        // Сбрасываем старые списки уровней HLS до разбора нового потока
+        dispatchHiddenInput('sp-cinema-hls-levels', '');
+        dispatchHiddenInput('sp-cinema-hls-active-info', '');
+        dispatchHiddenInput('sp-cinema-hls-audio', '');
 
         // Всегда ставим музыкальный плеер на паузу (`userPaused = true`), не сбрасывая очередь
         try { window.__spDeck?.pause(); } catch (_) {}
 
+        let seekApplied = false;
         const applyStartAndPlay = () => {
-            if (startAt > 2) {
+            if (!seekApplied && startAt > 1.5) {
+                seekApplied = true;
                 try {
-                    if (!isFinite(video.duration) || startAt < video.duration - 5) {
+                    if (!isFinite(video.duration) || startAt < video.duration - 2) {
                         video.currentTime = startAt;
                     }
                 } catch (_) {}
             }
-            try {
-                const pr = video.play();
-                if (pr && pr.catch) pr.catch(() => {});
-            } catch (_) {}
+            if (subIdx >= 0) {
+                setTimeout(() => applySubtitleSelection(video, subIdx), 80);
+            }
+            if (shouldPlay) {
+                try {
+                    const pr = video.play();
+                    if (pr && pr.catch) pr.catch(() => {});
+                } catch (_) {}
+            }
         };
 
         video.onplay = () => {
@@ -3667,16 +3735,43 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             loadHlsJs().then((HlsLib) => {
                 if (activeVideo !== video) return;
                 if (HlsLib && HlsLib.isSupported()) {
-                    const hls = new HlsLib({ enableWorker: true, lowLatencyMode: false });
+                    const hls = new HlsLib({ enableWorker: true, lowLatencyMode: false, startLevel: -1 });
                     hlsInst = hls;
                     hls.loadSource(url);
                     hls.attachMedia(video);
                     hls.on(HlsLib.Events.MANIFEST_PARSED, (_ev, data) => {
-                        reportHlsLevels((data && data.levels) || hls.levels || []);
+                        const lvls = (data && data.levels) || hls.levels || [];
+                        reportHlsLevels(lvls);
+                        const aTracks = hls.audioTracks || [];
+                        if (aTracks.length > 0) {
+                            // Приоритет русской аудиодорожки внутри HLS
+                            const ruIdx = aTracks.findIndex((t) => {
+                                const l = String((t && t.lang) || '').toLowerCase();
+                                const n = String((t && t.name) || '').toLowerCase();
+                                return l.startsWith('ru') || n.includes('rus') || n.includes('рус') || n.includes('дубл');
+                            });
+                            if (ruIdx >= 0) {
+                                try { hls.audioTrack = ruIdx; } catch (_) {}
+                            }
+                            reportHlsAudioTracks(aTracks, ruIdx >= 0 ? ruIdx : hls.audioTrack);
+                        }
                         applyStartAndPlay();
+                    });
+                    hls.on(HlsLib.Events.LEVEL_SWITCHED, (_ev, data) => {
+                        const idx = data && typeof data.level === 'number' ? data.level : -1;
+                        const lvl = (hls.levels && idx >= 0) ? hls.levels[idx] : null;
+                        if (lvl && lvl.height) {
+                            dispatchHiddenInput('sp-cinema-hls-active-info', formatHeightLabel(lvl.height, idx));
+                        }
+                    });
+                    hls.on(HlsLib.Events.AUDIO_TRACKS_UPDATED, () => {
+                        if (hls.audioTracks && hls.audioTracks.length > 0) {
+                            reportHlsAudioTracks(hls.audioTracks, hls.audioTrack);
+                        }
                     });
                 } else {
                     video.src = url;
+                    video.load();
                     video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
                 }
             });
@@ -3685,24 +3780,32 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             video.src = url;
             video.load();
             video.addEventListener('loadedmetadata', applyStartAndPlay, { once: true });
+            video.addEventListener('canplay', () => {
+                if (!seekApplied && startAt > 1.5) applyStartAndPlay();
+            }, { once: true });
         }
     }
 
     return {
-        attach(elId, url, isHls, seekSec) {
+        attach(elId, url, isHls, seekSec, defaultSubIdx) {
             const v = document.getElementById(elId || 'sp-cinema-video');
             if (!v) return;
-            attachSource(v, String(url || ''), !!isHls, seekSec || 0);
+            attachSource(v, String(url || ''), !!isHls, seekSec || 0, true, (typeof defaultSubIdx === 'number') ? defaultSubIdx : -1);
         },
-        switchSource(url, isHls) {
+        switchSource(url, isHls, defaultSubIdx) {
             const v = activeVideo || document.getElementById('sp-cinema-video');
             if (!v) return;
             const curPos = isFinite(v.currentTime) ? v.currentTime : 0;
-            attachSource(v, String(url || ''), !!isHls, curPos);
+            const shouldPlay = !v.paused;
+            attachSource(v, String(url || ''), !!isHls, curPos, shouldPlay, (typeof defaultSubIdx === 'number') ? defaultSubIdx : -1);
         },
         setHlsLevel(idx) {
             if (hlsInst) {
-                try { hlsInst.currentLevel = Number(idx); } catch (_) {}
+                const target = Number(idx);
+                try {
+                    hlsInst.currentLevel = target;
+                    hlsInst.nextLevel = target;
+                } catch (_) {}
             }
         },
         setAudioTrack(idx) {
@@ -3712,11 +3815,7 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
         },
         setSubtitleTrack(idx) {
             const v = activeVideo || document.getElementById('sp-cinema-video');
-            if (!v || !v.textTracks) return;
-            const target = Number(idx);
-            for (let i = 0; i < v.textTracks.length; i++) {
-                try { v.textTracks[i].mode = (i === target) ? 'showing' : 'disabled'; } catch (_) {}
-            }
+            applySubtitleSelection(v, idx);
         },
         detach() {
             if (activeVideo) {
@@ -4115,6 +4214,7 @@ if (!window.__spEscFsBound) {
     let modal_provider = *state.active_provider.read();
 
     let cur_page = state.current_page();
+    let is_cinema = cur_page == Page::Cinema;
     let cur_theme = state.ui_theme.read().clone();
     let bg_clip_on = *state.bg_clip_ui_enabled.read();
     let ui_trans = (*state.ui_transparency_pct.read()).min(85);
@@ -4126,7 +4226,7 @@ if (!window.__spEscFsBound) {
         .as_ref()
         .and_then(|c| c.stream_url.clone());
 
-    let glass_active = bg_clip_on && ui_trans > 0;
+    let glass_active = bg_clip_on && ui_trans > 0 && !is_cinema;
     let surface_alpha: f32 = if glass_active {
         ((100 - ui_trans) as f32 / 100.0).clamp(0.15, 1.0)
     } else {
@@ -4137,12 +4237,16 @@ if (!window.__spEscFsBound) {
     } else {
         0.0
     };
-    let shell_class = match (glass_active, is_lyrics_fs) {
-        (true, true) => "shell glass-ui lyrics-fs",
-        (true, false) => "shell glass-ui",
-        (false, true) => "shell lyrics-fs",
-        (false, false) => "shell",
-    };
+    let mut shell_class = String::from("shell");
+    if glass_active {
+        shell_class.push_str(" glass-ui");
+    }
+    if is_lyrics_fs {
+        shell_class.push_str(" lyrics-fs");
+    }
+    if is_cinema {
+        shell_class.push_str(" cinema-mode");
+    }
 
     rsx! {
         document::Meta {
@@ -4202,7 +4306,9 @@ if (!window.__spEscFsBound) {
                     }
                 }
 
-                RightPanel {}
+                if !is_cinema {
+                    RightPanel {}
+                }
             }
 
             // ВСПЛЫВАЮЩИЙ ТОСТ (без зелёных отладочных баннеров над контентом!)
@@ -4214,7 +4320,10 @@ if (!window.__spEscFsBound) {
             }
 
             // 3. НИЖНЯЯ ПАНЕЛЬ ПЛЕЕРА (80px, десктоп) + МОБИЛЬНЫЙ ХРОМ (< 900px)
-            PlayerBar {}
+            // Во вкладке «Кино» нижний музыкальный плеер полностью скрывается, отдавая всю высоту контенту.
+            if !is_cinema {
+                PlayerBar {}
+            }
             MobileChrome {}
 
             // КОНТЕКСТНОЕ МЕНЮ ТРЕКА (... и ПКМ)

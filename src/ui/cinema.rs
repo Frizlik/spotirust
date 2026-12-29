@@ -19,8 +19,8 @@ struct ActiveCinemaPlayback {
     episode: Option<u32>,
     episode_title: String,
     stream: ResolvedCinemaStream,
+    active_translation_idx: usize,
     active_variant_idx: usize,
-    active_audio_idx: usize,
     active_subtitle_idx: Option<usize>,
     resume_sec: f64,
 }
@@ -67,6 +67,9 @@ pub fn CinemaView() -> Element {
     let mut resolve_error = use_signal(String::new);
     let mut hls_levels_json = use_signal(String::new);
     let mut hls_active_level = use_signal(|| -1i32);
+    let mut hls_active_info = use_signal(String::new);
+    let mut hls_audio_json = use_signal(String::new);
+    let mut hls_active_audio = use_signal(|| 0i32);
 
     let tmdb_key = state.tmdb_api_key.read().clone();
     let provider_url = state.cinema_provider_url.read().clone();
@@ -111,11 +114,14 @@ pub fn CinemaView() -> Element {
         selected_detail.set(Some(CinemaDetail {
             item: item.clone(),
             imdb_id: item.imdb_id.clone(),
+            kp_id: None,
             runtime_min: 0,
             tagline: String::new(),
             seasons: Vec::new(),
             initial_episodes: Vec::new(),
             trailer_youtube_key: None,
+            ru_trailer_youtube_key: None,
+            en_trailer_youtube_key: None,
         }));
         season_episodes.set(Vec::new());
         spawn(async move {
@@ -138,6 +144,9 @@ pub fn CinemaView() -> Element {
         let mut resolve_error = resolve_error;
         let mut hls_levels_json = hls_levels_json;
         let mut hls_active_level = hls_active_level;
+        let mut hls_active_info = hls_active_info;
+        let mut hls_audio_json = hls_audio_json;
+        let mut hls_active_audio = hls_active_audio;
         let mut active_playback = active_playback;
         // Интеграция с музыкальным плеером: ставим музыку на паузу (`userPaused = true`), не сбрасывая очередь!
         let _ = document::eval("window.__spDeck?.pause()");
@@ -155,19 +164,27 @@ pub fn CinemaView() -> Element {
         let req = CinemaResolveRequest {
             tmdb_id: detail.item.id,
             imdb_id: detail.imdb_id.clone().or_else(|| detail.item.imdb_id.clone()),
+            kp_id: detail.kp_id.clone(),
             title: detail.item.title.clone(),
             original_title: detail.item.original_title.clone(),
             year: detail.item.year.clone(),
             media_type: detail.item.media_type,
             season,
             episode,
-            trailer_youtube_key: detail.trailer_youtube_key.clone(),
+            ru_trailer_youtube_key: detail.ru_trailer_youtube_key.clone(),
+            en_trailer_youtube_key: detail
+                .en_trailer_youtube_key
+                .clone()
+                .or_else(|| detail.trailer_youtube_key.clone()),
         };
 
         resolving_stream.set(true);
         resolve_error.set(String::new());
         hls_levels_json.set(String::new());
         hls_active_level.set(-1);
+        hls_active_info.set(String::new());
+        hls_audio_json.set(String::new());
+        hls_active_audio.set(0);
 
         let item_for_pb = detail.item.clone();
         spawn(async move {
@@ -176,21 +193,24 @@ pub fn CinemaView() -> Element {
                     let url_js = serde_json::to_string(&stream.primary_url)
                         .unwrap_or_else(|_| "\"\"".to_string());
                     let is_hls_js = if stream.is_hls { "true" } else { "false" };
+                    let def_tr = stream.default_translation_idx;
+                    let def_sub = stream.default_subtitle_idx;
+                    let def_sub_js: i32 = def_sub.map(|i| i as i32).unwrap_or(-1);
                     let pb = ActiveCinemaPlayback {
                         item: item_for_pb,
                         season,
                         episode,
                         episode_title: ep_title,
                         stream,
+                        active_translation_idx: def_tr,
                         active_variant_idx: 0,
-                        active_audio_idx: 0,
-                        active_subtitle_idx: None,
+                        active_subtitle_idx: def_sub,
                         resume_sec: saved_pos,
                     };
                     active_playback.set(Some(pb));
                     resolving_stream.set(false);
                     let _ = document::eval(&format!(
-                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {url_js}, {is_hls_js}, {saved_pos:.2}); }}, 60);"
+                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {url_js}, {is_hls_js}, {saved_pos:.2}, {def_sub_js}); }}, 60);"
                     ));
                 }
                 Err(e) => {
@@ -236,7 +256,7 @@ pub fn CinemaView() -> Element {
     let cur_episodes = season_episodes.read().clone();
     let eps_loading = *episodes_loading.read();
 
-    // Разбираем доступные HLS уровни качества из JS-моста
+    // Разбираем доступные HLS уровни качества и встроенные HLS аудиодорожки из JS-моста
     let hls_levels: Vec<(i32, String)> = {
         let raw = hls_levels_json.read().clone();
         if raw.trim().is_empty() {
@@ -246,6 +266,33 @@ pub fn CinemaView() -> Element {
         }
     };
     let cur_hls_lvl = *hls_active_level.read();
+    let cur_hls_info = hls_active_info.read().clone();
+    let hls_audio_tracks: Vec<(i32, String, String)> = {
+        let raw = hls_audio_json.read().clone();
+        if raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("tracks")?
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    let a = t.as_array()?;
+                                    let idx = a.first()?.as_i64()? as i32;
+                                    let lbl = a.get(1)?.as_str()?.to_string();
+                                    let lang = a.get(2).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    Some((idx, lbl, lang))
+                                })
+                                .collect()
+                        })
+                })
+                .unwrap_or_default()
+        }
+    };
+    let cur_hls_audio = *hls_active_audio.read();
 
     rsx! {
         div { class: "center-scroll",
@@ -288,6 +335,26 @@ pub fn CinemaView() -> Element {
                     hls_levels_json.set(ev.value());
                 }
             }
+            input {
+                id: "sp-cinema-hls-active-info",
+                style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
+                oninput: move |ev| {
+                    hls_active_info.set(ev.value());
+                }
+            }
+            input {
+                id: "sp-cinema-hls-audio",
+                style: "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;",
+                oninput: move |ev| {
+                    let val = ev.value();
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val) {
+                        if let Some(a) = parsed.get("active").and_then(|x| x.as_i64()) {
+                            hls_active_audio.set(a as i32);
+                        }
+                    }
+                    hls_audio_json.set(val);
+                }
+            }
 
             // ПОЛНОЭКРАННЫЙ НАТИВНЫЙ ВИДЕОПЛЕЕР (Windows + iOS + Android)
             if let Some(pb) = pb_opt {
@@ -312,13 +379,23 @@ pub fn CinemaView() -> Element {
                         _ => pb.item.title.clone(),
                     };
                     let det_for_next = detail_opt.clone();
-                    let variants = pb.stream.variants.clone();
-                    let audio_tracks = pb.stream.audio_tracks.clone();
+                    let translations = pb.stream.translations.clone();
+                    let active_tr_idx = pb
+                        .active_translation_idx
+                        .min(translations.len().saturating_sub(1));
+                    let variants = translations
+                        .get(active_tr_idx)
+                        .map(|t| t.variants.clone())
+                        .unwrap_or_default();
                     let subtitles = pb.stream.subtitles.clone();
-                    let active_var = pb.active_variant_idx;
-                    let active_aud = pb.active_audio_idx;
+                    let active_var = pb.active_variant_idx.min(variants.len().saturating_sub(1));
                     let active_sub = pb.active_subtitle_idx;
                     let source_lbl = pb.stream.source_label.clone();
+                    let auto_lbl = if cur_hls_lvl == -1 && !cur_hls_info.is_empty() {
+                        format!("Авто ({cur_hls_info})")
+                    } else {
+                        "Авто".to_string()
+                    };
 
                     rsx! {
                         div { class: "cinema-player-overlay",
@@ -390,9 +467,11 @@ pub fn CinemaView() -> Element {
                                 }
                             }
 
-                            // Панель управления качеством (4K/1080p/720p/Авто), озвучкой и субтитрами (.vtt)
+                            // Панель управления качеством (4K/1080p/720p/480p/Авто), русской озвучкой и субтитрами (.vtt)
                             div { class: "cinema-player-controls-bar",
-                                // Качество видео (HLS levels ИЛИ варианты от провайдера)
+                                // Качество видео:
+                                // 1) для hls.js (.m3u8 на Desktop/Android) — живые hls.levels (`hls.currentLevel = index`, `-1` Авто)
+                                // 2) для прямых потоков и iOS (нативный HLS / отдельные URL под каждое разрешение) — variants с сохранением video.currentTime
                                 if !hls_levels.is_empty() {
                                     div { class: "cinema-ctrl-group",
                                         span { class: "cinema-ctrl-label", "Качество:" }
@@ -402,7 +481,7 @@ pub fn CinemaView() -> Element {
                                                 hls_active_level.set(-1);
                                                 let _ = document::eval("window.__spCinemaPlayer?.setHlsLevel(-1)");
                                             },
-                                            "Авто"
+                                            "{auto_lbl}"
                                         }
                                         for (lvl_idx, lvl_lbl) in hls_levels.clone() {
                                             button {
@@ -428,18 +507,24 @@ pub fn CinemaView() -> Element {
                                                 let v_lbl = v.label.clone();
                                                 rsx! {
                                                     button {
-                                                        key: "cvar-{vi}",
+                                                        key: "cvar-{active_tr_idx}-{vi}",
                                                         class: if active_var == vi { "pill active" } else { "pill" },
                                                         onclick: move |_| {
                                                             let cur_opt = { active_playback.read().clone() };
+                                                            let sub_js: i32 = cur_opt
+                                                                .as_ref()
+                                                                .and_then(|p| p.active_subtitle_idx)
+                                                                .map(|i| i as i32)
+                                                                .unwrap_or(-1);
                                                             if let Some(mut cur_pb) = cur_opt {
                                                                 cur_pb.active_variant_idx = vi;
                                                                 active_playback.set(Some(cur_pb));
                                                             }
+                                                            hls_active_level.set(-1);
                                                             let u_js = serde_json::to_string(&v_url).unwrap_or_else(|_| "\"\"".into());
                                                             let h_js = if v_hls { "true" } else { "false" };
                                                             let _ = document::eval(&format!(
-                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js})"
+                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
                                                             ));
                                                         },
                                                         "{v_lbl}"
@@ -450,40 +535,84 @@ pub fn CinemaView() -> Element {
                                     }
                                 }
 
-                                // Озвучка / аудиодорожка
-                                if !audio_tracks.is_empty() {
+                                // Озвучка (приоритет русскоязычных студий/дубляжа + переключение с сохранением video.currentTime)
+                                if translations.len() > 1 || (translations.len() == 1 && hls_audio_tracks.is_empty()) {
                                     div { class: "cinema-ctrl-group",
                                         span { class: "cinema-ctrl-label", "Озвучка:" }
-                                        for (ai, aud) in audio_tracks.iter().enumerate() {
+                                        for (ti, tr_item) in translations.iter().enumerate() {
                                             {
-                                                let a_url = aud.url.clone();
-                                                let a_hls = aud.is_hls;
-                                                let a_lbl = aud.label.clone();
+                                                let tr_lbl = tr_item.label.clone();
+                                                let tr_is_ru = tr_item.is_russian;
+                                                let tr_vars = tr_item.variants.clone();
+                                                let subs_snap = subtitles.clone();
                                                 rsx! {
                                                     button {
-                                                        key: "caud-{ai}",
-                                                        class: if active_aud == ai { "pill active" } else { "pill" },
+                                                        key: "ctrans-{ti}",
+                                                        class: if active_tr_idx == ti { "pill active" } else { "pill" },
                                                         onclick: move |_| {
                                                             let cur_opt = { active_playback.read().clone() };
+                                                            // Пытаемся сохранить выбранное ранее разрешение при смене озвучки
+                                                            let prev_height = cur_opt
+                                                                .as_ref()
+                                                                .and_then(|p| {
+                                                                    p.stream
+                                                                        .translations
+                                                                        .get(p.active_translation_idx)
+                                                                        .and_then(|t| t.variants.get(p.active_variant_idx))
+                                                                })
+                                                                .map(|v| v.height)
+                                                                .unwrap_or(0);
+                                                            let new_v_idx = if prev_height > 0 {
+                                                                tr_vars
+                                                                    .iter()
+                                                                    .position(|v| v.height == prev_height)
+                                                                    .unwrap_or(0)
+                                                            } else {
+                                                                0
+                                                            };
+                                                            let Some(target_v) = tr_vars.get(new_v_idx) else {
+                                                                return;
+                                                            };
+                                                            // Если пользователь переключился на оригинал, автоматически включаем русские субтитры (если есть)
+                                                            let next_sub = if !tr_is_ru {
+                                                                subs_snap.iter().position(|s| s.is_russian)
+                                                            } else {
+                                                                cur_opt.as_ref().and_then(|p| p.active_subtitle_idx)
+                                                            };
                                                             if let Some(mut cur_pb) = cur_opt {
-                                                                cur_pb.active_audio_idx = ai;
+                                                                cur_pb.active_translation_idx = ti;
+                                                                cur_pb.active_variant_idx = new_v_idx;
+                                                                cur_pb.active_subtitle_idx = next_sub;
                                                                 active_playback.set(Some(cur_pb));
                                                             }
-                                                            if !a_url.is_empty() {
-                                                                let u_js = serde_json::to_string(&a_url).unwrap_or_else(|_| "\"\"".into());
-                                                                let h_js = if a_hls { "true" } else { "false" };
-                                                                let _ = document::eval(&format!(
-                                                                    "window.__spCinemaPlayer?.switchSource({u_js}, {h_js})"
-                                                                ));
-                                                            } else {
-                                                                let _ = document::eval(&format!(
-                                                                    "window.__spCinemaPlayer?.setAudioTrack({ai})"
-                                                                ));
-                                                            }
+                                                            hls_active_level.set(-1);
+                                                            let sub_js: i32 = next_sub.map(|i| i as i32).unwrap_or(-1);
+                                                            let u_js = serde_json::to_string(&target_v.url).unwrap_or_else(|_| "\"\"".into());
+                                                            let h_js = if target_v.is_hls { "true" } else { "false" };
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
+                                                            ));
                                                         },
-                                                        "{a_lbl}"
+                                                        "{tr_lbl}"
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+                                } else if !hls_audio_tracks.is_empty() {
+                                    div { class: "cinema-ctrl-group",
+                                        span { class: "cinema-ctrl-label", "Озвучка (HLS):" }
+                                        for (a_idx, a_lbl, _a_lang) in hls_audio_tracks.clone() {
+                                            button {
+                                                key: "chlsaud-{a_idx}",
+                                                class: if cur_hls_audio == a_idx { "pill active" } else { "pill" },
+                                                onclick: move |_| {
+                                                    hls_active_audio.set(a_idx);
+                                                    let _ = document::eval(&format!(
+                                                        "window.__spCinemaPlayer?.setAudioTrack({a_idx})"
+                                                    ));
+                                                },
+                                                "{a_lbl}"
                                             }
                                         }
                                     }
@@ -696,20 +825,23 @@ pub fn CinemaView() -> Element {
                                                                 Ok(stream) => {
                                                                     let u_js = serde_json::to_string(&stream.primary_url).unwrap_or_else(|_| "\"\"".into());
                                                                     let h_js = if stream.is_hls { "true" } else { "false" };
+                                                                    let def_tr = stream.default_translation_idx;
+                                                                    let def_sub = stream.default_subtitle_idx;
+                                                                    let def_sub_js: i32 = def_sub.map(|i| i as i32).unwrap_or(-1);
                                                                     active_playback.set(Some(ActiveCinemaPlayback {
                                                                         item: item_d,
                                                                         season: None,
                                                                         episode: None,
                                                                         episode_title: String::new(),
                                                                         stream,
+                                                                        active_translation_idx: def_tr,
                                                                         active_variant_idx: 0,
-                                                                        active_audio_idx: 0,
-                                                                        active_subtitle_idx: None,
+                                                                        active_subtitle_idx: def_sub,
                                                                         resume_sec: 0.0,
                                                                     }));
                                                                     resolving_stream.set(false);
                                                                     let _ = document::eval(&format!(
-                                                                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0); }}, 60);"
+                                                                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {def_sub_js}); }}, 60);"
                                                                     ));
                                                                 }
                                                                 Err(e) => {
