@@ -942,6 +942,32 @@ impl AppState {
             let prev = if idx > 0 { q.get(idx - 1).cloned() } else { None };
             (prev, q.get(idx + 1).cloned(), q.get(idx + 2).cloned())
         };
+        // Заранее передаём в нативный слой iOS метаданные + обложку следующего и предыдущего трека,
+        // чтобы в момент нажатия Next/Prev на экране блокировки MPNowPlayingInfoCenter обновился за 0 мс!
+        if let Some(ref nt) = next_tr {
+            media_controls::set_upcoming_metadata(
+                true,
+                &nt.title,
+                &nt.artist,
+                &nt.album_name,
+                &nt.cover_url,
+                nt.duration_ms / 1000,
+            );
+        } else {
+            media_controls::set_upcoming_metadata(true, "", "", "", "", 0);
+        }
+        if let Some(ref pt) = prev_tr {
+            media_controls::set_upcoming_metadata(
+                false,
+                &pt.title,
+                &pt.artist,
+                &pt.album_name,
+                &pt.cover_url,
+                pt.duration_ms / 1000,
+            );
+        } else {
+            media_controls::set_upcoming_metadata(false, "", "", "", "", 0);
+        }
         let play_gen = self.play_gen;
         let mut next_badge_sig = self.next_preloaded_badge;
         let mut preloaded_id_sig = self.preloaded_next_track_id;

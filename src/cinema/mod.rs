@@ -49,25 +49,59 @@ pub struct CinemaItem {
     #[serde(default)]
     pub year: String,
     #[serde(default)]
+    pub release_date: String,
+    #[serde(default)]
     pub rating: f64,
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
     pub imdb_id: Option<String>,
-    /// Источник метаданных (`"tmdb"`, `"cinemeta"`, `"tvmaze"`, `"itunes"`).
+    /// Источник метаданных (`"tmdb"`, `"cinemeta"`, `"tvmaze"`).
     #[serde(default = "default_source_tmdb")]
     pub catalog_source: String,
-    #[serde(default)]
-    pub trailer_youtube_key: Option<String>,
 }
 
 fn default_source_tmdb() -> String {
     "tmdb".to_string()
 }
 
+fn is_iso_ymd(s: &str) -> bool {
+    if s.len() < 10 {
+        return false;
+    }
+    let b = s.as_bytes();
+    b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
 impl CinemaItem {
     pub fn progress_key(&self) -> String {
         format!("{}:{}", self.media_type.as_str(), self.id)
+    }
+
+    /// Возвращает `true` для ещё не вышедших фильмов и сериалов (по дате релиза `YYYY-MM-DD`,
+    /// будущему году или статусу `TBA`/`TBD`), чтобы скрывать их в подборках каталога по умолчанию.
+    #[allow(dead_code)]
+    pub fn is_unreleased(&self) -> bool {
+        self.is_unreleased_on(&today_ymd_utc())
+    }
+
+    pub fn is_unreleased_on(&self, today_ymd: &str) -> bool {
+        let rd = self.release_date.trim();
+        if is_iso_ymd(rd) {
+            return &rd[..10] > today_ymd;
+        }
+        let y = self.year.trim();
+        if y.eq_ignore_ascii_case("tba") || y.eq_ignore_ascii_case("tbd") {
+            return true;
+        }
+        if y.len() == 4 && y.bytes().all(|c| c.is_ascii_digit()) && today_ymd.len() >= 4 {
+            return y > &today_ymd[..4];
+        }
+        false
     }
 }
 
@@ -135,17 +169,8 @@ impl CinemaEpisode {
             return true;
         }
         let ad = self.air_date.trim();
-        if ad.len() >= 10 {
-            let prefix = &ad[..10];
-            let b = prefix.as_bytes();
-            let valid_iso = b[0..4].iter().all(|c| c.is_ascii_digit())
-                && b[4] == b'-'
-                && b[5..7].iter().all(|c| c.is_ascii_digit())
-                && b[7] == b'-'
-                && b[8..10].iter().all(|c| c.is_ascii_digit());
-            if valid_iso && prefix > today_ymd {
-                return true;
-            }
+        if is_iso_ymd(ad) && &ad[..10] > today_ymd {
+            return true;
         }
         false
     }
@@ -180,12 +205,6 @@ pub struct CinemaDetail {
     pub seasons: Vec<CinemaSeason>,
     #[serde(default)]
     pub initial_episodes: Vec<CinemaEpisode>,
-    #[serde(default)]
-    pub trailer_youtube_key: Option<String>,
-    #[serde(default)]
-    pub ru_trailer_youtube_key: Option<String>,
-    #[serde(default)]
-    pub en_trailer_youtube_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -234,6 +253,7 @@ impl CinemaWatchProgress {
             poster_url: self.poster_url.clone(),
             backdrop_url: self.backdrop_url.clone(),
             year: self.year.clone(),
+            release_date: String::new(),
             rating: 0.0,
             genres: Vec::new(),
             imdb_id: None,
@@ -242,7 +262,6 @@ impl CinemaWatchProgress {
             } else {
                 self.catalog_source.clone()
             },
-            trailer_youtube_key: None,
         }
     }
 }
@@ -411,5 +430,30 @@ mod tests {
         assert_eq!(today.len(), 10);
         assert_eq!(&today[4..5], "-");
         assert_eq!(&today[7..8], "-");
+    }
+
+    #[test]
+    fn filters_unreleased_catalog_items_by_release_date_and_year() {
+        let mk = |year: &str, release_date: &str| CinemaItem {
+            id: 1,
+            media_type: CinemaMediaType::Movie,
+            title: "Test".to_string(),
+            original_title: "Test".to_string(),
+            overview: String::new(),
+            poster_url: String::new(),
+            backdrop_url: String::new(),
+            year: year.to_string(),
+            release_date: release_date.to_string(),
+            rating: 0.0,
+            genres: Vec::new(),
+            imdb_id: None,
+            catalog_source: "cinemeta".to_string(),
+        };
+        assert!(!mk("2025", "2025-11-20").is_unreleased_on("2026-06-01"));
+        assert!(!mk("2026", "2026-06-01").is_unreleased_on("2026-06-01"));
+        assert!(mk("2026", "2026-06-02").is_unreleased_on("2026-06-01"));
+        assert!(mk("2027", "").is_unreleased_on("2026-06-01"));
+        assert!(mk("TBA", "").is_unreleased_on("2026-06-01"));
+        assert!(!mk("2024", "").is_unreleased_on("2026-06-01"));
     }
 }

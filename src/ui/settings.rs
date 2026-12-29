@@ -538,7 +538,7 @@ pub fn SettingsView() -> Element {
                 // 3.8. Настройки вкладки «Кино» (TMDB API + свой провайдер потоков)
                 div { class: "settings-card",
                     div { style: "font-size:16px;font-weight:800;margin-bottom:4px;", "Вкладка «Кино» (TMDB и видеопотоки)" }
-                    div { class: "settings-desc", "Введи бесплатный TMDB API Key (themoviedb.org/settings/api) для полного каталога Netflix по региону RU/US. Опционально можно указать URL собственного JSON-провайдера прямых .m3u8/.mp4 потоков." }
+                    div { class: "settings-desc", "Укажи URL своих JSON-провайдеров или iframe-шаблонов (плейсхолдеры: {{imdb_id}}, {{tmdb_id}}, {{kp_id}}, {{season}}, {{episode}}, {{type}}, {{title}}, {{year}}) через «;» или перенос строки — они опрашиваются параллельно. Опционально можно указать TMDB API Key (themoviedb.org/settings/api) для фильтрации по региону RU/US." }
                     div { style: "display:flex;flex-direction:column;gap:8px;margin-top:6px;",
                         input {
                             class: "modal-input",
@@ -546,9 +546,10 @@ pub fn SettingsView() -> Element {
                             value: "{tmdb_key_input}",
                             oninput: move |e| tmdb_key_input.set(e.value()),
                         }
-                        input {
+                        textarea {
                             class: "modal-input",
-                            placeholder: "URL своего JSON-провайдера потоков (опционально, например https://.../resolve)",
+                            rows: "2",
+                            placeholder: "URL провайдеров потоков или iframe-шаблонов через «;» или новую строку",
                             value: "{cinema_prov_input}",
                             oninput: move |e| cinema_prov_input.set(e.value()),
                         }

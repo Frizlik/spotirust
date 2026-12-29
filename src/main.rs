@@ -479,9 +479,8 @@ window.__spDeck = window.__spDeck || (function() {
             const kaSrc = getSilentKeepAliveWav();
             if (curSrc !== kaSrc) {
                 el.src = kaSrc;
-                el.load();
             }
-            if (el.paused || el.ended) {
+            if (el.paused || el.ended || curSrc !== kaSrc) {
                 const pr = el.play();
                 if (pr && typeof pr.then === 'function') {
                     pr.then(() => { deckUnlocked[activeDeck] = true; }).catch(() => {});
@@ -1218,13 +1217,13 @@ window.__spDeck = window.__spDeck || (function() {
         bind('pause', () => window.__spDeck?.pause());
         bind('previoustrack', () => {
             postIosBridge({ type: 'beginBgTask' });
-            window.__spDeck?.prepareSwitch?.(true);
+            window.__spDeck?.prepareSwitch?.('prev');
             const b = document.getElementById('sp-ms-prev');
             if (b) b.click();
         });
         bind('nexttrack', () => {
             postIosBridge({ type: 'beginBgTask' });
-            window.__spDeck?.prepareSwitch?.(true);
+            window.__spDeck?.prepareSwitch?.('next');
             const b = document.getElementById('sp-ms-next');
             if (b) b.click();
         });
@@ -1928,8 +1927,11 @@ window.__spDeck = window.__spDeck || (function() {
             deckFallbacks[activeDeck] = Array.isArray(nextSrcObj.fallbackUrls) ? nextSrcObj.fallbackUrls.slice() : [];
             stopIosKeepAlive(cur);
             cur.muted = false;
-            cur.src = nextSrcObj.streamUrl;
-            cur.load();
+            if (cur.getAttribute('src') === nextSrcObj.streamUrl) {
+                try { cur.currentTime = 0; } catch (_) {}
+            } else {
+                cur.src = nextSrcObj.streamUrl;
+            }
             applyRateToElement(cur);
             lastActiveLyricIdx = -1;
             listenAccumSec = 0;
@@ -2570,16 +2572,15 @@ window.__spDeck = window.__spDeck || (function() {
             try {
                 if (IS_IOS) {
                     // На iOS НИКОГДА не вызываем d0.pause() и не очищаем d0.src при переключении трека!
-                    // Если скип идёт с экрана блокировки / в фоне / при кэш-миссе или дека ещё не успела разбуфериться —
-                    // сразу включаем тихий зацикленный keep-alive WAV (loop=true, muted=false), удерживающий AVAudioSession!
-                    const needKeepAlive = !!fromLockScreen
-                        || document.hidden
-                        || cur.paused
-                        || cur.ended
-                        || cur.readyState < 2
-                        || (!nextAudioReady && !prevAudioReady);
+                    // Если запрошенный трек уже в кэше (next/prev) и d0 сейчас активно играет — не делаем лишний
+                    // сброс src на keep-alive, чтобы swapPreloadedNow мгновенно подставил готовый URL без паузы.
+                    // При кэш-миссе или остановленной деке сразу включаем зацикленный 1.8с тихий WAV (muted=false)!
+                    const dirCached = (fromLockScreen === 'next' && nextAudioReady)
+                        || (fromLockScreen === 'prev' && prevAudioReady);
+                    const curFlowing = !cur.paused && !cur.ended && cur.readyState >= 2;
+                    const needKeepAlive = !curFlowing || !dirCached;
                     if (needKeepAlive) {
-                        startIosKeepAlive(cur, fromLockScreen ? 'lock_skip' : 'prepareSwitch');
+                        startIosKeepAlive(cur, typeof fromLockScreen === 'string' ? ('lock_' + fromLockScreen) : (fromLockScreen ? 'lock_skip' : 'prepareSwitch'));
                     } else {
                         cur.muted = true;
                         deckUnlocked[activeDeck] = true;
@@ -2882,8 +2883,12 @@ window.__spDeck = window.__spDeck || (function() {
             // Выключаем loop тихого keep-alive прямо перед подстановкой реального URL (БЕЗ паузы и БЕЗ сброса src!)
             stopIosKeepAlive(cur);
             cur.muted = false;
-            cur.src = sourced.streamUrl;
-            cur.load();
+            if (cur.getAttribute('src') === sourced.streamUrl) {
+                try { cur.currentTime = 0; } catch (_) {}
+            } else {
+                cur.src = sourced.streamUrl;
+                if (!IS_IOS) cur.load();
+            }
             if (seekAfter > 0) {
                 const onMeta = () => {
                     try {

@@ -36,6 +36,20 @@ pub fn set_metadata(
     imp::set_metadata(title, artist, album, cover_url, duration_sec);
 }
 
+/// Pre-caches next (`is_next = true`) or previous (`is_next = false`) track metadata & cover art
+/// in the native iOS layer so Lock Screen `nextTrackCommand` / `previousTrackCommand` updates
+/// `MPNowPlayingInfoCenter` immediately at t=0ms without waiting for async resolve.
+pub fn set_upcoming_metadata(
+    is_next: bool,
+    title: &str,
+    artist: &str,
+    album: &str,
+    cover_url: &str,
+    duration_sec: u64,
+) {
+    imp::set_upcoming_metadata(is_next, title, artist, album, cover_url, duration_sec);
+}
+
 /// Updates the OS media playback state and timeline position (in seconds).
 pub fn set_playback(is_playing: bool, position_sec: f64) {
     imp::set_playback(is_playing, position_sec);
@@ -153,6 +167,16 @@ mod imp {
             cover_url: cover_url.to_string(),
             duration_sec,
         });
+    }
+
+    pub fn set_upcoming_metadata(
+        _is_next: bool,
+        _title: &str,
+        _artist: &str,
+        _album: &str,
+        _cover_url: &str,
+        _duration_sec: u64,
+    ) {
     }
 
     pub fn set_playback(is_playing: bool, position_sec: f64) {
@@ -438,6 +462,14 @@ mod imp {
             cover_url_utf8: *const c_char,
             duration_sec: f64,
         );
+        fn spotirust_ios_media_set_upcoming_metadata(
+            is_next: c_int,
+            title_utf8: *const c_char,
+            artist_utf8: *const c_char,
+            album_utf8: *const c_char,
+            cover_url_utf8: *const c_char,
+            duration_sec: f64,
+        );
         fn spotirust_ios_media_set_playback(is_playing: c_int, position_sec: f64);
         fn spotirust_ios_media_set_playback_ex(
             is_playing: c_int,
@@ -511,6 +543,38 @@ mod imp {
         };
         unsafe {
             spotirust_ios_media_set_metadata(
+                c_title.as_ptr(),
+                c_artist.as_ptr(),
+                c_album.as_ptr(),
+                c_cover.as_ptr(),
+                duration_sec as f64,
+            );
+        }
+    }
+
+    pub fn set_upcoming_metadata(
+        is_next: bool,
+        title: &str,
+        artist: &str,
+        album: &str,
+        cover_url: &str,
+        duration_sec: u64,
+    ) {
+        let Ok(c_title) = CString::new(title) else {
+            return;
+        };
+        let Ok(c_artist) = CString::new(artist) else {
+            return;
+        };
+        let Ok(c_album) = CString::new(album) else {
+            return;
+        };
+        let Ok(c_cover) = CString::new(cover_url) else {
+            return;
+        };
+        unsafe {
+            spotirust_ios_media_set_upcoming_metadata(
+                if is_next { 1 } else { 0 },
                 c_title.as_ptr(),
                 c_artist.as_ptr(),
                 c_album.as_ptr(),
@@ -707,6 +771,16 @@ mod imp {
         s.seq = s.seq.wrapping_add(1);
     }
 
+    pub fn set_upcoming_metadata(
+        _is_next: bool,
+        _title: &str,
+        _artist: &str,
+        _album: &str,
+        _cover_url: &str,
+        _duration_sec: u64,
+    ) {
+    }
+
     pub fn set_playback(is_playing: bool, position_sec: f64) {
         init();
         let mut s = match state_lock().lock() {
@@ -763,6 +837,16 @@ mod imp {
     }
 
     pub fn set_metadata(
+        _title: &str,
+        _artist: &str,
+        _album: &str,
+        _cover_url: &str,
+        _duration_sec: u64,
+    ) {
+    }
+
+    pub fn set_upcoming_metadata(
+        _is_next: bool,
         _title: &str,
         _artist: &str,
         _album: &str,

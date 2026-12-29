@@ -65,6 +65,7 @@ pub fn CinemaView() -> Element {
     let mut custom_stream_open = use_signal(|| false);
     let mut custom_stream_url = use_signal(String::new);
     let mut custom_stream_referer = use_signal(String::new);
+    let mut modal_provider_urls = use_signal(move || state.cinema_provider_url.read().clone());
     let mut failed_ep_stills = use_signal(HashSet::<String>::new);
 
     let mut active_playback = use_signal(|| Option::<ActiveCinemaPlayback>::None);
@@ -125,9 +126,6 @@ pub fn CinemaView() -> Element {
             tagline: String::new(),
             seasons: Vec::new(),
             initial_episodes: Vec::new(),
-            trailer_youtube_key: None,
-            ru_trailer_youtube_key: None,
-            en_trailer_youtube_key: None,
         }));
         season_episodes.set(Vec::new());
         spawn(async move {
@@ -177,11 +175,6 @@ pub fn CinemaView() -> Element {
             media_type: detail.item.media_type,
             season,
             episode,
-            ru_trailer_youtube_key: detail.ru_trailer_youtube_key.clone(),
-            en_trailer_youtube_key: detail
-                .en_trailer_youtube_key
-                .clone()
-                .or_else(|| detail.trailer_youtube_key.clone()),
         };
 
         resolving_stream.set(true);
@@ -321,7 +314,7 @@ pub fn CinemaView() -> Element {
                     let pos = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                     let dur = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                     if let Some(pb) = active_playback.read().clone() {
-                        if !pb.stream.is_trailer && pos >= 3.0 {
+                        if pos >= 3.0 {
                             cinema::save_watch_progress_entry(CinemaWatchProgress {
                                 key: pb.item.progress_key(),
                                 tmdb_id: pb.item.id,
@@ -991,6 +984,7 @@ pub fn CinemaView() -> Element {
                                                 class: "pill",
                                                 style: "padding:10px 16px;display:inline-flex;align-items:center;gap:6px;",
                                                 onclick: move |_| {
+                                                    modal_provider_urls.set(state.cinema_provider_url.read().clone());
                                                     custom_stream_open.set(true);
                                                 },
                                                 SettingsIcon { size: 15 }
@@ -1014,7 +1008,35 @@ pub fn CinemaView() -> Element {
                                                         }
                                                     }
                                                     div { style: "font-size:12.5px;color:var(--text-subdued);line-height:1.45;",
-                                                        "Укажи прямую ссылку .m3u8 / .mp4 для проксирования через 127.0.0.1/stream или настрой свой провайдер / TMDB Key в Настройках."
+                                                        "Укажи один или несколько URL провайдеров (JSON API или iframe-шаблон с {{imdb_id}}, {{tmdb_id}}, {{kp_id}}, {{season}}, {{episode}}) через «;» или перенос строки — они опрашиваются параллельно без YouTube и трейлеров."
+                                                    }
+                                                    textarea {
+                                                        class: "modal-input",
+                                                        rows: "2",
+                                                        placeholder: "https://provider.example/resolve ; https://embed.example/{{imdb_id}}?s={{season}}&e={{episode}}",
+                                                        value: "{modal_provider_urls}",
+                                                        oninput: move |e| modal_provider_urls.set(e.value()),
+                                                    }
+                                                    div { style: "display:flex;gap:8px;justify-content:flex-end;",
+                                                        button {
+                                                            class: "green-pill-btn",
+                                                            onclick: move |_| {
+                                                                let provs = modal_provider_urls.read().clone();
+                                                                state.set_cinema_config(
+                                                                    state.tmdb_api_key.read().clone(),
+                                                                    provs,
+                                                                    state.cinema_region.read().clone(),
+                                                                );
+                                                                resolve_error.set(String::new());
+                                                                custom_stream_open.set(false);
+                                                                state.show_toast("Провайдеры «Кино» сохранены", false);
+                                                            },
+                                                            "Сохранить провайдеры"
+                                                        }
+                                                    }
+                                                    div { style: "height:1px;background:rgba(255,255,255,0.08);margin:4px 0;" }
+                                                    div { style: "font-size:12px;font-weight:700;color:var(--text-subdued);",
+                                                        "Или запустить прямую ссылку .m3u8 / .mp4 через локальный прокси 127.0.0.1:"
                                                     }
                                                     input {
                                                         class: "modal-input",
@@ -1037,7 +1059,7 @@ pub fn CinemaView() -> Element {
                                                                 state.navigate(Page::Settings);
                                                             },
                                                             SettingsIcon { size: 14 }
-                                                            span { "Настройки провайдера / TMDB" }
+                                                            span { "Все настройки «Кино»" }
                                                         }
                                                         button {
                                                             class: "green-pill-btn",
@@ -1095,8 +1117,17 @@ pub fn CinemaView() -> Element {
 
                                         if !res_err.is_empty() {
                                             div {
-                                                style: "margin-top:8px;font-size:12px;color:var(--text-negative);background:rgba(243,114,127,0.12);border:1px solid rgba(243,114,127,0.3);padding:8px 12px;border-radius:8px;",
-                                                "{res_err}"
+                                                style: "margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;color:var(--text-negative);background:rgba(243,114,127,0.12);border:1px solid rgba(243,114,127,0.3);padding:10px 12px;border-radius:10px;",
+                                                span { "{res_err}" }
+                                                button {
+                                                    class: "pill",
+                                                    style: "padding:6px 12px;font-size:12px;",
+                                                    onclick: move |_| {
+                                                        modal_provider_urls.set(state.cinema_provider_url.read().clone());
+                                                        custom_stream_open.set(true);
+                                                    },
+                                                    "Сменить источник"
+                                                }
                                             }
                                         }
                                     }

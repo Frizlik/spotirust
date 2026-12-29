@@ -280,6 +280,12 @@ static NSMutableArray<NSString *> *gMediaEventQueue = nil;
 static NSMutableDictionary<NSString *, id> *gNowPlayingInfo = nil;
 static NSString *gNowPlayingCoverURL = nil;
 static UIImage *gNowPlayingArtworkImage = nil;
+static NSMutableDictionary<NSString *, id> *gNextTrackInfo = nil;
+static NSString *gNextCoverURL = nil;
+static UIImage *gNextArtworkImage = nil;
+static NSMutableDictionary<NSString *, id> *gPrevTrackInfo = nil;
+static NSString *gPrevCoverURL = nil;
+static UIImage *gPrevArtworkImage = nil;
 static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
 static BOOL gAudioSessionActivatedOnce = NO;
@@ -390,6 +396,8 @@ static void spotirust_media_init_globals(void) {
         gMediaLock = [[NSLock alloc] init];
         gMediaEventQueue = [NSMutableArray array];
         gNowPlayingInfo = [NSMutableDictionary dictionary];
+        gNextTrackInfo = [NSMutableDictionary dictionary];
+        gPrevTrackInfo = [NSMutableDictionary dictionary];
         gRemoteCommandTokens = [NSMutableArray array];
     });
 }
@@ -432,20 +440,30 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.previousTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            // Держим AVAudioSession, MPNowPlayingInfoCenter (rate=1.0) и фоновую задачу SpotiRustBgResolve
-            // активными на всё время переключения, чтобы iOS не ронял экран блокировки в «Нет аудио»!
+            // Держим AVAudioSession, MPNowPlayingInfoCenter (rate=1.0 + предзагруженные метаданные нового трека)
+            // и фоновую задачу SpotiRustBgResolve активными, чтобы iOS не ронял экран блокировки в «Нет аудио»!
             spotirust_enqueue_media_event(@"prev");
             void (^onMain)(void) = ^{
                 gSkipResolveInFlight = YES;
                 gLastKnownPlaying = YES;
                 spotirust_ios_begin_bg_resolve_task_main();
                 spotirust_activate_playback_session(YES);
+                if (gPrevTrackInfo.count > 0 && [gPrevTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
+                    [gNowPlayingInfo addEntriesFromDictionary:gPrevTrackInfo];
+                    gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
+                    gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
+                    if (gPrevCoverURL.length > 8 && gPrevArtworkImage) {
+                        gNowPlayingCoverURL = [gPrevCoverURL copy];
+                        gNowPlayingArtworkImage = gPrevArtworkImage;
+                    }
+                    [gPrevTrackInfo removeAllObjects];
+                }
                 gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
                 spotirust_ios_apply_now_playing_main();
                 WKWebView *wv = gMainWebView;
                 if (wv) {
-                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.(true)" completionHandler:nil];
+                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.('prev')" completionHandler:nil];
                 }
             };
             if ([NSThread isMainThread]) {
@@ -466,12 +484,22 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
                 gLastKnownPlaying = YES;
                 spotirust_ios_begin_bg_resolve_task_main();
                 spotirust_activate_playback_session(YES);
+                if (gNextTrackInfo.count > 0 && [gNextTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
+                    [gNowPlayingInfo addEntriesFromDictionary:gNextTrackInfo];
+                    gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
+                    gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
+                    if (gNextCoverURL.length > 8 && gNextArtworkImage) {
+                        gNowPlayingCoverURL = [gNextCoverURL copy];
+                        gNowPlayingArtworkImage = gNextArtworkImage;
+                    }
+                    [gNextTrackInfo removeAllObjects];
+                }
                 gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
                 spotirust_ios_apply_now_playing_main();
                 WKWebView *wv = gMainWebView;
                 if (wv) {
-                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.(true)" completionHandler:nil];
+                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.('next')" completionHandler:nil];
                 }
             };
             if ([NSThread isMainThread]) {
@@ -579,6 +607,90 @@ void spotirust_ios_media_init(void) {
         spotirust_activate_playback_session(YES);
         [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
         spotirust_ios_enforce_remote_commands_main(YES);
+    });
+}
+
+void spotirust_ios_media_set_upcoming_metadata(
+    int is_next,
+    const char * _Nullable title_utf8,
+    const char * _Nullable artist_utf8,
+    const char * _Nullable album_utf8,
+    const char * _Nullable cover_url_utf8,
+    double duration_sec
+) {
+    spotirust_media_init_globals();
+    NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"";
+    NSString *artist = artist_utf8 ? [NSString stringWithUTF8String:artist_utf8] : @"";
+    NSString *album = album_utf8 ? [NSString stringWithUTF8String:album_utf8] : @"";
+    NSString *coverUrl = cover_url_utf8 ? [NSString stringWithUTF8String:cover_url_utf8] : @"";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSMutableDictionary<NSString *, id> *dict = is_next ? gNextTrackInfo : gPrevTrackInfo;
+        [dict removeAllObjects];
+        if (title.length == 0) {
+            if (is_next) {
+                gNextCoverURL = nil;
+                gNextArtworkImage = nil;
+            } else {
+                gPrevCoverURL = nil;
+                gPrevArtworkImage = nil;
+            }
+            return;
+        }
+        dict[MPMediaItemPropertyTitle] = title;
+        if (artist.length > 0) dict[MPMediaItemPropertyArtist] = artist;
+        if (album.length > 0) dict[MPMediaItemPropertyAlbumTitle] = album;
+        if (duration_sec > 0.0) dict[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
+        dict[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
+        dict[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
+        dict[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
+
+        NSString *existingCover = is_next ? gNextCoverURL : gPrevCoverURL;
+        UIImage *existingImg = is_next ? gNextArtworkImage : gPrevArtworkImage;
+        if (coverUrl.length > 8 && [coverUrl isEqualToString:existingCover] && existingImg) {
+            dict[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+                initWithBoundsSize:existingImg.size
+                    requestHandler:^UIImage * _Nonnull(CGSize size) {
+                        (void)size;
+                        return existingImg;
+                    }];
+            return;
+        }
+
+        if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"])) {
+            if (is_next) {
+                gNextCoverURL = [coverUrl copy];
+                gNextArtworkImage = nil;
+            } else {
+                gPrevCoverURL = [coverUrl copy];
+                gPrevArtworkImage = nil;
+            }
+            NSURL *u = [NSURL URLWithString:coverUrl];
+            if (u) {
+                [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                    (void)resp;
+                    if (err || data.length < 256) return;
+                    UIImage *img = [UIImage imageWithData:data];
+                    if (!img) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        NSString *curUrl = is_next ? gNextCoverURL : gPrevCoverURL;
+                        if (![curUrl isEqualToString:coverUrl]) return;
+                        if (is_next) {
+                            gNextArtworkImage = img;
+                        } else {
+                            gPrevArtworkImage = img;
+                        }
+                        NSMutableDictionary<NSString *, id> *targetDict = is_next ? gNextTrackInfo : gPrevTrackInfo;
+                        targetDict[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
+                            initWithBoundsSize:img.size
+                                requestHandler:^UIImage * _Nonnull(CGSize size) {
+                                    (void)size;
+                                    return img;
+                                }];
+                    });
+                }] resume];
+            }
+        }
     });
 }
 
@@ -737,6 +849,12 @@ void spotirust_ios_media_set_stopped(void) {
         [gNowPlayingInfo removeAllObjects];
         gNowPlayingCoverURL = nil;
         gNowPlayingArtworkImage = nil;
+        [gNextTrackInfo removeAllObjects];
+        [gPrevTrackInfo removeAllObjects];
+        gNextCoverURL = nil;
+        gNextArtworkImage = nil;
+        gPrevCoverURL = nil;
+        gPrevArtworkImage = nil;
         gNowPlayingUpdatedAt = 0.0;
         MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
         center.nowPlayingInfo = nil;

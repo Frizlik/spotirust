@@ -1,13 +1,14 @@
 //! Каталог фильмов и сериалов для вкладки «Кино»:
 //! - Работает **сразу из коробки без API-ключа** через открытый Cinemeta API (`v3-cinemeta.strem.io`:
-//!   полная база популярных фильмов, сериалов, новинок, глобальный поиск, постеры, бэкдропы,
-//!   рейтинги IMDB, YouTube-трейлеры, сезоны и серии) + фолбэк TVMaze.
+//!   полная база вышедших фильмов, сериалов, новинок, глобальный поиск, постеры, бэкдропы,
+//!   рейтинги IMDB, сезоны и серии) + фолбэк TVMaze.
 //! - Если пользователь опционально указал свой TMDB API Key в Настройках, автоматически
 //!   используется TMDB v3 API (`with_watch_providers=8`, регион `RU`/`US`, язык `ru-RU` с фолбэком `en-US`).
+//! - Невышедшие фильмы и сериалы (дата релиза в будущем / TBA) по умолчанию скрываются из подборок каталога.
 
 use crate::cinema::{
-    load_cached_catalog, now_unix_secs, save_cached_catalog, CinemaCatalog, CinemaDetail,
-    CinemaEpisode, CinemaItem, CinemaMediaType, CinemaSeason,
+    load_cached_catalog, now_unix_secs, save_cached_catalog, today_ymd_utc, CinemaCatalog,
+    CinemaDetail, CinemaEpisode, CinemaItem, CinemaMediaType, CinemaSeason,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -160,6 +161,11 @@ pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) ->
         .unwrap_or_default()
         .trim()
         .to_string();
+    let release_date: String = val
+        .get("released")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(10).collect())
+        .unwrap_or_default();
     let year = val
         .get("year")
         .and_then(|v| v.as_str().map(ToString::to_string).or_else(|| v.as_u64().map(|n| n.to_string())))
@@ -169,9 +175,11 @@ pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) ->
                 .map(|s| s.chars().take(4).collect())
         })
         .or_else(|| {
-            val.get("released")
-                .and_then(|v| v.as_str())
-                .map(|s| s.chars().take(4).collect())
+            if release_date.len() >= 4 {
+                Some(release_date.chars().take(4).collect())
+            } else {
+                None
+            }
         })
         .unwrap_or_default()
         .chars()
@@ -209,23 +217,6 @@ pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) ->
         })
         .unwrap_or_default();
 
-    let trailer_youtube_key = val
-        .get("trailers")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .find_map(|t| t.get("source").and_then(|s| s.as_str()).filter(|s| s.len() == 11))
-        })
-        .or_else(|| {
-            val.get("trailerStreams")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .find_map(|t| t.get("ytId").and_then(|s| s.as_str()).filter(|s| s.len() == 11))
-                })
-        })
-        .map(ToString::to_string);
-
     Some(CinemaItem {
         id,
         media_type,
@@ -235,11 +226,11 @@ pub(crate) fn parse_cinemeta_item(val: &Value, default_type: CinemaMediaType) ->
         poster_url,
         backdrop_url,
         year,
+        release_date,
         rating,
         genres,
         imdb_id: Some(imdb_raw.to_string()),
         catalog_source: "cinemeta".to_string(),
-        trailer_youtube_key,
     })
 }
 
@@ -255,11 +246,18 @@ async fn cinemeta_get_json(path: &str) -> Option<Value> {
     resp.json::<Value>().await.ok()
 }
 
-fn parse_cinemeta_list(val: Option<Value>, default_type: CinemaMediaType, limit: usize) -> Vec<CinemaItem> {
+fn parse_cinemeta_list(
+    val: Option<Value>,
+    default_type: CinemaMediaType,
+    limit: usize,
+    only_released: bool,
+) -> Vec<CinemaItem> {
+    let today = today_ymd_utc();
     val.and_then(|v| v.get("metas").and_then(|m| m.as_array()).cloned())
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| parse_cinemeta_item(m, default_type))
+                .filter(|item| !only_released || !item.is_unreleased_on(&today))
                 .take(limit)
                 .collect()
         })
@@ -338,7 +336,8 @@ pub(crate) fn parse_tmdb_item(val: &Value, default_type: Option<CinemaMediaType>
         .or_else(|| val.get("first_air_date"))
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let year = date_raw.chars().take(4).collect::<String>();
+    let release_date = date_raw.trim().chars().take(10).collect::<String>();
+    let year = release_date.chars().take(4).collect::<String>();
     let rating = val
         .get("vote_average")
         .and_then(|v| v.as_f64())
@@ -373,20 +372,26 @@ pub(crate) fn parse_tmdb_item(val: &Value, default_type: Option<CinemaMediaType>
         poster_url,
         backdrop_url,
         year,
+        release_date,
         rating,
         genres,
         imdb_id: None,
         catalog_source: "tmdb".to_string(),
-        trailer_youtube_key: None,
     })
 }
 
-fn parse_tmdb_list(val: &Value, default_type: Option<CinemaMediaType>) -> Vec<CinemaItem> {
+fn parse_tmdb_list(
+    val: &Value,
+    default_type: Option<CinemaMediaType>,
+    only_released: bool,
+) -> Vec<CinemaItem> {
+    let today = today_ymd_utc();
     val.get("results")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| parse_tmdb_item(item, default_type))
+                .filter(|item| !only_released || !item.is_unreleased_on(&today))
                 .take(24)
                 .collect()
         })
@@ -424,6 +429,7 @@ async fn fetch_tmdb_list_with_en_fallback(
     api_key: &str,
     endpoint_no_lang: &str,
     default_type: Option<CinemaMediaType>,
+    only_released: bool,
 ) -> Vec<CinemaItem> {
     let sep = if endpoint_no_lang.contains('?') { '&' } else { '?' };
     let ru_ep = format!("{endpoint_no_lang}{sep}language=ru-RU");
@@ -434,17 +440,17 @@ async fn fetch_tmdb_list_with_en_fallback(
     );
     let ru_list = ru_res
         .ok()
-        .map(|v| parse_tmdb_list(&v, default_type))
+        .map(|v| parse_tmdb_list(&v, default_type, only_released))
         .unwrap_or_default();
     let en_list = en_res
         .ok()
-        .map(|v| parse_tmdb_list(&v, default_type))
+        .map(|v| parse_tmdb_list(&v, default_type, only_released))
         .unwrap_or_default();
     merge_en_fallback(ru_list, en_list)
 }
 
-/// Загружает полный каталог фильмов и сериалов (популярное, новинки, тренды) с кэшем на диске:
-/// - При заданном TMDB API Key — TMDB v3 Netflix (`with_watch_providers=8`, `ru-RU` + `en-US`).
+/// Загружает полный каталог вышедших фильмов и сериалов (популярное, новинки, тренды) с кэшем на диске:
+/// - При заданном TMDB API Key — TMDB v3 Netflix (`with_watch_providers=8`, `ru-RU` + `en-US`, дата релиза <= сегодня).
 /// - Без ключа — сразу из коробки через открытый Cinemeta API (`v3-cinemeta.strem.io`) + фолбэк TVMaze.
 pub async fn fetch_netflix_catalog(
     api_key: &str,
@@ -459,7 +465,7 @@ pub async fn fetch_netflix_catalog(
     let has_key = !api_key.trim().is_empty();
     let cache_key = format!(
         "{}_{}",
-        if has_key { "tmdb" } else { "cinemeta_v2" },
+        if has_key { "tmdb_v2" } else { "cinemeta_v3" },
         norm_region.to_lowercase()
     );
     if !force_refresh {
@@ -470,46 +476,60 @@ pub async fn fetch_netflix_catalog(
 
     if has_key {
         let watch_reg = norm_region;
+        let today = today_ymd_utc();
         let movies_ep = format!(
-            "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&sort_by=popularity.desc&include_adult=false"
+            "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&primary_release_date.lte={today}&sort_by=popularity.desc&include_adult=false"
         );
         let tv_ep = format!(
-            "/discover/tv?with_watch_providers=8&watch_region={watch_reg}&sort_by=popularity.desc&include_adult=false"
+            "/discover/tv?with_watch_providers=8&watch_region={watch_reg}&first_air_date.lte={today}&sort_by=popularity.desc&include_adult=false"
         );
         let new_ep = format!(
-            "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&sort_by=primary_release_date.desc&vote_count.gte=20&include_adult=false"
+            "/discover/movie?with_watch_providers=8&watch_region={watch_reg}&primary_release_date.lte={today}&sort_by=primary_release_date.desc&vote_count.gte=20&include_adult=false"
         );
-        let trend_tv_ep =
-            "/discover/tv?with_watch_providers=8&watch_region=US&sort_by=vote_count.desc&include_adult=false";
+        let trend_tv_ep = format!(
+            "/discover/tv?with_watch_providers=8&watch_region=US&first_air_date.lte={today}&sort_by=vote_count.desc&include_adult=false"
+        );
 
         let (mut popular_movies, mut popular_tv, mut new_releases, trend_tv) = tokio::join!(
-            fetch_tmdb_list_with_en_fallback(api_key, &movies_ep, Some(CinemaMediaType::Movie)),
-            fetch_tmdb_list_with_en_fallback(api_key, &tv_ep, Some(CinemaMediaType::Tv)),
-            fetch_tmdb_list_with_en_fallback(api_key, &new_ep, Some(CinemaMediaType::Movie)),
-            fetch_tmdb_list_with_en_fallback(api_key, trend_tv_ep, Some(CinemaMediaType::Tv)),
+            fetch_tmdb_list_with_en_fallback(api_key, &movies_ep, Some(CinemaMediaType::Movie), true),
+            fetch_tmdb_list_with_en_fallback(api_key, &tv_ep, Some(CinemaMediaType::Tv), true),
+            fetch_tmdb_list_with_en_fallback(api_key, &new_ep, Some(CinemaMediaType::Movie), true),
+            fetch_tmdb_list_with_en_fallback(api_key, &trend_tv_ep, Some(CinemaMediaType::Tv), true),
         );
 
         if popular_movies.is_empty() && watch_reg != "US" {
+            let us_mv = format!(
+                "/discover/movie?with_watch_providers=8&watch_region=US&primary_release_date.lte={today}&sort_by=popularity.desc&include_adult=false"
+            );
             popular_movies = fetch_tmdb_list_with_en_fallback(
                 api_key,
-                "/discover/movie?with_watch_providers=8&watch_region=US&sort_by=popularity.desc&include_adult=false",
+                &us_mv,
                 Some(CinemaMediaType::Movie),
+                true,
             )
             .await;
         }
         if popular_tv.is_empty() && watch_reg != "US" {
+            let us_tv = format!(
+                "/discover/tv?with_watch_providers=8&watch_region=US&first_air_date.lte={today}&sort_by=popularity.desc&include_adult=false"
+            );
             popular_tv = fetch_tmdb_list_with_en_fallback(
                 api_key,
-                "/discover/tv?with_watch_providers=8&watch_region=US&sort_by=popularity.desc&include_adult=false",
+                &us_tv,
                 Some(CinemaMediaType::Tv),
+                true,
             )
             .await;
         }
         if new_releases.is_empty() {
+            let us_new = format!(
+                "/discover/movie?with_watch_providers=8&watch_region=US&primary_release_date.lte={today}&sort_by=primary_release_date.desc&vote_count.gte=20&include_adult=false"
+            );
             new_releases = fetch_tmdb_list_with_en_fallback(
                 api_key,
-                "/discover/movie?with_watch_providers=8&watch_region=US&sort_by=primary_release_date.desc&vote_count.gte=20&include_adult=false",
+                &us_new,
                 Some(CinemaMediaType::Movie),
+                true,
             )
             .await;
         }
@@ -557,11 +577,11 @@ async fn fetch_cinemeta_catalog(region: &str) -> Result<CinemaCatalog, String> {
         cinemeta_get_json("/catalog/movie/imdbRating.json"),
     );
 
-    let popular_movies = parse_cinemeta_list(top_mv_j, CinemaMediaType::Movie, 30);
-    let popular_tv = parse_cinemeta_list(top_tv_j, CinemaMediaType::Tv, 30);
-    let mut new_releases = parse_cinemeta_list(year_mv_j, CinemaMediaType::Movie, 24);
+    let popular_movies = parse_cinemeta_list(top_mv_j, CinemaMediaType::Movie, 30, true);
+    let popular_tv = parse_cinemeta_list(top_tv_j, CinemaMediaType::Tv, 30, true);
+    let mut new_releases = parse_cinemeta_list(year_mv_j, CinemaMediaType::Movie, 24, true);
     if new_releases.is_empty() {
-        new_releases = parse_cinemeta_list(rated_mv_j, CinemaMediaType::Movie, 24);
+        new_releases = parse_cinemeta_list(rated_mv_j, CinemaMediaType::Movie, 24, true);
     }
 
     let mut trending = Vec::new();
@@ -633,13 +653,15 @@ fn parse_tvmaze_show(v: &Value) -> Option<CinemaItem> {
             .unwrap_or_default(),
     );
     let overview = strip_html_tags(v.get("summary").and_then(|s| s.as_str()).unwrap_or_default());
-    let year = v
+    let release_date = v
         .get("premiered")
         .and_then(|s| s.as_str())
         .unwrap_or_default()
+        .trim()
         .chars()
-        .take(4)
+        .take(10)
         .collect::<String>();
+    let year = release_date.chars().take(4).collect::<String>();
     let rating = v
         .pointer("/rating/average")
         .and_then(|n| n.as_f64())
@@ -669,15 +691,16 @@ fn parse_tvmaze_show(v: &Value) -> Option<CinemaItem> {
         poster_url,
         backdrop_url,
         year,
+        release_date,
         rating,
         genres,
         imdb_id,
         catalog_source: "tvmaze".to_string(),
-        trailer_youtube_key: None,
     })
 }
 
 async fn fetch_tvmaze_fallback_catalog(region: &str) -> Result<CinemaCatalog, String> {
+    let today = today_ymd_utc();
     let mut shows = Vec::new();
     if let Ok(Ok(resp)) = tokio::time::timeout(
         Duration::from_secs(7),
@@ -688,7 +711,7 @@ async fn fetch_tvmaze_fallback_catalog(region: &str) -> Result<CinemaCatalog, St
         if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
             for s in arr {
                 if let Some(item) = parse_tvmaze_show(&s) {
-                    if !item.poster_url.is_empty() {
+                    if !item.poster_url.is_empty() && !item.is_unreleased_on(&today) {
                         shows.push(item);
                     }
                 }
@@ -724,7 +747,7 @@ pub async fn search_catalog(
     }
     if !api_key.trim().is_empty() {
         let ep = format!("/search/multi?query={}&include_adult=false", urlencoding::encode(q));
-        let found = fetch_tmdb_list_with_en_fallback(api_key, &ep, None).await;
+        let found = fetch_tmdb_list_with_en_fallback(api_key, &ep, None, true).await;
         if !found.is_empty() {
             return Ok(found);
         }
@@ -741,8 +764,8 @@ pub async fn search_catalog(
         tokio::time::timeout(Duration::from_secs(6), http().get(&tvmaze_url).send()),
     );
 
-    let mv_items = parse_cinemeta_list(mv_j, CinemaMediaType::Movie, 20);
-    let tv_items = parse_cinemeta_list(tv_j, CinemaMediaType::Tv, 20);
+    let mv_items = parse_cinemeta_list(mv_j, CinemaMediaType::Movie, 20, true);
+    let tv_items = parse_cinemeta_list(tv_j, CinemaMediaType::Tv, 20, true);
 
     let mut out = Vec::new();
     let mut seen_imdb: HashSet<String> = HashSet::new();
@@ -763,10 +786,14 @@ pub async fn search_catalog(
     }
 
     if out.len() < 6 {
+        let today = today_ymd_utc();
         if let Ok(Ok(resp)) = tvm_res {
             if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
                 for row in arr.iter().take(10) {
                     if let Some(show) = row.get("show").and_then(parse_tvmaze_show) {
+                        if show.is_unreleased_on(&today) {
+                            continue;
+                        }
                         let key = show.imdb_id.clone().unwrap_or_else(|| format!("tv:{}", show.id));
                         if seen_imdb.insert(key) {
                             out.push(show);
@@ -778,28 +805,6 @@ pub async fn search_catalog(
     }
 
     Ok(out)
-}
-
-fn pick_trailer_youtube_key(videos_obj: Option<&Value>) -> Option<String> {
-    let arr = videos_obj?.get("results")?.as_array()?;
-    let mut fallback_key: Option<String> = None;
-    for v in arr {
-        let site = v.get("site").and_then(|s| s.as_str()).unwrap_or_default();
-        if !site.eq_ignore_ascii_case("YouTube") {
-            continue;
-        }
-        let Some(key) = v.get("key").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let kind = v.get("type").and_then(|s| s.as_str()).unwrap_or_default();
-        if kind.eq_ignore_ascii_case("Trailer") {
-            return Some(key.to_string());
-        }
-        if fallback_key.is_none() {
-            fallback_key = Some(key.to_string());
-        }
-    }
-    fallback_key
 }
 
 fn parse_cinemeta_seasons_and_episodes(meta: &Value) -> (Vec<CinemaSeason>, Vec<CinemaEpisode>) {
@@ -882,11 +887,11 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
     if item.catalog_source == "tmdb" && !api_key.trim().is_empty() {
         let kind = item.media_type.as_str();
         let ru_ep = format!(
-            "/{kind}/{}?language=ru-RU&append_to_response=external_ids,videos",
+            "/{kind}/{}?language=ru-RU&append_to_response=external_ids",
             item.id
         );
         let en_ep = format!(
-            "/{kind}/{}?language=en-US&append_to_response=external_ids,videos",
+            "/{kind}/{}?language=en-US&append_to_response=external_ids",
             item.id
         );
         let (ru_res, en_res) = tokio::join!(
@@ -933,12 +938,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
             .unwrap_or_default()
             .trim()
             .to_string();
-        let ru_trailer_youtube_key = pick_trailer_youtube_key(primary.get("videos"));
-        let en_trailer_youtube_key =
-            en_val.as_ref().and_then(|e| pick_trailer_youtube_key(e.get("videos")));
-        let trailer_youtube_key = ru_trailer_youtube_key
-            .clone()
-            .or_else(|| en_trailer_youtube_key.clone());
 
         let mut seasons = Vec::new();
         if let Some(arr) = primary.get("seasons").and_then(|v| v.as_array()) {
@@ -994,9 +993,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
             tagline,
             seasons,
             initial_episodes,
-            trailer_youtube_key,
-            ru_trailer_youtube_key,
-            en_trailer_youtube_key,
         });
     }
 
@@ -1019,10 +1015,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                 }
                 let runtime_min = parse_runtime_min(meta.get("runtime").and_then(|v| v.as_str()));
                 let (seasons, initial_episodes) = parse_cinemeta_seasons_and_episodes(meta);
-                let en_key = merged
-                    .trailer_youtube_key
-                    .clone()
-                    .or_else(|| item.trailer_youtube_key.clone());
                 return Ok(CinemaDetail {
                     item: merged,
                     imdb_id: Some(imdb.clone()),
@@ -1031,9 +1023,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                     tagline: String::new(),
                     seasons,
                     initial_episodes,
-                    trailer_youtube_key: en_key.clone(),
-                    ru_trailer_youtube_key: None,
-                    en_trailer_youtube_key: en_key,
                 });
             }
         }
@@ -1107,9 +1096,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                     tagline: String::new(),
                     seasons,
                     initial_episodes,
-                    trailer_youtube_key: None,
-                    ru_trailer_youtube_key: None,
-                    en_trailer_youtube_key: None,
                 });
             }
         }
@@ -1123,9 +1109,6 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
         tagline: String::new(),
         seasons: Vec::new(),
         initial_episodes: Vec::new(),
-        trailer_youtube_key: item.trailer_youtube_key.clone(),
-        ru_trailer_youtube_key: None,
-        en_trailer_youtube_key: item.trailer_youtube_key.clone(),
     })
 }
 
@@ -1353,22 +1336,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_cinemeta_keyless_item_with_imdb_and_trailer() {
+    fn parses_cinemeta_keyless_item_with_imdb_and_release_date() {
         let val = serde_json::json!({
             "imdb_id": "tt0133093",
             "moviedb_id": 603,
             "name": "The Matrix",
             "type": "movie",
             "year": "1999",
+            "released": "1999-03-31T00:00:00.000Z",
             "imdbRating": "8.7",
-            "genres": ["Action", "Sci-Fi"],
-            "trailers": [{ "source": "vKQi3bBA1y8", "type": "Trailer" }]
+            "genres": ["Action", "Sci-Fi"]
         });
         let item = parse_cinemeta_item(&val, CinemaMediaType::Movie).unwrap();
         assert_eq!(item.id, 603);
         assert_eq!(item.imdb_id.as_deref(), Some("tt0133093"));
+        assert_eq!(item.release_date, "1999-03-31");
         assert_eq!(item.genres, vec!["Боевик", "Фантастика"]);
-        assert_eq!(item.trailer_youtube_key.as_deref(), Some("vKQi3bBA1y8"));
     }
 
     #[test]
