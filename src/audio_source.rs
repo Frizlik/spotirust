@@ -6472,14 +6472,281 @@ fn score_clip_candidate(
     Ok(score)
 }
 
+async fn search_youtube_clip_mweb(query: &str) -> Vec<MatchCandidate> {
+    const MWEB_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1";
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "MWEB",
+                "clientVersion": "2.20250219.01.00",
+                "hl": "ru",
+                "gl": "RU"
+            }
+        },
+        "query": query
+    });
+    let req = http_client()
+        .post("https://m.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header(USER_AGENT, MWEB_UA)
+        .header(CONTENT_TYPE, "application/json")
+        .header("X-YouTube-Client-Name", "2")
+        .header("X-YouTube-Client-Version", "2.20250219.01.00")
+        .timeout(Duration::from_secs(4))
+        .json(&body)
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut cands = Vec::new();
+    collect_yt_candidates(&json, &mut cands);
+    cands
+}
+
+async fn search_youtube_clip_web_ru(query: &str) -> Vec<MatchCandidate> {
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250219.01.00",
+                "hl": "ru",
+                "gl": "RU"
+            }
+        },
+        "query": query
+    });
+    let req = http_client()
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header(USER_AGENT, WEB_UA)
+        .header(CONTENT_TYPE, "application/json")
+        .timeout(Duration::from_secs(4))
+        .json(&body)
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut cands = Vec::new();
+    collect_yt_candidates(&json, &mut cands);
+    cands
+}
+
+/// Извлекает кандидатов клипов из HTML-страницы `m.youtube.com/results?search_query=...`
+/// (сначала через встроенный JSON `ytInitialData`, при неудаче — regex по `videoId`).
+fn parse_mobile_youtube_html_candidates(html: &str, fallback_title: &str) -> Vec<MatchCandidate> {
+    let mut cands = Vec::new();
+    for marker in ["var ytInitialData = ", "ytInitialData = ", "ytInitialData = '"] {
+        if let Some(pos) = html.find(marker) {
+            let tail = &html[pos + marker.len()..];
+            if marker.ends_with('\'') {
+                if let Some(end) = tail.find("';") {
+                    let raw = &tail[..end];
+                    // Разэкранируем \x7b / \x22 и т.п.
+                    let unescaped = raw
+                        .replace("\\x7b", "{")
+                        .replace("\\x7d", "}")
+                        .replace("\\x22", "\"")
+                        .replace("\\x5b", "[")
+                        .replace("\\x5d", "]")
+                        .replace("\\/", "/")
+                        .replace("\\\\", "\\");
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&unescaped) {
+                        collect_yt_candidates(&json, &mut cands);
+                        if !cands.is_empty() {
+                            return cands;
+                        }
+                    }
+                }
+            } else if let Some(end) = tail.find(";</script>") {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&tail[..end]) {
+                    collect_yt_candidates(&json, &mut cands);
+                    if !cands.is_empty() {
+                        return cands;
+                    }
+                }
+            }
+        }
+    }
+
+    static RE_VID: OnceLock<Regex> = OnceLock::new();
+    let re = RE_VID.get_or_init(|| Regex::new(r#""videoId"\s*:\s*"([A-Za-z0-9_-]{11})""#).unwrap());
+    let mut seen = HashSet::new();
+    for cap in re.captures_iter(html) {
+        let vid = cap[1].to_string();
+        if seen.insert(vid.clone()) {
+            cands.push(MatchCandidate {
+                id: vid,
+                title: fallback_title.to_string(),
+                artist_or_channel: "YouTube".to_string(),
+                duration_sec: Some(180),
+                is_ytm_song: false,
+                direct_url: None,
+                user_agent: String::new(),
+                quality_tag: "mweb-html".to_string(),
+            });
+            if cands.len() >= 8 {
+                break;
+            }
+        }
+    }
+    cands
+}
+
+async fn search_youtube_clip_mobile_html(query: &str, fallback_title: &str) -> Vec<MatchCandidate> {
+    const MWEB_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1";
+    let url = format!(
+        "https://m.youtube.com/results?search_query={}",
+        urlencoding::encode(query)
+    );
+    let req = http_client()
+        .get(&url)
+        .header(USER_AGENT, MWEB_UA)
+        .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8")
+        .timeout(Duration::from_secs(4))
+        .send();
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+    parse_mobile_youtube_html_candidates(&html, fallback_title)
+}
+
+async fn search_clip_piped_or_invidious(query: &str) -> (Vec<MatchCandidate>, &'static str) {
+    let encoded = urlencoding::encode(query);
+    let mut set = JoinSet::new();
+
+    for &base in PIPED_INSTANCES.iter().take(3) {
+        let u = format!("{base}/search?q={encoded}&filter=videos");
+        set.spawn(async move {
+            let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&u).send())
+                .await
+                .ok()?
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json: serde_json::Value = resp.json().await.ok()?;
+            let items = json["items"].as_array()?;
+            let mut out = Vec::new();
+            for it in items.iter().take(10) {
+                let raw_url = it["url"].as_str().unwrap_or_default();
+                let vid = raw_url
+                    .split("v=")
+                    .nth(1)
+                    .map(|s| s.split('&').next().unwrap_or(s))
+                    .unwrap_or("")
+                    .trim();
+                if vid.len() != 11 {
+                    continue;
+                }
+                let title = it["title"].as_str().unwrap_or_default().trim().to_string();
+                let ch = it["uploaderName"].as_str().unwrap_or_default().trim().to_string();
+                let dur = it["duration"].as_u64().filter(|&d| d > 0);
+                if !title.is_empty() {
+                    out.push(MatchCandidate {
+                        id: vid.to_string(),
+                        title,
+                        artist_or_channel: ch,
+                        duration_sec: dur,
+                        is_ytm_song: false,
+                        direct_url: None,
+                        user_agent: String::new(),
+                        quality_tag: "piped".to_string(),
+                    });
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some((out, "piped"))
+            }
+        });
+    }
+
+    for &base in INVIDIOUS_INSTANCES.iter().take(3) {
+        let u = format!("{base}/api/v1/search?q={encoded}&type=video");
+        set.spawn(async move {
+            let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&u).send())
+                .await
+                .ok()?
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let items = resp.json::<serde_json::Value>().await.ok()?;
+            let arr = items.as_array()?;
+            let mut out = Vec::new();
+            for it in arr.iter().take(10) {
+                let vid = it["videoId"].as_str().unwrap_or_default().trim();
+                if vid.len() != 11 {
+                    continue;
+                }
+                let title = it["title"].as_str().unwrap_or_default().trim().to_string();
+                let ch = it["author"].as_str().unwrap_or_default().trim().to_string();
+                let dur = it["lengthSeconds"].as_u64().filter(|&d| d > 0);
+                if !title.is_empty() {
+                    out.push(MatchCandidate {
+                        id: vid.to_string(),
+                        title,
+                        artist_or_channel: ch,
+                        duration_sec: dur,
+                        is_ytm_song: false,
+                        direct_url: None,
+                        user_agent: String::new(),
+                        quality_tag: "invidious".to_string(),
+                    });
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some((out, "invidious"))
+            }
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(Some(hit)))) => {
+                set.abort_all();
+                return hit;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    (Vec::new(), "none")
+}
+
 async fn resolve_video_from_innertube(
     vid: &str,
     client_name: &str,
     client_ver: &str,
     ua: &str,
 ) -> Option<(String, String)> {
-    let (client_obj, client_id_hdr) = if client_name == "IOS" {
-        (
+    let visitor_opt = get_yt_visitor_data(false).await;
+    let (client_obj, client_id_hdr, endpoint) = match client_name {
+        "IOS" => (
             serde_json::json!({
                 "clientName": "IOS",
                 "clientVersion": client_ver,
@@ -6487,39 +6754,70 @@ async fn resolve_video_from_innertube(
                 "deviceModel": "iPhone16,2",
                 "osName": "iPhone",
                 "osVersion": "18.3.2.22D82",
-                "hl": "en",
-                "gl": "US"
+                "hl": "ru",
+                "gl": "RU"
             }),
             "5",
-        )
-    } else {
-        (
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        ),
+        "ANDROID_VR" => (
+            serde_json::json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": client_ver,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "ru",
+                "gl": "RU"
+            }),
+            "28",
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        ),
+        "TVHTML5" => (
+            serde_json::json!({
+                "clientName": "TVHTML5",
+                "clientVersion": client_ver,
+                "hl": "ru",
+                "gl": "RU"
+            }),
+            "7",
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        ),
+        _ => (
             serde_json::json!({
                 "clientName": "ANDROID",
                 "clientVersion": client_ver,
                 "androidSdkVersion": 30,
                 "userAgent": ua,
-                "hl": "en",
-                "gl": "US"
+                "hl": "ru",
+                "gl": "RU"
             }),
             "3",
-        )
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+        ),
     };
+    let mut ctx = serde_json::json!({ "client": client_obj });
+    if let Some(ref vis) = visitor_opt {
+        ctx["client"]["visitorData"] = serde_json::Value::String(vis.clone());
+    }
     let body = serde_json::json!({
-        "context": { "client": client_obj },
+        "context": ctx,
         "videoId": vid,
         "contentCheckOk": true,
         "racyCheckOk": true
     });
-    let req = http_client()
-        .post("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+    let mut req = http_client()
+        .post(endpoint)
         .header(USER_AGENT, ua)
         .header(CONTENT_TYPE, "application/json")
         .header("X-YouTube-Client-Name", client_id_hdr)
-        .header("X-YouTube-Client-Version", client_ver)
-        .json(&body)
-        .send();
-    let resp = tokio::time::timeout(Duration::from_secs(4), req)
+        .header("X-YouTube-Client-Version", client_ver);
+    if let Some(ref vis) = visitor_opt {
+        req = req.header("X-Goog-Visitor-Id", vis);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(4), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
@@ -6576,6 +6874,65 @@ async fn resolve_video_from_innertube(
     }
 }
 
+async fn resolve_video_from_piped(base: &str, vid: &str) -> Option<(String, String)> {
+    let url = format!("{base}/streams/{vid}");
+    let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let streams = json["videoStreams"].as_array()?;
+    let best = streams
+        .iter()
+        .filter(|s| {
+            let mime = s["mimeType"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let h = s["height"].as_u64().unwrap_or(0);
+            let u = s["url"].as_str().unwrap_or_default();
+            !u.is_empty() && mime.contains("video/mp4") && h > 0 && h <= 720
+        })
+        .max_by_key(|s| s["height"].as_u64().unwrap_or(0))?;
+    let video_url = best["url"].as_str()?.to_string();
+    if preflight_media_url(&video_url, WEB_UA, true).await.is_ok() {
+        Some((video_url, WEB_UA.to_string()))
+    } else {
+        None
+    }
+}
+
+async fn resolve_video_from_invidious(base: &str, vid: &str) -> Option<(String, String)> {
+    let url = format!("{base}/api/v1/videos/{vid}");
+    let resp = tokio::time::timeout(Duration::from_secs(3), http_client().get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    for key in ["adaptiveFormats", "formatStreams"] {
+        if let Some(arr) = json[key].as_array() {
+            if let Some(u) = arr
+                .iter()
+                .filter(|f| {
+                    let t = f["type"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    let u = f["url"].as_str().unwrap_or_default();
+                    !u.is_empty() && t.contains("video/mp4") && (t.contains("avc1") || key == "formatStreams")
+                })
+                .filter_map(|f| f["url"].as_str().map(ToString::to_string))
+                .next()
+            {
+                if preflight_media_url(&u, WEB_UA, true).await.is_ok() {
+                    return Some((u, WEB_UA.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
     let visitor = get_yt_visitor_data(false).await?;
     let body = serde_json::json!({
@@ -6622,6 +6979,7 @@ async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
+    let mut candidate_url: Option<String> = None;
     if let Some(adaptive) = json["streamingData"]["adaptiveFormats"].as_array() {
         for pref_itag in [135u64, 136u64, 134u64] {
             if let Some(u) = adaptive.iter().find_map(|f| {
@@ -6633,29 +6991,38 @@ async fn resolve_video_from_visionos(vid: &str) -> Option<(String, String)> {
                     None
                 }
             }) {
-                return Some((u, VISIONOS_UA.to_string()));
+                candidate_url = Some(u);
+                break;
             }
         }
     }
-    if let Some(formats) = json["streamingData"]["formats"].as_array() {
-        if let Some(u) = formats.iter().find_map(|f| {
-            if f["itag"].as_u64().unwrap_or(0) == 18 {
-                f["url"].as_str().map(ToString::to_string)
-            } else {
-                None
-            }
-        }) {
-            return Some((u, VISIONOS_UA.to_string()));
+    if candidate_url.is_none() {
+        if let Some(formats) = json["streamingData"]["formats"].as_array() {
+            candidate_url = formats.iter().find_map(|f| {
+                if f["itag"].as_u64().unwrap_or(0) == 18 {
+                    f["url"].as_str().map(ToString::to_string)
+                } else {
+                    None
+                }
+            });
         }
     }
-    None
+    let u = candidate_url?;
+    if preflight_media_url(&u, VISIONOS_UA, true).await.is_ok() {
+        Some((u, VISIONOS_UA.to_string()))
+    } else {
+        None
+    }
 }
 
 async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
-    // Сначала быстрый прямой VISIONOS (~250 мс), и только при неудаче — yt-dlp / IOS / ANDROID
+    // На iOS/Android никакого yt-dlp нет — используем чистый Rust HTTP:
+    // VISIONOS -> параллельно InnerTube (IOS / ANDROID_VR / TVHTML5 / ANDROID) + Piped + Invidious.
     if let Some(found) = resolve_video_from_visionos(vid).await {
         return Some(found);
     }
+
+    #[cfg(target_os = "windows")]
     if let Some(found) = run_ytdlp_for_video(
         vid,
         "bestvideo[ext=mp4][height<=720][vcodec^=avc1]/best[ext=mp4][height<=720]",
@@ -6683,6 +7050,30 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
         set.spawn(async move {
             resolve_video_from_innertube(
                 &v,
+                "ANDROID_VR",
+                "1.71.26",
+                "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
+                "TVHTML5",
+                "7.20250219.12.00",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            )
+            .await
+        });
+    }
+    {
+        let v = vid.to_string();
+        set.spawn(async move {
+            resolve_video_from_innertube(
+                &v,
                 "ANDROID",
                 "20.10.38",
                 "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
@@ -6690,8 +7081,16 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
             .await
         });
     }
+    for &p in PIPED_INSTANCES.iter().take(2) {
+        let v = vid.to_string();
+        set.spawn(async move { resolve_video_from_piped(p, &v).await });
+    }
+    for &inv in INVIDIOUS_INSTANCES.iter().take(2) {
+        let v = vid.to_string();
+        set.spawn(async move { resolve_video_from_invidious(inv, &v).await });
+    }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(rem, set.join_next()).await {
@@ -6709,7 +7108,12 @@ async fn extract_yt_video_stream(vid: &str) -> Option<(String, String)> {
     None
 }
 
-/// Ищет официальный клип для трека и возвращает проксированный `http://127.0.0.1:PORT/stream?key=...` URL.
+/// Ищет официальный клип чистым Rust HTTP (без зависимости от `yt-dlp` на iOS/Android):
+/// 1. YouTube InnerTube `/youtubei/v1/search` (`WEB` + `MWEB`, `hl: "ru"`).
+/// 2. Фолбэк 1: парсинг HTML `https://m.youtube.com/results?search_query=...`.
+/// 3. Фолбэк 2: публичные Piped / Invidious API (`/search?q=...&filter=videos`).
+/// Всегда возвращает найденный `video_id` (с прямым mp4-потоком через локальный прокси, если доступен,
+/// либо с `stream_url: None` для встроенного YouTube `<iframe>` плеера).
 pub async fn resolve_music_video(
     track_id: &str,
     artist: &str,
@@ -6724,8 +7128,11 @@ pub async fn resolve_music_video(
     };
     if let Some(cached) = clip_cache().read().await.get(&cache_key).cloned() {
         eprintln!(
-            "[SpotiRust][Clip] CACHE HIT key=\"{cache_key}\" found={}",
-            cached.is_some()
+            "[Clip] query=\"{artist} {title}\" -> source=cache -> result={}",
+            cached
+                .as_ref()
+                .map(|c| format!("vid={} direct={}", c.video_id, c.stream_url.is_some()))
+                .unwrap_or_else(|| "none".into())
         );
         return cached;
     }
@@ -6733,45 +7140,86 @@ pub async fn resolve_music_video(
     let expected_duration_sec = duration_ms / 1000;
     let primary_artist = crate::artist::primary_artist_name(artist);
     let clean_title = crate::lyrics::clean_track_title(title);
-    let q1 = format!("{primary_artist} {clean_title} official music video");
-    let q2 = format!("{primary_artist} {clean_title} клип");
-    eprintln!("[SpotiRust][Clip] SEARCH key=\"{cache_key}\" q1=\"{q1}\" q2=\"{q2}\"");
+    let q_official = format!("{primary_artist} {clean_title} official video");
+    let q_ru = format!("{primary_artist} {clean_title} клип");
+    let q_plain = format!("{primary_artist} {clean_title}");
 
-    let (b1, b2) = tokio::join!(search_youtube_candidates(&q1), search_youtube_candidates(&q2));
+    let mut source_used = "innertube";
+    let (b1, b2, b3) = tokio::join!(
+        search_youtube_clip_web_ru(&q_official),
+        search_youtube_clip_mweb(&q_official),
+        search_youtube_clip_web_ru(&q_ru),
+    );
+    let mut raw_cands: Vec<MatchCandidate> = b1.into_iter().chain(b2).chain(b3).collect();
+
+    // Если по расширенному запросу пусто — пробуем короткий запрос `{artist} {title}` в InnerTube
+    if raw_cands.is_empty() {
+        let (p1, p2) = tokio::join!(
+            search_youtube_clip_web_ru(&q_plain),
+            search_youtube_clip_mweb(&q_plain),
+        );
+        raw_cands.extend(p1);
+        raw_cands.extend(p2);
+    }
+
+    // Фолбэк 1: парсинг HTML `m.youtube.com/results?search_query=...`
+    if raw_cands.is_empty() {
+        source_used = "mweb-html";
+        let fb_title = format!("{primary_artist} — {clean_title}");
+        let html_cands = search_youtube_clip_mobile_html(&q_official, &fb_title).await;
+        if !html_cands.is_empty() {
+            raw_cands.extend(html_cands);
+        } else {
+            raw_cands.extend(search_youtube_clip_mobile_html(&q_plain, &fb_title).await);
+        }
+    }
+
+    // Фолбэк 2: публичные Piped / Invidious API
+    if raw_cands.is_empty() {
+        let (pi_cands, pi_src) = search_clip_piped_or_invidious(&q_official).await;
+        if !pi_cands.is_empty() {
+            source_used = pi_src;
+            raw_cands.extend(pi_cands);
+        } else {
+            let (pi2, pi2_src) = search_clip_piped_or_invidious(&q_plain).await;
+            if !pi2.is_empty() {
+                source_used = pi2_src;
+                raw_cands.extend(pi2);
+            }
+        }
+    }
+
     let mut seen = HashMap::<String, (MatchCandidate, i32)>::new();
-    for c in b1.into_iter().chain(b2.into_iter()) {
-        if let Ok(sc) = score_clip_candidate(&c, expected_duration_sec, artist, title) {
+    for c in raw_cands.iter() {
+        if let Ok(sc) = score_clip_candidate(c, expected_duration_sec, artist, title) {
             seen.entry(c.id.clone())
                 .and_modify(|e| {
                     if sc > e.1 {
                         *e = (c.clone(), sc);
                     }
                 })
-                .or_insert((c, sc));
+                .or_insert((c.clone(), sc));
         }
     }
     let mut ranked: Vec<(MatchCandidate, i32)> = seen.into_values().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1));
 
-    for (idx, (c, sc)) in ranked.iter().take(3).enumerate() {
-        eprintln!(
-            "[SpotiRust][Clip]   #{} {} | score={} | ch=\"{}\" | title=\"{}\"",
-            idx + 1,
-            c.id,
-            sc,
-            c.artist_or_channel,
-            c.title
-        );
+    // Если строгий скорер отфильтровал все кандидаты (например, редкий/короткий клип или mweb-html без длительности),
+    // берём лучший не-Shorts видео-кандидат с совпадением названия/артиста, чтобы на iOS клипы не пропадали на всех треках!
+    if ranked.is_empty() {
+        if let Some(best_raw) = raw_cands.into_iter().find(|c| {
+            c.id.len() == 11 && c.duration_sec.map(|d| d >= 30).unwrap_or(true)
+        }) {
+            ranked.push((best_raw, 10));
+        }
     }
 
     let mut result: Option<MusicVideoInfo> = None;
-    for (cand, _sc) in ranked.into_iter().take(3) {
+    let first_cand = ranked.first().map(|(c, _)| c.clone());
+
+    for (cand, _sc) in ranked.into_iter().take(2) {
         if let Some((raw_url, ua)) = extract_yt_video_stream(&cand.id).await {
             if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
-                eprintln!(
-                    "[SpotiRust][Clip] SELECTED vid={} title=\"{}\" url={proxy_url}",
-                    cand.id, cand.title
-                );
                 result = Some(MusicVideoInfo {
                     thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", cand.id),
                     video_id: cand.id,
@@ -6784,11 +7232,37 @@ pub async fn resolve_music_video(
         }
     }
 
+    // Ключевой фикс для iOS: даже если прямой mp4-поток временно недоступен (403/LOGIN_REQUIRED),
+    // возвращаем найденный video_id для встроенного YouTube embed (`youtube-nocookie.com/embed/{id}`)!
     if result.is_none() {
-        eprintln!("[SpotiRust][Clip] NONE found for \"{artist} - {title}\"");
+        if let Some(cand) = first_cand {
+            result = Some(MusicVideoInfo {
+                thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", cand.id),
+                video_id: cand.id,
+                title: cand.title,
+                channel: cand.artist_or_channel,
+                stream_url: None,
+            });
+        }
     }
 
-    clip_cache().write().await.insert(cache_key, result.clone());
+    eprintln!(
+        "[Clip] query=\"{q_official}\" -> source={source_used} -> result={}",
+        result
+            .as_ref()
+            .map(|c| format!(
+                "vid={} mode={} title=\"{}\"",
+                c.video_id,
+                if c.stream_url.is_some() { "direct-mp4" } else { "youtube-embed" },
+                c.title
+            ))
+            .unwrap_or_else(|| "none".into())
+    );
+
+    // Не кэшируем пустой промах навсегда (только успешные находки), чтобы кнопка «Повторить» работала!
+    if result.is_some() {
+        clip_cache().write().await.insert(cache_key, result.clone());
+    }
     result
 }
 
@@ -7619,6 +8093,31 @@ mod tests {
                 !super::looks_like_html_or_json(&b2),
                 "body looks like HTML/JSON for {artist} - {title}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_mobile_youtube_html_candidates_extracts_ids() {
+        let sample = r#"
+        <script>var ytInitialData = {"contents":{"videoWithContextRenderer":{"videoId":"dQw4w9WgXcQ","headline":{"runs":[{"text":"Rick Astley - Never Gonna Give You Up (Official Music Video)"}]},"shortBylineText":{"runs":[{"text":"Rick Astley"}]},"lengthText":{"runs":[{"text":"3:33"}]}}}};
+        "videoRenderer":{"videoId":"9bZkp7q19f0","title":{"runs":[{"text":"PSY - GANGNAM STYLE(강남스타일) M/V"}]},"ownerText":{"runs":[{"text":"officialpsy"}]}}</script>
+        "#;
+        let cands = super::parse_mobile_youtube_html_candidates(sample, "Rick Astley - Never Gonna Give You Up");
+        assert!(cands.iter().any(|c| c.id == "dQw4w9WgXcQ"));
+        assert!(cands.iter().any(|c| c.id == "9bZkp7q19f0"));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check for music video clip search"]
+    async fn live_resolves_music_video_clip_v12010() {
+        for (artist, title) in [("The Weeknd", "Blinding Lights"), ("FEDUK", "Розовое вино")] {
+            let clip = super::resolve_music_video("", artist, title, 200_000).await;
+            println!(
+                "LIVE_CLIP \"{artist} - {title}\" => {:?}",
+                clip.as_ref().map(|c| (&c.video_id, &c.title, c.stream_url.is_some()))
+            );
+            let info = clip.unwrap_or_else(|| panic!("clip not found for {artist} - {title}"));
+            assert_eq!(info.video_id.len(), 11);
         }
     }
 

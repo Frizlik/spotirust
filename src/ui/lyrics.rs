@@ -8,6 +8,7 @@ pub fn LyricsView() -> Element {
     let mut lyrics_tab = state.lyrics_tab;
     let mut clip_mode_bg = state.clip_mode_bg;
     let mut lyrics_fs = state.lyrics_fullscreen;
+    let mut forced_embed_for_track = use_signal(|| None::<String>);
 
     let cur_opt = state.current_track.read().clone();
     let lyr_opt = state.current_lyrics.read().clone();
@@ -368,6 +369,47 @@ pub fn LyricsView() -> Element {
                                         }
                                     }
                                 }
+
+                                // Плашка ручной синхронизации текста (в левой колонке под карточкой плеера,
+                                // чтобы никогда не перекрывать скроллящийся текст на десктопе и мобильных)
+                                {
+                                    let show_sync_bar = !is_loading
+                                        && lyr_opt
+                                            .as_ref()
+                                            .map(|l| !l.instrumental && !l.synced.is_empty())
+                                            .unwrap_or(false);
+                                    let cur_offset = *state.lyrics_offset_sec.read();
+                                    let off_label = if cur_offset.abs() < 0.05 {
+                                        "0.0s".to_string()
+                                    } else {
+                                        format!("{cur_offset:+.1}s")
+                                    };
+                                    rsx! {
+                                        if show_sync_bar {
+                                            div { class: "imm-lyrics-sync-bar",
+                                                span { class: "imm-sync-label", "Синхр." }
+                                                button {
+                                                    class: "imm-sync-btn",
+                                                    title: "Сдвинуть текст раньше (-0.5с)",
+                                                    onclick: move |_| state.adjust_lyrics_offset(-0.5),
+                                                    "-0.5s"
+                                                }
+                                                button {
+                                                    class: if cur_offset.abs() >= 0.05 { "imm-sync-btn active" } else { "imm-sync-btn" },
+                                                    title: "Сбросить смещение синхронизации",
+                                                    onclick: move |_| state.reset_lyrics_offset(),
+                                                    "{off_label}"
+                                                }
+                                                button {
+                                                    class: "imm-sync-btn",
+                                                    title: "Сдвинуть текст позже (+0.5с)",
+                                                    onclick: move |_| state.adjust_lyrics_offset(0.5),
+                                                    "+0.5s"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             // ПРАВАЯ КОЛОНКА: синхронизированный текст (караоке) + перевод RU
@@ -381,11 +423,6 @@ pub fn LyricsView() -> Element {
                                     } else {
                                         None
                                     };
-                                    let off_label = if cur_offset.abs() < 0.05 {
-                                        "0.0s".to_string()
-                                    } else {
-                                        format!("{cur_offset:+.1}s")
-                                    };
                                     rsx! {
                                         if is_loading {
                                             div { class: "imm-empty-note", "Загружаю текст песни..." }
@@ -393,27 +430,6 @@ pub fn LyricsView() -> Element {
                                             if lyr.instrumental {
                                                 div { class: "imm-empty-note", "Это инструментальный трек без вокала." }
                                             } else if !lyr.synced.is_empty() {
-                                                div { class: "imm-lyrics-sync-bar",
-                                                    span { class: "imm-sync-label", "Синхр." }
-                                                    button {
-                                                        class: "imm-sync-btn",
-                                                        title: "Сдвинуть текст раньше (-0.5с)",
-                                                        onclick: move |_| state.adjust_lyrics_offset(-0.5),
-                                                        "-0.5s"
-                                                    }
-                                                    button {
-                                                        class: if cur_offset.abs() >= 0.05 { "imm-sync-btn active" } else { "imm-sync-btn" },
-                                                        title: "Сбросить смещение синхронизации",
-                                                        onclick: move |_| state.reset_lyrics_offset(),
-                                                        "{off_label}"
-                                                    }
-                                                    button {
-                                                        class: "imm-sync-btn",
-                                                        title: "Сдвинуть текст позже (+0.5с)",
-                                                        onclick: move |_| state.adjust_lyrics_offset(0.5),
-                                                        "+0.5s"
-                                                    }
-                                                }
                                                 div { class: "imm-lyrics-list",
                                                     for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
                                                         {
@@ -506,53 +522,123 @@ pub fn LyricsView() -> Element {
                                     div { style: "font-size:13px;color:rgba(255,255,255,0.6);", "{tr.artist} — {tr.title}" }
                                 }
                             } else if let Some(clip) = clip_opt {
-                                if let Some(vid_url) = clip.stream_url {
-                                    div { class: "imm-clip-box",
-                                        video {
-                                            id: "sp-clip-video",
-                                            class: "imm-clip-video sp-sync-clip-video",
-                                            src: "{vid_url}",
-                                            poster: "{clip.thumbnail_url}",
-                                            autoplay: true,
-                                            muted: true,
-                                            playsinline: true,
-                                        }
-                                        div { class: "imm-clip-overlay-top",
-                                            button {
-                                                class: "imm-pill-btn strong",
-                                                onclick: move |_| {
-                                                    clip_mode_bg.set(true);
-                                                    lyrics_tab.set(0);
-                                                },
-                                                VideoClipIcon { size: 15 }
-                                                span { "Сделать фоном для текста" }
+                                {
+                                    let has_stream = clip.stream_url.is_some();
+                                    let has_vid_id = !clip.video_id.is_empty();
+                                    let forced_here = forced_embed_for_track.read().as_deref() == Some(tr.id.as_str());
+                                    let use_embed = !has_stream || forced_here;
+                                    let tr_id_err = tr.id.clone();
+                                    let tr_id_toggle = tr.id.clone();
+                                    let embed_url = format!(
+                                        "https://www.youtube-nocookie.com/embed/{}?playsinline=1&rel=0&enablejsapi=1&autoplay=1&mute=1",
+                                        clip.video_id
+                                    );
+                                    rsx! {
+                                        if !use_embed {
+                                            if let Some(ref vid_url) = clip.stream_url {
+                                                div { class: "imm-clip-box",
+                                                    video {
+                                                        id: "sp-clip-video",
+                                                        class: "imm-clip-video sp-sync-clip-video",
+                                                        src: "{vid_url}",
+                                                        poster: "{clip.thumbnail_url}",
+                                                        autoplay: true,
+                                                        muted: true,
+                                                        controls: true,
+                                                        playsinline: true,
+                                                        onerror: move |_| {
+                                                            forced_embed_for_track.set(Some(tr_id_err.clone()));
+                                                        },
+                                                    }
+                                                    div { class: "imm-clip-overlay-top",
+                                                        if has_vid_id {
+                                                            button {
+                                                                class: "imm-pill-btn",
+                                                                title: "Переключить на встроенный плеер YouTube",
+                                                                onclick: move |_| {
+                                                                    forced_embed_for_track.set(Some(tr_id_toggle.clone()));
+                                                                },
+                                                                span { "YouTube Embed" }
+                                                            }
+                                                        }
+                                                        button {
+                                                            class: "imm-pill-btn strong",
+                                                            onclick: move |_| {
+                                                                clip_mode_bg.set(true);
+                                                                lyrics_tab.set(0);
+                                                            },
+                                                            VideoClipIcon { size: 15 }
+                                                            span { "Сделать фоном для текста" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if has_vid_id {
+                                            div { class: "imm-clip-box",
+                                                iframe {
+                                                    class: "imm-clip-iframe",
+                                                    src: "{embed_url}",
+                                                    allow: "autoplay; encrypted-media; picture-in-picture",
+                                                    allowfullscreen: true,
+                                                    "playsinline": "1",
+                                                }
+                                                div { class: "imm-clip-overlay-top",
+                                                    if has_stream {
+                                                        button {
+                                                            class: "imm-pill-btn",
+                                                            title: "Переключить на прямой видеопоток mp4 (если YouTube Embed заблокирован)",
+                                                            onclick: move |_| {
+                                                                forced_embed_for_track.set(None);
+                                                            },
+                                                            span { "Прямой mp4" }
+                                                        }
+                                                    } else {
+                                                        button {
+                                                            class: "imm-pill-btn",
+                                                            title: "Попробовать загрузить прямой mp4-поток",
+                                                            onclick: move |_| state.reload_current_clip(),
+                                                            span { "Повторить mp4" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            div { class: "imm-clip-placeholder",
+                                                div { style: "font-size:17px;font-weight:700;", "Видеопоток клипа недоступен." }
+                                                button {
+                                                    class: "white-pill-btn",
+                                                    onclick: move |_| state.reload_current_clip(),
+                                                    "Повторить"
+                                                }
                                             }
                                         }
-                                        div { class: "imm-clip-overlay-bottom",
-                                            div { class: "imm-clip-title", "{clip.title}" }
-                                            div { class: "imm-clip-ch", "{clip.channel}" }
-                                        }
-                                    }
-                                    // Компактная бегущая строка синхронизированного текста под клипом
-                                    if let Some(lyr) = lyr_opt {
-                                        if !lyr.synced.is_empty() {
-                                            {
-                                                let cur_offset = *state.lyrics_offset_sec.read();
-                                                let tr_id_key = tr.id.clone();
-                                                rsx! {
-                                                    div { class: "imm-clip-lyric-strip",
-                                                        for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
-                                                            {
-                                                                let seek_target = (ts - cur_offset).max(0.0);
-                                                                rsx! {
-                                                                    span {
-                                                                        key: "clyr-{tr_id_key}-{idx_l}",
-                                                                        class: "lyric-line imm-clip-lyric-item",
-                                                                        "data-ts": "{ts:.3}",
-                                                                        onclick: move |_| {
-                                                                            let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
-                                                                        },
-                                                                        "{text}"
+                                        if has_stream || has_vid_id {
+                                            div { class: "imm-clip-meta-bar",
+                                                div { class: "imm-clip-title", "{clip.title}" }
+                                                div { class: "imm-clip-ch", "{clip.channel}" }
+                                            }
+                                            // Компактная бегущая строка синхронизированного текста под клипом
+                                            if let Some(lyr) = lyr_opt {
+                                                if !lyr.synced.is_empty() {
+                                                    {
+                                                        let cur_offset = *state.lyrics_offset_sec.read();
+                                                        let tr_id_key = tr.id.clone();
+                                                        rsx! {
+                                                            div { class: "imm-clip-lyric-strip",
+                                                                for (idx_l, (ts, text)) in lyr.synced.into_iter().enumerate() {
+                                                                    {
+                                                                        let seek_target = (ts - cur_offset).max(0.0);
+                                                                        rsx! {
+                                                                            span {
+                                                                                key: "clyr-{tr_id_key}-{idx_l}",
+                                                                                class: "lyric-line imm-clip-lyric-item",
+                                                                                "data-ts": "{ts:.3}",
+                                                                                onclick: move |_| {
+                                                                                    let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
+                                                                                },
+                                                                                "{text}"
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -560,15 +646,6 @@ pub fn LyricsView() -> Element {
                                                     }
                                                 }
                                             }
-                                        }
-                                    }
-                                } else {
-                                    div { class: "imm-clip-placeholder",
-                                        div { style: "font-size:17px;font-weight:700;", "Видеопоток клипа недоступен." }
-                                        button {
-                                            class: "white-pill-btn",
-                                            onclick: move |_| state.reload_current_clip(),
-                                            "Повторить"
                                         }
                                     }
                                 }

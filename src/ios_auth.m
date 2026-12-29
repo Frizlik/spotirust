@@ -699,6 +699,10 @@ void spotirust_ios_configure_audio(void) {
     WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
     cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    cfg.allowsAirPlayForMediaPlayback = YES;
+    if (@available(iOS 15.0, *)) {
+        cfg.allowsPictureInPictureMediaPlayback = YES;
+    }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;

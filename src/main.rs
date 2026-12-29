@@ -128,6 +128,23 @@ fn main() {
 }
 
 #[component]
+fn AudioDeckHost() -> Element {
+    // Изолированный статический компонент без чтения сигналов: Dioxus не перерисовывает и не
+    // размонтирует <audio> при переключении вкладок (Главная / Поиск / Медиатека / Плейлист).
+    if cfg!(target_os = "ios") {
+        rsx! {
+            audio { id: "sp-audio-0", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            audio { id: "sp-audio-1", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+        }
+    } else {
+        rsx! {
+            audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+            audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
+        }
+    }
+}
+
+#[component]
 fn App() -> Element {
     let initial_cfg = auth::load_config();
     let cfg_provider = initial_cfg.active_provider;
@@ -383,6 +400,9 @@ window.__spDeck = window.__spDeck || (function() {
     let suppressPauseNotify = false;
     let lastPauseCaller = 'external/os';
     let lastPauseStack = '';
+    let lastInputFocusMs = 0;
+    let lastNavInteractionMs = 0;
+    let iosSpuriousPauseGuardActive = false;
     const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '')
         || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -1642,6 +1662,22 @@ window.__spDeck = window.__spDeck || (function() {
         window.addEventListener('pageshow', resumeIfNeededOnVisible);
         window.addEventListener('focus', resumeIfNeededOnVisible);
 
+        // Защита iOS от случайной паузы <audio> при переходе на вкладку «Поиск» или открытии экранной клавиатуры
+        document.addEventListener('focusin', (e) => {
+            const t = e.target;
+            if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(String(t.tagName || '').toUpperCase())) {
+                lastInputFocusMs = Date.now();
+            }
+        }, true);
+        const markNavTap = (e) => {
+            const t = e.target;
+            if (t && t.closest && (t.closest('.mobile-nav') || t.closest('.top-search-wrap') || t.closest('.home-circle'))) {
+                lastNavInteractionMs = Date.now();
+            }
+        };
+        document.addEventListener('touchstart', markNavTap, { capture: true, passive: true });
+        document.addEventListener('mousedown', markNavTap, { capture: true, passive: true });
+
         bindMediaSessionHandlersOnce();
         bindMobileMiniPlayerSwipeOnce();
         bindMobileNowPlayingSwipeDownOnce();
@@ -1788,12 +1824,41 @@ window.__spDeck = window.__spDeck || (function() {
                 const src = el.getAttribute('src') || '';
                 if (!src || src.startsWith('data:audio/wav')) return;
                 const curT = isFinite(el.currentTime) ? el.currentTime.toFixed(2) : '0.00';
+                const callerSnapshot = lastPauseCaller;
                 logDeckLine(
-                    '[Deck] paused (active=' + activeDeck + ', gen=' + currentReqId + ', time=' + curT + 's, shouldPlay=' + shouldBePlaying + ', reason=' + lastPauseCaller + ', stack=' + (lastPauseStack || 'native/browser') + ')'
+                    '[Deck] paused (active=' + activeDeck + ', gen=' + currentReqId + ', time=' + curT + 's, shouldPlay=' + shouldBePlaying + ', reason=' + callerSnapshot + ', stack=' + (lastPauseStack || 'native/browser') + ')'
                 );
                 lastPauseCaller = 'external/os';
                 lastPauseStack = '';
                 if (suppressPauseNotify) return;
+
+                // На iOS WKWebView переход во вкладку «Поиск» или открытие клавиатуры <input>
+                // может вызывать ложное событие pause без действия пользователя — мгновенно восстанавливаем воспроизведение!
+                const nowMs = Date.now();
+                const activeElTag = document.activeElement ? String(document.activeElement.tagName || '').toUpperCase() : '';
+                const nearSearchOrInput = (nowMs - lastInputFocusMs < 2000)
+                    || (nowMs - lastNavInteractionMs < 2000)
+                    || /^(INPUT|TEXTAREA)$/.test(activeElTag);
+                if (IS_IOS && shouldBePlaying && callerSnapshot === 'external/os' && document.visibilityState === 'visible' && nearSearchOrInput && !iosSpuriousPauseGuardActive) {
+                    iosSpuriousPauseGuardActive = true;
+                    const expectedGen = currentReqId;
+                    logDeckLine('[Deck] recovering spurious iOS Search/keyboard pause (gen=' + expectedGen + ')');
+                    setTimeout(() => {
+                        iosSpuriousPauseGuardActive = false;
+                        if (!shouldBePlaying || expectedGen !== currentReqId || el !== getAudio(activeDeck)) return;
+                        if (el.paused && !el.ended) {
+                            safePlay(el, expectedGen);
+                        }
+                    }, 40);
+                    setTimeout(() => {
+                        if (!shouldBePlaying || expectedGen !== currentReqId || el !== getAudio(activeDeck)) return;
+                        if (el.paused && !el.ended) {
+                            safePlay(el, expectedGen);
+                        }
+                    }, 220);
+                    return;
+                }
+
                 stopTransitionMonitor();
                 syncMediaSessionPlaybackState(false);
                 syncMediaSessionPosition(true);
@@ -2766,9 +2831,20 @@ window.__spShareCard = window.__spShareCard || {
 if (!window.__spEscFsBound) {
     window.__spEscFsBound = true;
     document.addEventListener('keydown', (e) => {
+        const t = e.target;
+        const tag = t ? String(t.tagName || '').toUpperCase() : '';
+        const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable);
         if (e.key === 'Escape') {
             const btn = document.getElementById('sp-exit-lyrics-fs');
             if (btn) btn.click();
+            return;
+        }
+        if ((e.code === 'Space' || e.key === ' ') && !isTyping && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            // Если фокус на обычной кнопке/ссылке — не перехватываем, а в полях ввода Space всегда печатает пробел!
+            if (tag !== 'BUTTON' && tag !== 'A') {
+                e.preventDefault();
+                window.__spDeck?.toggle();
+            }
         }
     });
 }
@@ -3425,15 +3501,9 @@ if (!window.__spEscFsBound) {
                 }
             }
 
-            // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (смонтирован в корне App, без display:none!)
-            // На iOS без crossorigin="anonymous", чтобы не блокировать прямые/локальные потоки в WKWebView
-            if cfg!(target_os = "ios") {
-                audio { id: "sp-audio-0", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
-                audio { id: "sp-audio-1", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
-            } else {
-                audio { id: "sp-audio-0", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
-                audio { id: "sp-audio-1", crossorigin: "anonymous", preload: "auto", "playsinline": "", "webkit-playsinline": "true", style: "{HIDDEN_ENGINE_STYLE}" }
-            }
+            // ЧИСТЫЙ ДВУХДЕКОВЫЙ HTML5 <audio> ДВИЖОК (изолированный статический компонент в корне App,
+            // чтобы переключение вкладок/экранов никогда не пересоздавало и не трогало <audio>!)
+            AudioDeckHost {}
 
             // СКРЫТЫЕ ТРИГГЕРЫ СИНХРОНИЗАЦИИ UI С ДВУХДЕКОВЫМ ДВИЖКОМ (без display:none!)
             button {

@@ -9,10 +9,22 @@ use tokio::sync::RwLock;
 const MAX_DISK_CACHE_ENTRIES: usize = 600;
 const MAX_MEM_CACHE_ENTRIES: usize = 1000;
 const MAX_TRANSLATION_CACHE_ENTRIES: usize = 300;
+const MAX_DISK_TRANSLATION_ENTRIES: usize = 200;
 const MISS_CACHE_TTL: Duration = Duration::from_secs(600);
+#[allow(dead_code)]
 const TRANSLATE_URL_PREFIX: &str =
     "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=";
+#[allow(dead_code)]
 const MAX_TRANSLATE_URL_LEN: usize = 1400;
+const TRANSLATE_GTX_POST_URL: &str =
+    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t";
+const TRANSLATE_CLIENTS5_POST_URL: &str =
+    "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=ru";
+const LINGVA_INSTANCES: &[&str] = &["https://lingva.ml", "https://lingva.lunar.icu"];
+const MYMEMORY_API_URL: &str = "https://api.mymemory.translated.net/get";
+const MAX_TRANSLATE_BLOCK_CHARS: usize = 3500;
+const TRANSLATE_LINE_DELIMITER: &str = "\n|||\n";
+const TRANSLATE_BLOCK_PAUSE_MS: u64 = 250;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LyricsData {
@@ -1059,10 +1071,61 @@ fn translation_cache() -> &'static RwLock<HashMap<String, Vec<String>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct DiskTranslationCache {
+    entries: HashMap<String, Vec<String>>,
+    order: VecDeque<String>,
+}
+
+fn translation_disk_cache_path() -> PathBuf {
+    crate::auth::app_data_dir()
+        .join("cache")
+        .join("lyrics_translations.json")
+}
+
+fn translation_disk_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn load_translation_disk_cache() -> DiskTranslationCache {
+    let path = translation_disk_cache_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        return DiskTranslationCache::default();
+    };
+    serde_json::from_slice::<DiskTranslationCache>(&bytes).unwrap_or_default()
+}
+
+fn translation_disk_cache_get(key: &str) -> Option<Vec<String>> {
+    let _guard = translation_disk_lock().lock().ok()?;
+    let cache = load_translation_disk_cache();
+    cache.entries.get(key).cloned()
+}
+
+fn translation_disk_cache_put(key: String, lines: Vec<String>) {
+    let Ok(_guard) = translation_disk_lock().lock() else {
+        return;
+    };
+    let mut cache = load_translation_disk_cache();
+    if cache.entries.contains_key(&key) {
+        cache.order.retain(|k| k != &key);
+    }
+    cache.order.push_back(key.clone());
+    cache.entries.insert(key, lines);
+    while cache.order.len() > MAX_DISK_TRANSLATION_ENTRIES {
+        if let Some(oldest) = cache.order.pop_front() {
+            cache.entries.remove(&oldest);
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(&cache) {
+        let _ = write_atomic(&translation_disk_cache_path(), &bytes);
+    }
+}
+
 fn translation_cache_key(track_id: &str, source_lines: &[String]) -> String {
     let tid = track_id.trim();
     if !tid.is_empty() {
-        format!("id:{tid}|n:{}", source_lines.len())
+        format!("{tid}:ru")
     } else {
         let mut h: u64 = 0xcbf29ce484222325;
         for line in source_lines {
@@ -1073,7 +1136,7 @@ fn translation_cache_key(track_id: &str, source_lines: &[String]) -> String {
             h ^= 0xff;
             h = h.wrapping_mul(0x100000001b3);
         }
-        format!("hash:{h:016x}|n:{}", source_lines.len())
+        format!("hash:{h:016x}:ru")
     }
 }
 
@@ -1085,6 +1148,7 @@ fn extract_source_lines(lyrics: &LyricsData) -> Vec<String> {
     }
 }
 
+#[allow(dead_code)]
 fn build_translation_batches(
     indexed_lines: &[(usize, String)],
     max_url_len: usize,
@@ -1115,7 +1179,36 @@ fn build_translation_batches(
     batches
 }
 
-fn parse_google_translate_json(json: &serde_json::Value) -> Result<Vec<String>, String> {
+fn build_translation_char_batches(
+    indexed_lines: &[(usize, String)],
+    max_chars: usize,
+) -> Vec<Vec<(usize, String)>> {
+    let limit = max_chars.max(120);
+    let sep_chars = TRANSLATE_LINE_DELIMITER.chars().count();
+    let mut batches: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut current: Vec<(usize, String)> = Vec::new();
+    let mut current_chars: usize = 0;
+
+    for (idx, line) in indexed_lines {
+        let line_chars = line.chars().count();
+        let add_sep = if current.is_empty() { 0 } else { sep_chars };
+        if !current.is_empty() && current_chars + add_sep + line_chars > limit {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        if !current.is_empty() {
+            current_chars += sep_chars;
+        }
+        current_chars += line_chars;
+        current.push((*idx, line.clone()));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn parse_google_translate_raw(json: &serde_json::Value) -> Result<String, String> {
     let segments = json
         .get(0)
         .and_then(|v| v.as_array())
@@ -1127,7 +1220,12 @@ fn parse_google_translate_json(json: &serde_json::Value) -> Result<Vec<String>, 
             combined.push_str(piece);
         }
     }
+    Ok(combined)
+}
 
+#[allow(dead_code)]
+fn parse_google_translate_json(json: &serde_json::Value) -> Result<Vec<String>, String> {
+    let combined = parse_google_translate_raw(json)?;
     let normalized = combined.replace("\r\n", "\n");
     let trimmed = normalized.trim_end_matches('\n');
     if trimmed.is_empty() {
@@ -1139,87 +1237,336 @@ fn parse_google_translate_json(json: &serde_json::Value) -> Result<Vec<String>, 
         .collect())
 }
 
-async fn request_google_translate_lines(lines: &[&str]) -> Result<Vec<String>, String> {
-    if lines.is_empty() {
-        return Ok(Vec::new());
+fn parse_clients5_translate_raw(json: &serde_json::Value) -> Result<String, String> {
+    // clients5?client=dict-chrome-ex&sl=auto&tl=ru возвращает либо [["перевод", "en"]],
+    // либо ["перевод", "en"], либо массив сегментов.
+    let arr = json
+        .as_array()
+        .ok_or_else(|| "Неожиданный формат ответа clients5".to_string())?;
+    if arr.is_empty() {
+        return Err("Пустой ответ clients5".to_string());
     }
-    let joined = lines.join("\n");
-    let encoded = urlencoding::encode(&joined);
-    let url = format!("{TRANSLATE_URL_PREFIX}{encoded}");
+    if let Some(first_str) = arr[0].as_str() {
+        return Ok(first_str.to_string());
+    }
+    let mut combined = String::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            combined.push_str(s);
+        } else if let Some(inner) = item.as_array() {
+            if let Some(s) = inner.first().and_then(|v| v.as_str()) {
+                combined.push_str(s);
+            }
+        }
+    }
+    if combined.trim().is_empty() {
+        Err("Пустой текст ответа clients5".to_string())
+    } else {
+        Ok(combined)
+    }
+}
 
+fn parse_lingva_translate_raw(json: &serde_json::Value) -> Result<String, String> {
+    json.get("translation")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Пустой ответ Lingva".to_string())
+}
+
+fn parse_mymemory_translate_raw(json: &serde_json::Value) -> Result<String, String> {
+    let status_ok = json
+        .get("responseStatus")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .map(|s| s == 200)
+        .unwrap_or(false);
+    if !status_ok {
+        return Err("MyMemory вернул статус != 200".to_string());
+    }
+    let text = json
+        .get("responseData")
+        .and_then(|v| v.get("translatedText"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    if text.is_empty()
+        || text.contains("MYMEMORY WARNING")
+        || text.contains("PLEASE SELECT TWO DISTINCT LANGUAGES")
+    {
+        return Err("MyMemory вернул лимит/предупреждение".to_string());
+    }
+    Ok(text.to_string())
+}
+
+fn join_lines_with_delimiter(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|l| l.replace("|||", "|"))
+        .collect::<Vec<_>>()
+        .join(TRANSLATE_LINE_DELIMITER)
+}
+
+fn align_parts_to_count(mut parts: Vec<String>, expected: usize, originals: &[&str]) -> Vec<String> {
+    if expected == 0 {
+        return Vec::new();
+    }
+    if parts.len() == expected {
+        return parts;
+    }
+    if parts.len() > expected {
+        // Если переводчик вставил лишний перенос строки, склеиваем хвост в последнюю строку.
+        let tail = parts.split_off(expected - 1).join(" ");
+        parts.push(tail.trim().to_string());
+        return parts;
+    }
+    // Если строк чуть меньше — дополняем оригиналом, чтобы индексы всегда совпадали 1-к-1 без повторного спама HTTP.
+    while parts.len() < expected {
+        let fallback = originals.get(parts.len()).copied().unwrap_or_default();
+        parts.push(fallback.to_string());
+    }
+    parts
+}
+
+fn split_translated_block(raw: &str, originals: &[&str]) -> Vec<String> {
+    let expected = originals.len();
+    if expected == 0 {
+        return Vec::new();
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    if expected == 1 {
+        let single = normalized
+            .replace("|||", " ")
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return vec![if single.is_empty() {
+            originals[0].to_string()
+        } else {
+            single
+        }];
+    }
+
+    // 1. Основной способ: строго по разделителю `|||`
+    let by_delim: Vec<String> = normalized
+        .split("|||")
+        .map(|seg| {
+            seg.lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    if by_delim.len() == expected {
+        return by_delim;
+    }
+
+    // 2. Фолбэк: по переводам строк (игнорируя голые `|||`)
+    let by_nl: Vec<String> = normalized
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && *l != "|||")
+        .map(|l| l.replace("|||", "").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if by_nl.len() == expected {
+        return by_nl;
+    }
+
+    // 3. Выбираем наиболее близкое разбиение и аккуратно выравниваем длину 1-к-1
+    let delim_diff = by_delim.len().abs_diff(expected);
+    let nl_diff = by_nl.len().abs_diff(expected);
+    if by_delim.len() > 1 && delim_diff <= nl_diff {
+        align_parts_to_count(by_delim, expected, originals)
+    } else if !by_nl.is_empty() {
+        align_parts_to_count(by_nl, expected, originals)
+    } else {
+        align_parts_to_count(by_delim, expected, originals)
+    }
+}
+
+async fn request_google_gtx_post(lines: &[&str]) -> Result<Vec<String>, String> {
+    let joined = join_lines_with_delimiter(lines);
     let resp = http_client()
-        .get(&url)
+        .post(TRANSLATE_GTX_POST_URL)
+        .timeout(Duration::from_millis(4500))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .form(&[("q", joined.as_str())])
         .send()
         .await
-        .map_err(|e| format!("Ошибка сети при переводе: {e}"))?;
+        .map_err(|e| format!("gtx network: {e}"))?;
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("Сервис перевода вернул HTTP {status}"));
+        return Err(format!("gtx HTTP {status}"));
     }
-
     let json: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("Ошибка чтения ответа перевода: {e}"))?;
-
-    parse_google_translate_json(&json)
+        .map_err(|e| format!("gtx json: {e}"))?;
+    let raw = parse_google_translate_raw(&json)?;
+    Ok(split_translated_block(&raw, lines))
 }
 
-async fn translate_single_line(line: &str) -> Result<String, String> {
-    let translated = request_google_translate_lines(&[line]).await?;
-    let joined = translated
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if joined.is_empty() {
-        Ok(line.to_string())
-    } else {
-        Ok(joined)
+async fn request_google_clients5_post(lines: &[&str]) -> Result<Vec<String>, String> {
+    let joined = join_lines_with_delimiter(lines);
+    let resp = http_client()
+        .post(TRANSLATE_CLIENTS5_POST_URL)
+        .timeout(Duration::from_millis(4500))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .form(&[("q", joined.as_str())])
+        .send()
+        .await
+        .map_err(|e| format!("clients5 network: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("clients5 HTTP {status}"));
     }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("clients5 json: {e}"))?;
+    let raw = parse_clients5_translate_raw(&json)?;
+    Ok(split_translated_block(&raw, lines))
 }
 
-async fn translate_batch_aligned(lines: &[&str]) -> Result<Vec<String>, String> {
-    if lines.is_empty() {
-        return Ok(Vec::new());
-    }
-    if lines.len() == 1 {
-        return Ok(vec![translate_single_line(lines[0]).await?]);
-    }
-
-    let translated = request_google_translate_lines(lines).await?;
-    if translated.len() == lines.len() {
-        return Ok(translated);
-    }
-
-    // Если Google Translate склеил или разбил строки, откатываемся на мини-батчи по 3
-    // и при повторном несовпадении — на построчный перевод, чтобы индексы всегда совпадали 1-к-1.
+async fn request_lingva_instance(base_url: &str, lines: &[&str]) -> Result<Vec<String>, String> {
+    // Lingva принимает текст в URL-сегменте, поэтому режем на подблоки <= 1000 символов.
+    let indexed: Vec<(usize, String)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, (*s).to_string()))
+        .collect();
+    let sub_batches = build_translation_char_batches(&indexed, 1000);
     let mut out = Vec::with_capacity(lines.len());
-    if lines.len() > 3 {
-        for chunk in lines.chunks(3) {
-            if chunk.len() == 1 {
-                out.push(translate_single_line(chunk[0]).await?);
-            } else {
-                let chunk_tr = request_google_translate_lines(chunk).await?;
-                if chunk_tr.len() == chunk.len() {
-                    out.extend(chunk_tr);
-                } else {
-                    for &single in chunk {
-                        out.push(translate_single_line(single).await?);
-                    }
-                }
-            }
+
+    for (bi, sub) in sub_batches.iter().enumerate() {
+        if bi > 0 {
+            tokio::time::sleep(Duration::from_millis(180)).await;
         }
-    } else {
-        for &single in lines {
-            out.push(translate_single_line(single).await?);
+        let sub_refs: Vec<&str> = sub.iter().map(|(_, s)| s.as_str()).collect();
+        let joined = join_lines_with_delimiter(&sub_refs);
+        let encoded = urlencoding::encode(&joined);
+        let url = format!("{base_url}/api/v1/auto/ru/{encoded}");
+        let resp = http_client()
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|e| format!("lingva({base_url}) network: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("lingva({base_url}) HTTP {status}"));
         }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("lingva({base_url}) json: {e}"))?;
+        let raw = parse_lingva_translate_raw(&json)?;
+        out.extend(split_translated_block(&raw, &sub_refs));
     }
     Ok(out)
 }
 
-/// Переводит текст песни на русский язык (1-click перевод) с кэшированием в памяти.
+async fn request_mymemory(lines: &[&str]) -> Result<Vec<String>, String> {
+    // MyMemory имеет лимит 500 символов на один запрос — режем на компактные блоки <= 420 символов.
+    let indexed: Vec<(usize, String)> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, (*s).to_string()))
+        .collect();
+    let sub_batches = build_translation_char_batches(&indexed, 420);
+    let mut out = Vec::with_capacity(lines.len());
+
+    for (bi, sub) in sub_batches.iter().enumerate() {
+        if bi > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let sub_refs: Vec<&str> = sub.iter().map(|(_, s)| s.as_str()).collect();
+        let joined = join_lines_with_delimiter(&sub_refs);
+        let url = format!(
+            "{MYMEMORY_API_URL}?q={}&langpair=en|ru",
+            urlencoding::encode(&joined)
+        );
+        let resp = http_client()
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|e| format!("mymemory network: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("mymemory HTTP {status}"));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("mymemory json: {e}"))?;
+        let raw = parse_mymemory_translate_raw(&json)?;
+        out.extend(split_translated_block(&raw, &sub_refs));
+    }
+    Ok(out)
+}
+
+async fn translate_block_with_fallbacks(lines: &[&str]) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Основной: Google Translate gtx через POST (без лимита длины URL)
+    match request_google_gtx_post(lines).await {
+        Ok(res) if res.len() == lines.len() => return Ok(res),
+        Ok(_) => errors.push("gtx count mismatch".to_string()),
+        Err(e) => {
+            eprintln!("[Translate] {e}");
+            errors.push(e);
+        }
+    }
+
+    // 2. Фолбэк 1: clients5.google.com dict-chrome-ex через POST
+    match request_google_clients5_post(lines).await {
+        Ok(res) if res.len() == lines.len() => return Ok(res),
+        Ok(_) => errors.push("clients5 count mismatch".to_string()),
+        Err(e) => {
+            eprintln!("[Translate] {e}");
+            errors.push(e);
+        }
+    }
+
+    // 3. Фолбэк 2: публичные инстансы Lingva (таймаут 4s)
+    for instance in LINGVA_INSTANCES {
+        match request_lingva_instance(instance, lines).await {
+            Ok(res) if res.len() == lines.len() => return Ok(res),
+            Ok(_) => errors.push(format!("lingva({instance}) count mismatch")),
+            Err(e) => {
+                eprintln!("[Translate] {e}");
+                errors.push(e);
+            }
+        }
+    }
+
+    // 4. Фолбэк 3: MyMemory API (таймаут 4s)
+    match request_mymemory(lines).await {
+        Ok(res) if res.len() == lines.len() => return Ok(res),
+        Ok(_) => errors.push("mymemory count mismatch".to_string()),
+        Err(e) => {
+            eprintln!("[Translate] {e}");
+            errors.push(e);
+        }
+    }
+
+    Err(format!(
+        "Не удалось перевести текст (все провайдеры недоступны: {})",
+        errors.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+    ))
+}
+
+/// Переводит текст песни на русский язык пакетно (1–2 запроса вместо 50) с цепочкой фолбэков
+/// при 429/403/5xx и кэшированием в памяти и на диске по ключу `"{track_id}:ru"`.
 /// Индексы возвращаемого `Vec<String>` строго 1-к-1 соответствуют `lyrics.synced`
 /// (если не пуст) либо `lyrics.plain.lines()`. Пустые/пробельные строки сохраняются как `""`.
 #[allow(dead_code)]
@@ -1233,9 +1580,23 @@ pub async fn translate_lyrics_to_ru(
     }
 
     let cache_key = translation_cache_key(track_id, &source_lines);
+
+    // 1. Кэш в памяти
     if let Some(cached) = translation_cache().read().await.get(&cache_key).cloned() {
         if cached.len() == source_lines.len() {
             return Ok(cached);
+        }
+    }
+
+    // 2. Кэш на диске (`cache/lyrics_translations.json`)
+    let disk_key = cache_key.clone();
+    if let Ok(Some(disk_cached)) =
+        tokio::task::spawn_blocking(move || translation_disk_cache_get(&disk_key)).await
+    {
+        if disk_cached.len() == source_lines.len() {
+            let mut mem = translation_cache().write().await;
+            mem.insert(cache_key, disk_cached.clone());
+            return Ok(disk_cached);
         }
     }
 
@@ -1257,10 +1618,14 @@ pub async fn translate_lyrics_to_ru(
         return Ok(result);
     }
 
-    let batches = build_translation_batches(&indexed_non_empty, MAX_TRANSLATE_URL_LEN);
-    for batch in batches {
+    // Пакетный перевод: склеиваем в 1–2 блока до 3500 символов через `\n|||\n` с паузой 250ms между блоками
+    let batches = build_translation_char_batches(&indexed_non_empty, MAX_TRANSLATE_BLOCK_CHARS);
+    for (bi, batch) in batches.into_iter().enumerate() {
+        if bi > 0 {
+            tokio::time::sleep(Duration::from_millis(TRANSLATE_BLOCK_PAUSE_MS)).await;
+        }
         let refs: Vec<&str> = batch.iter().map(|(_, s)| s.as_str()).collect();
-        let translated = translate_batch_aligned(&refs).await?;
+        let translated = translate_block_with_fallbacks(&refs).await?;
         for ((orig_idx, _), tr_line) in batch.into_iter().zip(translated.into_iter()) {
             result[orig_idx] = tr_line;
         }
@@ -1273,8 +1638,12 @@ pub async fn translate_lyrics_to_ru(
                 cache.remove(&victim);
             }
         }
-        cache.insert(cache_key, result.clone());
+        cache.insert(cache_key.clone(), result.clone());
     }
+
+    let disk_val = result.clone();
+    let _ = tokio::task::spawn_blocking(move || translation_disk_cache_put(cache_key, disk_val))
+        .await;
 
     Ok(result)
 }
@@ -1515,6 +1884,80 @@ mod tests {
             extract_source_lines(&plain_lyrics),
             vec!["First line", "", "Third line"]
         );
+    }
+
+    #[test]
+    fn splits_delimiter_aligned_translation_cleanly() {
+        let originals = ["Hello world", "How are you", "Good night"];
+        let raw = "Привет мир\n|||\nКак дела\n|||\nСпокойной ночи";
+        let split = super::split_translated_block(raw, &originals);
+        assert_eq!(split, vec!["Привет мир", "Как дела", "Спокойной ночи"]);
+
+        // Даже если переводчик убрал переводы строк вокруг `|||`
+        let raw_inline = "Привет мир ||| Как дела ||| Спокойной ночи";
+        let split2 = super::split_translated_block(raw_inline, &originals);
+        assert_eq!(split2, vec!["Привет мир", "Как дела", "Спокойной ночи"]);
+
+        // Батчинг по 3500 символов собирает песню в 1-2 блока
+        let indexed: Vec<(usize, String)> = (0..50)
+            .map(|i| (i, format!("Short lyric line number {i} in English")))
+            .collect();
+        let char_batches = super::build_translation_char_batches(&indexed, 3500);
+        assert_eq!(char_batches.len(), 1);
+    }
+
+    #[test]
+    fn parses_clients5_lingva_and_mymemory_json() {
+        let c5_a = serde_json::json!([["Привет\n|||\nМир", "en"]]);
+        assert_eq!(
+            super::parse_clients5_translate_raw(&c5_a).unwrap(),
+            "Привет\n|||\nМир"
+        );
+        let c5_b = serde_json::json!(["Привет мир", "en"]);
+        assert_eq!(
+            super::parse_clients5_translate_raw(&c5_b).unwrap(),
+            "Привет мир"
+        );
+        let lingva = serde_json::json!({ "translation": "Привет мир" });
+        assert_eq!(
+            super::parse_lingva_translate_raw(&lingva).unwrap(),
+            "Привет мир"
+        );
+        let mm_ok = serde_json::json!({
+            "responseStatus": 200,
+            "responseData": { "translatedText": "Привет мир" }
+        });
+        assert_eq!(
+            super::parse_mymemory_translate_raw(&mm_ok).unwrap(),
+            "Привет мир"
+        );
+        let mm_warn = serde_json::json!({
+            "responseStatus": 200,
+            "responseData": { "translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS" }
+        });
+        assert!(super::parse_mymemory_translate_raw(&mm_warn).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_translate_lyrics_no_429() {
+        let lyr = LyricsData {
+            synced: vec![
+                (1.0, "Never gonna give you up".into()),
+                (3.0, "Never gonna let you down".into()),
+                (5.0, "Never gonna run around and desert you".into()),
+                (7.0, "Never gonna make you cry".into()),
+            ],
+            plain: String::new(),
+            instrumental: false,
+            source: "LRCLIB".into(),
+        };
+        let res = super::translate_lyrics_to_ru("live_test_rick_v12010", &lyr)
+            .await
+            .expect("live translation should succeed without 429");
+        println!("LIVE TRANSLATE RU: {res:?}");
+        assert_eq!(res.len(), 4);
+        assert!(res.iter().all(|s| !s.trim().is_empty()));
     }
 
     #[tokio::test]

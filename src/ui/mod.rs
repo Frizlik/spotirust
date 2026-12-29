@@ -1571,6 +1571,9 @@ impl AppState {
         let mut tr_sig = self.translated_lyrics;
         let mut load_sig = self.translation_loading;
 
+        if *load_sig.read() {
+            return;
+        }
         if *show_sig.read() {
             show_sig.set(false);
             return;
