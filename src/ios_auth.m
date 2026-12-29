@@ -287,6 +287,25 @@ static BOOL gLastKnownPlaying = NO;
 static double gNowPlayingUpdatedAt = 0.0;
 static __weak WKWebView *gMainWebView = nil;
 
+static UIColor *spotirust_bg_color(void) {
+    return [UIColor colorWithRed:0.0706 green:0.0706 blue:0.0706 alpha:1.0]; // #121212
+}
+
+static void spotirust_apply_window_bg(void) {
+    UIColor *bg = spotirust_bg_color();
+    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            w.backgroundColor = bg;
+            if (w.rootViewController && w.rootViewController.view) {
+                w.rootViewController.view.backgroundColor = bg;
+            }
+        }
+    }
+}
+
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 
 static void spotirust_media_init_globals(void) {
@@ -710,6 +729,19 @@ void spotirust_ios_configure_audio(void) {
                                 }
                             }
                         }];
+            [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            // Безопасно красим фон окна в #121212 и сразу будим GPU-композитинг БЕЗ reload() и БЕЗ setCategory!
+                            spotirust_apply_window_bg();
+                            WKWebView *wv = gMainWebView;
+                            if (wv) {
+                                [wv setNeedsLayout];
+                                [wv setNeedsDisplay];
+                            }
+                        }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                             object:nil
                              queue:[NSOperationQueue mainQueue]
@@ -779,8 +811,12 @@ void spotirust_ios_configure_audio(void) {
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {
+        UIColor *bg = spotirust_bg_color();
         if (cfg.websiteDataStore.isPersistent) {
             gMainWebView = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                spotirust_apply_window_bg();
+            });
         }
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
@@ -790,9 +826,14 @@ void spotirust_ios_configure_audio(void) {
         if (self.scrollView.pinchGestureRecognizer) {
             self.scrollView.pinchGestureRecognizer.enabled = NO;
         }
+        // Оставляем opaque = NO (как в стабильных сборках), но меняем подложку с чисто чёрного
+        // на #121212, чтобы при пробуждении GPU-слоя не вспыхивал чёрный экран.
         self.opaque = NO;
-        self.backgroundColor = [UIColor blackColor];
-        self.scrollView.backgroundColor = [UIColor blackColor];
+        self.backgroundColor = bg;
+        self.scrollView.backgroundColor = bg;
+        if (@available(iOS 15.0, *)) {
+            self.underPageBackgroundColor = bg;
+        }
     }
     return self;
 }

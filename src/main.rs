@@ -385,6 +385,7 @@ window.__spDeck = window.__spDeck || (function() {
     let stallTimer = null;
     let loadingNotifiedReqId = -1;
     let suppressPauseNotify = false;
+    let suppressPauseUntilMs = 0;
     let lastPauseCaller = 'external/os';
     let lastPauseStack = '';
     let lastInputFocusMs = 0;
@@ -950,14 +951,18 @@ window.__spDeck = window.__spDeck || (function() {
     function unlockDecks() {
         resumeAnalyser();
         const activeEl = getAudio(activeDeck);
+        const alreadyUnlocked = IS_IOS ? !!deckUnlocked[activeDeck] : (deckUnlocked[0] && deckUnlocked[1]);
         // Никогда не трогаем деки, если они уже разблокированы или сейчас идёт воспроизведение!
-        if ((deckUnlocked[0] && deckUnlocked[1]) || (activeEl && !activeEl.paused)) {
+        // На iOS используем только activeDeck (деку 0) и НИКОГДА не трогаем деку 1 SILENT_WAV'ом,
+        // чтобы не перехватывать единственную медиа-сессию WKWebView при переключении трека в плейлисте.
+        if (alreadyUnlocked || (activeEl && !activeEl.paused)) {
             if (activeEl && !activeEl.paused) {
                 deckUnlocked[activeDeck] = true;
             }
             return;
         }
-        [0, 1].forEach((idx) => {
+        const indices = IS_IOS ? [activeDeck] : [0, 1];
+        indices.forEach((idx) => {
             const el = getAudio(idx);
             if (!el) return;
             try {
@@ -1041,9 +1046,10 @@ window.__spDeck = window.__spDeck || (function() {
         }, 4000);
     }
 
-    function safePlay(el, reqId) {
+    function safePlay(el, reqId, retryCount) {
         if (!el) return;
         const expectedReq = reqId != null ? reqId : currentReqId;
+        const attempt = retryCount || 0;
         try {
             const pr = el.play();
             if (pr && typeof pr.then === 'function') {
@@ -1058,20 +1064,31 @@ window.__spDeck = window.__spDeck || (function() {
                     }
                 }).catch((err) => {
                     if (expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
-                    clearStallWatchdog();
                     if (!err) return;
                     const name = String(err.name || 'PlayError');
                     const msg = String(err.message || err);
                     const src = String(el.currentSrc || el.getAttribute('src') || '');
                     const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
-                    if (name === 'AbortError') {
-                        // Не переводим UI в паузу при AbortError во время пробуждения WKWebView —
-                        // следующий таймер авто-восстановления спокойно запустит воспроизведение.
+                    if (name === 'AbortError' || (IS_IOS && name === 'NotAllowedError')) {
+                        // При быстром переключении трека на iOS el.play() может получить AbortError —
+                        // автоматически повторяем запуск (120ms / 320ms / 750ms), чтобы трек стартовал с 1 тапа!
+                        if (shouldBePlaying && !userPaused && attempt < 3) {
+                            const delays = [120, 320, 750];
+                            setTimeout(() => {
+                                if (expectedReq !== currentReqId || !shouldBePlaying || userPaused || el !== getAudio(activeDeck)) return;
+                                if (el.paused && !el.ended) {
+                                    safePlay(el, expectedReq, attempt + 1);
+                                }
+                            }, delays[attempt]);
+                            return;
+                        }
+                        clearStallWatchdog();
                         if (!IS_IOS && shouldBePlaying && el.paused) {
                             triggerState(false);
                         }
                         return;
                     }
+                    clearStallWatchdog();
                     if (name === 'NotSupportedError') {
                         fallbackOrRetryActiveDeck(el, expectedReq, 'NotSupportedError');
                         return;
@@ -1414,6 +1431,7 @@ window.__spDeck = window.__spDeck || (function() {
         if (!a) return;
         const prevSuppress = suppressPauseNotify;
         suppressPauseNotify = true;
+        suppressPauseUntilMs = Date.now() + 300;
         notePauseReason('resetAudioDeck_' + idx);
         try {
             a.pause();
@@ -1746,7 +1764,7 @@ window.__spDeck = window.__spDeck || (function() {
 
         const onFirstGesture = () => {
             unlockDecks();
-            if (!IS_IOS || (deckUnlocked[0] && deckUnlocked[1])) {
+            if (!IS_IOS || deckUnlocked[activeDeck]) {
                 document.removeEventListener('touchstart', onFirstGesture, true);
                 document.removeEventListener('click', onFirstGesture, true);
             }
@@ -1814,12 +1832,23 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!el.paused) {
                     syncMediaSessionPosition(true);
                     pushNativeMediaSync(true);
+                } else if (shouldBePlaying && !userPaused && !el.ended) {
+                    const src = el.getAttribute('src') || '';
+                    if (src && !src.startsWith('data:audio/wav') && (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId)) {
+                        safePlay(el, currentReqId);
+                    }
                 }
             });
             el.addEventListener('loadeddata', () => {
                 if (el !== getAudio(activeDeck)) return;
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
+                }
+                if (shouldBePlaying && !userPaused && el.paused && !el.ended) {
+                    const src = el.getAttribute('src') || '';
+                    if (src && !src.startsWith('data:audio/wav') && (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId)) {
+                        safePlay(el, currentReqId);
+                    }
                 }
             });
             el.addEventListener('canplay', () => {
@@ -1937,17 +1966,22 @@ window.__spDeck = window.__spDeck || (function() {
             });
             el.addEventListener('pause', () => {
                 if (el !== getAudio(activeDeck)) return;
-                if (el.ended || fading) return;
+                if (el.ended || fading || !el.paused) return;
                 const src = el.getAttribute('src') || '';
                 if (!src || src.startsWith('data:audio/wav')) return;
                 const curT = isFinite(el.currentTime) ? el.currentTime.toFixed(2) : '0.00';
                 const callerSnapshot = lastPauseCaller;
+                const isInternalSwitchPause = suppressPauseNotify
+                    || Date.now() < suppressPauseUntilMs
+                    || callerSnapshot === 'stopAll'
+                    || callerSnapshot === 'playNow_replace'
+                    || callerSnapshot.startsWith('resetAudioDeck_');
                 logDeckLine(
-                    '[Deck] pause event (userPaused=' + userPaused + ', tab=' + currentTab + ', active=' + activeDeck + ', gen=' + currentReqId + ', time=' + curT + 's, shouldPlay=' + shouldBePlaying + ', reason=' + callerSnapshot + ', stack=' + (lastPauseStack || 'native/browser') + ')'
+                    '[Deck] pause event (userPaused=' + userPaused + ', tab=' + currentTab + ', active=' + activeDeck + ', gen=' + currentReqId + ', time=' + curT + 's, shouldPlay=' + shouldBePlaying + ', reason=' + callerSnapshot + ', internal=' + isInternalSwitchPause + ', stack=' + (lastPauseStack || 'native/browser') + ')'
                 );
                 lastPauseCaller = 'external/os';
                 lastPauseStack = '';
-                if (suppressPauseNotify) return;
+                if (isInternalSwitchPause) return;
 
                 // Защита на iOS WKWebView: если пользователь НЕ нажимал Pause (userPaused === false)
                 // и системная пауза прилетела неожиданно при смене вкладки («Поиск»), фокусе <input>
@@ -2151,17 +2185,35 @@ window.__spDeck = window.__spDeck || (function() {
             nextAudioReady = false;
             deckTrackIds = ['', ''];
             deckFallbacks = [[], []];
-            // Мгновенно ставим ОБЕ деки на паузу и очищаем src, чтобы прошлый трек никогда не мог доигрывать
+            // Мгновенно ставим ОБЕ деки на паузу, чтобы прошлый трек никогда не мог доигрывать.
+            // На iOS при переключении на новый трек (activeTrackId задан) не сносим src/load() на активной деке,
+            // чтобы сохранить разблокированную сессию <audio> и не запускать асинхронную гонку emptied/abort с playNow!
+            const keepIosActiveEl = IS_IOS && !!activeTrackId;
             suppressPauseNotify = true;
+            suppressPauseUntilMs = Date.now() + 300;
             notePauseReason('stopAll');
             try {
                 const d0 = getAudio(0);
                 const d1 = getAudio(1);
                 if (d0) {
-                    try { d0.pause(); d0.currentTime = 0; d0.removeAttribute('src'); d0.load(); } catch (_) {}
+                    try {
+                        if (!d0.paused) d0.pause();
+                        try { d0.currentTime = 0; } catch (_) {}
+                        if (!(keepIosActiveEl && activeDeck === 0)) {
+                            d0.removeAttribute('src');
+                            d0.load();
+                        }
+                    } catch (_) {}
                 }
                 if (d1) {
-                    try { d1.pause(); d1.currentTime = 0; d1.removeAttribute('src'); d1.load(); } catch (_) {}
+                    try {
+                        if (!d1.paused) d1.pause();
+                        try { d1.currentTime = 0; } catch (_) {}
+                        if (!(keepIosActiveEl && activeDeck === 1)) {
+                            d1.removeAttribute('src');
+                            d1.load();
+                        }
+                    } catch (_) {}
                 }
                 setDeckGain(0, 0, true);
                 setDeckGain(1, 0, true);
@@ -2193,7 +2245,8 @@ window.__spDeck = window.__spDeck || (function() {
                     return false;
                 }
                 const srcObj = preloadedNextSourced;
-                this.stopAll(id, reqTid);
+                currentReqId = id;
+                activeTrackId = reqTid;
                 this.playNow(srcObj, id, 0, 0, reqTid);
                 return true;
             }
@@ -2305,15 +2358,22 @@ window.__spDeck = window.__spDeck || (function() {
             if (!cur) return;
             initAudioGraphOnce();
             resumeAnalyser();
-            suppressPauseNotify = true;
-            notePauseReason('playNow_replace');
-            try { cur.pause(); } catch (_) {}
-            finally { suppressPauseNotify = false; }
+            suppressPauseUntilMs = Date.now() + 300;
+            if (!cur.paused) {
+                suppressPauseNotify = true;
+                notePauseReason('playNow_replace');
+                try { cur.pause(); } catch (_) {}
+                finally { suppressPauseNotify = false; }
+            }
             deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
             deckTrackIds[activeDeck] = activeTrackId;
             setDeckGain(activeDeck, masterVol / 100, true);
-            cur.src = sourced.streamUrl;
-            cur.load();
+            const prevSrc = cur.getAttribute('src') || '';
+            if (prevSrc === sourced.streamUrl) {
+                cur.load();
+            } else {
+                cur.src = sourced.streamUrl;
+            }
             if (seekAfter > 0) {
                 const onMeta = () => {
                     try {
@@ -2328,7 +2388,7 @@ window.__spDeck = window.__spDeck || (function() {
             userPaused = false;
             shouldBePlaying = true;
             armStallWatchdog(cur, currentReqId);
-            safePlay(cur, currentReqId);
+            safePlay(cur, currentReqId, 0);
         },
         preloadNext(sourced, reqId, trackId) {
             ensureAudioListeners();

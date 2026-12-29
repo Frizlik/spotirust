@@ -949,6 +949,8 @@ body.dynamic-theme .home-grad,
   .quick-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 899px) {
+  /* Совпадаем фоном с нативной подложкой WKWebView (#121212), чтобы не было чёрной вспышки при возврате */
+  html, body, .shell { background: var(--background-base); }
   /* Скрываем все скроллбары на мобильных + единые отступы 16px */
   *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
   * { scrollbar-width: none !important; }
