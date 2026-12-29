@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'IOS_INSTALL_GUIDE.md'
+      - 'assets/readme-banner.svg'
     tags:
       - 'v*'
 
@@ -306,4 +311,14 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### 📥 Скачать сборки / Downloads
+
+            | Платформа | Формат | Установка |
+            | :--- | :---: | :--- |
+            | **Windows 10/11 (x64)** | `.exe` | Запустите установщик из **Assets** ниже |
+            | **Android 10–16 (ARM64)** | `.apk` | Установите файл из **Assets** ниже |
+            | **iOS 15+ (ARM64)** | `.ipa` | См. инструкцию в [IOS_INSTALL_GUIDE.md](https://github.com/Frizlik/spotirust/blob/main/IOS_INSTALL_GUIDE.md) |
+
+            > **Примечание / Disclaimer:** SpotiRust — независимый некоммерческий open-source проект для личного и образовательного использования, не связанный со сторонними музыкальными сервисами или правообладателями. Все товарные знаки принадлежат их законным владельцам. Релиз не содержит защищённого авторским правом контента.
           files: release_assets/*
