@@ -279,23 +279,29 @@ fn parse_hotkey_spec(spec: &str) -> Result<ParsedHotkey, String> {
 }
 
 /// Generates a crisp 32x32 anti-aliased RGBA SpotiRust emblem:
-/// a `#1DB954` green circle containing three dark curved horizontal wave bars.
+/// a dark slate rounded circle (`#0F172A`) with a 5-bar emerald-cyan equalizer.
 #[cfg(any(all(not(target_os = "android"), target_os = "windows"), test))]
 fn generate_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     const SIZE: u32 = 32;
     const SUBSAMPLES: u32 = 4;
     const CENTER: f32 = 16.0;
     const CIRCLE_RADIUS: f32 = 14.8;
+    const RING_INNER: f32 = 13.6;
 
-    // Three circular-arc sound waves: (arc_center_y, arc_radius, max_half_angle_rad, half_thickness)
-    const WAVES: [(f32, f32, f32, f32); 3] = [
-        (32.6, 22.0, 0.42, 1.45), // top wave (widest)
-        (35.6, 20.0, 0.38, 1.25), // middle wave
-        (38.4, 18.0, 0.34, 1.10), // bottom wave (narrowest)
+    // Five vertical pill equalizer bars: (center_x, half_height)
+    const BARS: [(f32, f32); 5] = [
+        (8.0, 3.2),
+        (12.0, 6.8),
+        (16.0, 9.2),
+        (20.0, 5.8),
+        (24.0, 2.8),
     ];
+    const BAR_HALF_W: f32 = 1.15;
 
-    const GREEN_RGB: [f32; 3] = [29.0, 185.0, 84.0]; // #1DB954
-    const DARK_RGB: [f32; 3] = [18.0, 18.0, 18.0]; // #121212
+    const BG_RGB: [f32; 3] = [15.0, 23.0, 42.0]; // #0F172A
+    const RING_RGB: [f32; 3] = [16.0, 185.0, 129.0]; // #10B981
+    const CYAN_RGB: [f32; 3] = [34.0, 211.0, 238.0]; // #22D3EE
+    const EMERALD_RGB: [f32; 3] = [52.0, 211.0, 153.0]; // #34D399
 
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     let inv_sub = 1.0 / (SUBSAMPLES as f32);
@@ -315,26 +321,43 @@ fn generate_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
 
                     let dx_c = px - CENTER;
                     let dy_c = py - CENTER;
-                    if dx_c * dx_c + dy_c * dy_c > CIRCLE_RADIUS * CIRCLE_RADIUS {
+                    let dist_c_sq = dx_c * dx_c + dy_c * dy_c;
+                    if dist_c_sq > CIRCLE_RADIUS * CIRCLE_RADIUS {
                         continue;
                     }
 
-                    let mut in_wave = false;
-                    for &(arc_cy, arc_r, max_angle, half_thick) in &WAVES {
-                        let dx = px - CENTER;
-                        let dy = py - arc_cy;
-                        let angle = dx.atan2(-dy).clamp(-max_angle, max_angle);
-                        let closest_x = CENTER + arc_r * angle.sin();
-                        let closest_y = arc_cy - arc_r * angle.cos();
-                        let dist_sq =
-                            (px - closest_x) * (px - closest_x) + (py - closest_y) * (py - closest_y);
-                        if dist_sq <= half_thick * half_thick {
-                            in_wave = true;
-                            break;
+                    let mut in_bar = false;
+                    for &(bx, bh) in &BARS {
+                        let dx = (px - bx).abs();
+                        let dy = (py - CENTER).abs();
+                        if dx <= BAR_HALF_W && dy <= bh {
+                            // Rounded top/bottom pill caps
+                            let cap_y = (bh - BAR_HALF_W).max(0.0);
+                            if dy <= cap_y {
+                                in_bar = true;
+                                break;
+                            } else {
+                                let cd = dy - cap_y;
+                                if dx * dx + cd * cd <= BAR_HALF_W * BAR_HALF_W {
+                                    in_bar = true;
+                                    break;
+                                }
+                            }
                         }
                     }
 
-                    let rgb = if in_wave { DARK_RGB } else { GREEN_RGB };
+                    let rgb = if in_bar {
+                        let t = (px / SIZE as f32).clamp(0.0, 1.0);
+                        [
+                            CYAN_RGB[0] + (EMERALD_RGB[0] - CYAN_RGB[0]) * t,
+                            CYAN_RGB[1] + (EMERALD_RGB[1] - CYAN_RGB[1]) * t,
+                            CYAN_RGB[2] + (EMERALD_RGB[2] - CYAN_RGB[2]) * t,
+                        ]
+                    } else if dist_c_sq >= RING_INNER * RING_INNER {
+                        RING_RGB
+                    } else {
+                        BG_RGB
+                    };
                     acc_r += rgb[0];
                     acc_g += rgb[1];
                     acc_b += rgb[2];
@@ -817,14 +840,13 @@ mod tests {
         // Top-left corner (0, 0) must be fully transparent.
         assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
 
-        // Inside the green circle (e.g. (16, 5)) must be opaque Spotify green (#1DB954).
-        let green_idx = (5 * 32 + 16) * 4;
-        assert_eq!(&rgba[green_idx..green_idx + 4], &[29, 185, 84, 255]);
+        // Inside the dark slate circle away from bars (e.g. (16, 4)) must be opaque #0F172A.
+        let bg_idx = (4 * 32 + 16) * 4;
+        assert_eq!(&rgba[bg_idx..bg_idx + 4], &[15, 23, 42, 255]);
 
-        // Centers of the three dark horizontal waves (top, middle, bottom) must be opaque #121212.
-        for &(wx, wy) in &[(16, 10), (16, 15), (16, 20)] {
-            let wave_idx = (wy * 32 + wx) * 4;
-            assert_eq!(&rgba[wave_idx..wave_idx + 4], &[18, 18, 18, 255]);
-        }
+        // Center of the middle equalizer bar (16, 16) must be opaque bright emerald/cyan.
+        let bar_idx = (16 * 32 + 16) * 4;
+        assert_eq!(rgba[bar_idx + 3], 255);
+        assert!(rgba[bar_idx + 1] > 180, "expected bright green channel on center bar");
     }
 }

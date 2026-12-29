@@ -185,11 +185,11 @@ pub async fn check_for_updates(repo_raw: &str) -> Result<Option<UpdateInfo>, Str
         Some(a) => (a.download_url.clone(), a.name.clone()),
         None => {
             #[cfg(target_os = "android")]
-            let fallback_name = "Spotify-Android16-Signed.apk";
+            let fallback_name = "SpotiRust-Android16-Signed.apk";
             #[cfg(target_os = "ios")]
             let fallback_name = "SpotiRust-iOS.ipa";
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let fallback_name = "Spotify-PC-Setup.exe";
+            let fallback_name = "SpotiRust-Windows-Setup.exe";
             (
                 format!(
                     "https://github.com/{repo}/releases/download/{}/{fallback_name}",
@@ -334,13 +334,15 @@ mod tests {
             None
         );
 
-        let html = r#"<a href="/Frizlik/spotirust/releases/download/v1.13.1/Spotify-PC-Setup.exe">Setup</a><a href="/Frizlik/spotirust/releases/download/v1.13.1/Spotify-Android16-Signed.apk">APK</a>"#;
+        let html = r#"<a href="/Frizlik/spotirust/releases/download/v1.20.9/SpotiRust-Windows-Setup.exe">Setup</a><a href="/Frizlik/spotirust/releases/download/v1.20.9/SpotiRust-Android16-Signed.apk">APK</a><a href="/Frizlik/spotirust/releases/download/v1.20.9/SpotiRust-iOS.ipa">IPA</a>"#;
         let assets = parse_expanded_assets(html);
-        assert_eq!(assets.len(), 2);
-        assert_eq!(assets[0].name, "Spotify-PC-Setup.exe");
+        assert_eq!(assets.len(), 3);
+        assert_eq!(assets[0].name, "SpotiRust-Windows-Setup.exe");
         assert_eq!(
             assets[0].download_url,
-            "https://github.com/Frizlik/spotirust/releases/download/v1.13.1/Spotify-PC-Setup.exe"
+            "https://github.com/Frizlik/spotirust/releases/download/v1.20.9/SpotiRust-Windows-Setup.exe"
         );
+        let picked = super::pick_platform_asset(&assets).expect("platform asset picked");
+        assert!(picked.name.ends_with(".exe") || picked.name.ends_with(".apk") || picked.name.ends_with(".ipa"));
     }
 }

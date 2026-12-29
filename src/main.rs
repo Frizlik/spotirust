@@ -106,7 +106,7 @@ fn main() {
         .with_close_behaviour(close_beh)
         .with_window(
             WindowBuilder::new()
-                .with_title("Spotify")
+                .with_title("SpotiRust")
                 .with_inner_size(LogicalSize::new(1380.0, 880.0)),
         );
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);

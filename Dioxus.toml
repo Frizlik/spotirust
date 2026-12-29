@@ -1,5 +1,5 @@
 [application]
-name = "Spotify"
+name = "SpotiRust"
 default_platform = "desktop"
 
 [bundle]

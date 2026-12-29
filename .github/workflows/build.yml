@@ -41,12 +41,12 @@ jobs:
           $exe = Get-ChildItem -Path target/dx/spotirust -Recurse -Filter *-setup.exe | Where-Object { $_.FullName -match "nsis" } | Select-Object -First 1
           if (-not $exe) { throw "NSIS setup .exe not found under target/dx/spotirust" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item $exe.FullName dist/Spotify-PC-Setup.exe -Force
-          Get-Item dist/Spotify-PC-Setup.exe
+          Copy-Item $exe.FullName dist/SpotiRust-Windows-Setup.exe -Force
+          Get-Item dist/SpotiRust-Windows-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Spotify-PC-Setup
-          path: dist/Spotify-PC-Setup.exe
+          name: SpotiRust-Windows-Setup
+          path: dist/SpotiRust-Windows-Setup.exe
 
   build-android:
     name: Android 16 ARM64 (.apk)
@@ -192,12 +192,12 @@ jobs:
           mkdir -p dist
           keytool -genkey -v -keystore release.keystore -alias spotirust -keyalg RSA -keysize 2048 -validity 10000 -storepass 123456 -keypass 123456 -dname "CN=SpotiRust,O=Local,C=RU"
           $ANDROID_HOME/build-tools/35.0.0/zipalign -f -p 4 "$APK_FILE" aligned.apk
-          $ANDROID_HOME/build-tools/35.0.0/apksigner sign --ks release.keystore --ks-pass pass:123456 --out dist/Spotify-Android16-Signed.apk aligned.apk
-          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose dist/Spotify-Android16-Signed.apk
+          $ANDROID_HOME/build-tools/35.0.0/apksigner sign --ks release.keystore --ks-pass pass:123456 --out dist/SpotiRust-Android16-Signed.apk aligned.apk
+          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose dist/SpotiRust-Android16-Signed.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Spotify-Android16-APK
-          path: dist/Spotify-Android16-Signed.apk
+          name: SpotiRust-Android16-APK
+          path: dist/SpotiRust-Android16-Signed.apk
 
   build-ios:
     name: iOS ARM64 (.ipa)
@@ -269,7 +269,8 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p dist
-          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa 1.20.1 assets/icon.png target/ios_widget/SpotiRustWidget.appex 2>&1 | tee /tmp/ios_pack.log; then
+          APP_VER=$(python3 -c "import re; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', open('Cargo.toml').read(), re.M).group(1))")
+          if ! python3 ios_patch/patch_ios_bundle.py "$IOS_APP_DIR" dist/SpotiRust-iOS.ipa "$APP_VER" assets/icon.png target/ios_widget/SpotiRustWidget.appex 2>&1 | tee /tmp/ios_pack.log; then
             python3 - <<'PY'
           import os
           txt = open('/tmp/ios_pack.log', encoding='utf-8', errors='replace').read()
@@ -284,7 +285,7 @@ jobs:
           unzip -l dist/SpotiRust-iOS.ipa | grep "Payload/SpotiRust.app/PlugIns/SpotiRustWidget.appex/"
       - uses: actions/upload-artifact@v4
         with:
-          name: Spotify-iOS-IPA
+          name: SpotiRust-iOS-IPA
           path: dist/SpotiRust-iOS.ipa
 
   publish-release:
@@ -296,17 +297,17 @@ jobs:
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: Spotify-PC-Setup
+          name: SpotiRust-Windows-Setup
           path: release_assets
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: Spotify-Android16-APK
+          name: SpotiRust-Android16-APK
           path: release_assets
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: Spotify-iOS-IPA
+          name: SpotiRust-iOS-IPA
           path: release_assets
       - uses: softprops/action-gh-release@v2
         with:
