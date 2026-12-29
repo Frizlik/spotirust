@@ -283,8 +283,52 @@ static UIImage *gNowPlayingArtworkImage = nil;
 static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
 static BOOL gAudioSessionActivatedOnce = NO;
+static BOOL gLastKnownPlaying = NO;
 static double gNowPlayingUpdatedAt = 0.0;
 static __weak WKWebView *gMainWebView = nil;
+
+static UIColor *spotirust_bg_color(void) {
+    return [UIColor colorWithRed:0.0706 green:0.0706 blue:0.0706 alpha:1.0]; // #121212
+}
+
+static void spotirust_apply_dark_window_bg(void) {
+    UIColor *bg = spotirust_bg_color();
+    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            w.backgroundColor = bg;
+            if (w.rootViewController && w.rootViewController.view) {
+                w.rootViewController.view.backgroundColor = bg;
+            }
+        }
+    }
+}
+
+static void spotirust_web_content_did_terminate(id self, SEL _cmd, WKWebView *webView) {
+    (void)self;
+    (void)_cmd;
+    if (!webView) return;
+    NSLog(@"[SpotiRust][iOS] WKWebView WebContent process terminated — reloading and restoring playback");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIColor *bg = spotirust_bg_color();
+        webView.opaque = YES;
+        webView.backgroundColor = bg;
+        webView.scrollView.backgroundColor = bg;
+        [webView reload];
+
+        __weak WKWebView *weakWV = webView;
+        void (^tryRestore)(void) = ^{
+            __strong WKWebView *strongWV = weakWV;
+            if (!strongWV) return;
+            [strongWV evaluateJavaScript:@"window.__spDeck?.restoreAfterProcessTerminate?.()" completionHandler:nil];
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(650 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), tryRestore);
+    });
+}
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 
@@ -329,9 +373,10 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.seekForwardCommand.enabled = NO;
     }
 
-    // 2. Bind play/pause/toggle/next/prev/seek handlers once (or when WKWebView hijacks commands),
-    //    NEVER tearing down targets every second during timeupdate (which causes iOS to drop Dynamic Island!).
-    if (!gRemoteCommandsBound || forceRebind || wkOverrodeSkip) {
+    // 2. Bind play/pause/toggle/next/prev/seek handlers ONCE at init (or explicit forceRebind).
+    //    NEVER tear down primary command targets when WKWebView re-enables skip commands on track
+    //    switch — removing targets causes iOS SpringBoard to drop Dynamic Island!
+    if (!gRemoteCommandsBound || forceRebind) {
         [gRemoteCommandTokens removeAllObjects];
 
         [rcc.previousTrackCommand removeTarget:nil];
@@ -461,15 +506,25 @@ void spotirust_ios_media_set_metadata(
     NSString *coverUrl = cover_url_utf8 ? [NSString stringWithUTF8String:cover_url_utf8] : @"";
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL titleChanged = (title.length > 0 && ![title isEqualToString:gNowPlayingInfo[MPMediaItemPropertyTitle]]);
         if (title.length > 0) gNowPlayingInfo[MPMediaItemPropertyTitle] = title;
         if (artist.length > 0) gNowPlayingInfo[MPMediaItemPropertyArtist] = artist;
         else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyArtist];
         if (album.length > 0) gNowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album;
         else [gNowPlayingInfo removeObjectForKey:MPMediaItemPropertyAlbumTitle];
         if (duration_sec > 0.0) gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
+        if (titleChanged) {
+            gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
+            gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
+        }
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
         gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
+        // При смене трека во время воспроизведения сохраняем playbackRate = 1.0,
+        // чтобы Dynamic Island и экран блокировки не мигали паузой во время буферизации.
+        if (gLastKnownPlaying) {
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+        }
 
         if (coverUrl.length > 8 && [coverUrl isEqualToString:gNowPlayingCoverURL] && gNowPlayingArtworkImage) {
             UIImage *cachedImg = gNowPlayingArtworkImage;
@@ -514,13 +569,16 @@ void spotirust_ios_media_set_metadata(
 void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
-        // IMPORTANT: NEVER call AVAudioSession setCategory/setActive repeatedly during active playback!
+        // IMPORTANT: NEVER call AVAudioSession setCategory repeatedly during active playback!
         // Re-configuring AVAudioSession while WKWebView <audio> is playing triggers an iOS interruption
-        // that pauses playback after ~1s. Only ensure it once at launch / after real OS interruption.
+        // that pauses playback. Only ensure it once at launch / if category drifted / after real OS interruption.
         if (!gAudioSessionActivatedOnce) {
             spotirust_activate_playback_session(YES);
+        } else if (is_playing) {
+            spotirust_activate_playback_session(NO);
         }
 
+        gLastKnownPlaying = (is_playing != 0);
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
         gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
@@ -534,17 +592,17 @@ void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, do
 
         if (force_enforce) {
             // Re-apply ONLY MPNowPlayingInfoCenter metadata/rate + RemoteCommand check after WKWebView settles
-            // (never re-configuring AVAudioSession mid-playback!).
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            // (250ms, 300ms, 600ms) so Control Center, Lock Screen, and Dynamic Island always show playing state!
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 spotirust_ios_apply_now_playing_main();
                 spotirust_ios_enforce_remote_commands_main(NO);
             });
             if (is_playing) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     spotirust_ios_apply_now_playing_main();
                     spotirust_ios_enforce_remote_commands_main(NO);
                 });
@@ -577,6 +635,7 @@ void spotirust_ios_media_set_playback(int is_playing, double position_sec) {
 void spotirust_ios_media_set_stopped(void) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
+        gLastKnownPlaying = NO;
         [gNowPlayingInfo removeAllObjects];
         gNowPlayingCoverURL = nil;
         gNowPlayingArtworkImage = nil;
@@ -637,6 +696,7 @@ void spotirust_ios_configure_audio(void) {
 
 @interface WKWebView (SpotiRustAudio)
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate;
 @end
 
 @implementation WKWebView (SpotiRustAudio)
@@ -644,20 +704,27 @@ void spotirust_ios_configure_audio(void) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 1. Swizzle WKWebView initWithFrame:configuration: using an init-family selector
-        //    so ARC ownership is exact and Dioxus/wry's main WKWebView automatically allows
-        //    inline media playback without user gesture blocks and edge-to-edge safe-area layout.
+        // 1. Swizzle WKWebView initWithFrame:configuration: and setNavigationDelegate:
+        //    so Dioxus/wry's main WKWebView automatically allows inline media playback,
+        //    has opaque #121212 background (no black flash on foreground resume), and
+        //    recovers automatically if iOS terminates the WebContent process.
         Class wkClass = [WKWebView class];
         Method origMethod = class_getInstanceMethod(wkClass, @selector(initWithFrame:configuration:));
         Method swizMethod = class_getInstanceMethod(wkClass, @selector(initWithSpotiRustFrame:configuration:));
         if (origMethod && swizMethod) {
             method_exchangeImplementations(origMethod, swizMethod);
         }
+        Method origNavDel = class_getInstanceMethod(wkClass, @selector(setNavigationDelegate:));
+        Method swizNavDel = class_getInstanceMethod(wkClass, @selector(setSpotiRustNavigationDelegate:));
+        if (origNavDel && swizNavDel) {
+            method_exchangeImplementations(origNavDel, swizNavDel);
+        }
 
         // 2. Activate AVAudioSessionCategoryPlayback once at launch and re-activate ONLY after
         //    real system audio interruptions (phone call / Siri) — never re-set category on normal
         //    foreground return / Dynamic Island tap so active playback is never interrupted!
         dispatch_async(dispatch_get_main_queue(), ^{
+            spotirust_apply_dark_window_bg();
             spotirust_activate_playback_session(YES);
             spotirust_widget_init_globals();
             spotirust_media_init_globals();
@@ -695,6 +762,19 @@ void spotirust_ios_configure_audio(void) {
                                 }
                             }
                         }];
+            [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                            (void)note;
+                            // Никогда не пересоздаём/не перезагружаем WKWebView и не трогаем AVAudioSession.setCategory!
+                            spotirust_apply_dark_window_bg();
+                            spotirust_ios_enforce_remote_commands_main(NO);
+                            NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+                            if (title && title.length > 0) {
+                                spotirust_ios_apply_now_playing_main();
+                            }
+                        }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                             object:nil
                              queue:[NSOperationQueue mainQueue]
@@ -702,6 +782,7 @@ void spotirust_ios_configure_audio(void) {
                             (void)note;
                             // НЕ вызываем AVAudioSession.setCategory на didBecomeActive — повторный setCategory
                             // прерывает играющий <audio> в WKWebView!
+                            spotirust_apply_dark_window_bg();
                             spotirust_install_url_scheme_hook();
                             spotirust_ingest_widget_command_file();
                             spotirust_ios_enforce_remote_commands_main(NO);
@@ -715,14 +796,18 @@ void spotirust_ios_configure_audio(void) {
                             }
                         }];
             // Refresh MPNowPlayingInfoCenter on background transition so Dynamic Island shows artwork + wave
-            // WITHOUT re-configuring AVAudioSession (which would pause active WKWebView audio).
+            // WITHOUT deactivating or re-configuring AVAudioSession (which would pause active WKWebView audio).
             void (^onBackgroundTransition)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
                 (void)note;
                 NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
                 if (title && title.length > 0) {
                     spotirust_ios_apply_now_playing_main();
                     spotirust_ios_enforce_remote_commands_main(NO);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        spotirust_ios_apply_now_playing_main();
+                        spotirust_ios_enforce_remote_commands_main(NO);
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                         spotirust_ios_apply_now_playing_main();
                     });
                 }
@@ -751,6 +836,17 @@ void spotirust_ios_configure_audio(void) {
     });
 }
 
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate>)navigationDelegate {
+    if (self == gMainWebView && navigationDelegate != nil) {
+        Class cls = object_getClass(navigationDelegate);
+        SEL termSel = @selector(webViewWebContentProcessDidTerminate:);
+        if (cls && !class_getInstanceMethod(cls, termSel)) {
+            class_addMethod(cls, termSel, (IMP)spotirust_web_content_did_terminate, "v@:@");
+        }
+    }
+    [self setSpotiRustNavigationDelegate:navigationDelegate];
+}
+
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
@@ -761,8 +857,12 @@ void spotirust_ios_configure_audio(void) {
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {
+        UIColor *bg = spotirust_bg_color();
         if (cfg.websiteDataStore.isPersistent) {
             gMainWebView = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                spotirust_apply_dark_window_bg();
+            });
         }
         self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
         self.scrollView.bounces = NO;
@@ -772,9 +872,13 @@ void spotirust_ios_configure_audio(void) {
         if (self.scrollView.pinchGestureRecognizer) {
             self.scrollView.pinchGestureRecognizer.enabled = NO;
         }
-        self.opaque = NO;
-        self.backgroundColor = [UIColor blackColor];
-        self.scrollView.backgroundColor = [UIColor blackColor];
+        // Непрозрачный фон #121212 предотвращает 1-секундную чёрную вспышку при пробуждении GPU-слоя
+        self.opaque = YES;
+        self.backgroundColor = bg;
+        self.scrollView.backgroundColor = bg;
+        if (@available(iOS 15.0, *)) {
+            self.underPageBackgroundColor = bg;
+        }
     }
     return self;
 }
