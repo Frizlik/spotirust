@@ -16,6 +16,20 @@ pub enum MediaKeyEvent {
     DeckPlaying(u64),
     #[allow(dead_code)]
     DeckPaused(u64),
+    #[allow(dead_code)]
+    AvTime { gen: u64, cur_sec: f64, dur_sec: f64 },
+    #[allow(dead_code)]
+    AvPlaying(u64),
+    #[allow(dead_code)]
+    AvWaiting(u64),
+    #[allow(dead_code)]
+    AvPaused { gen: u64, user_paused: bool },
+    #[allow(dead_code)]
+    AvGaplessAdvanced { gen: u64, track_id: String },
+    #[allow(dead_code)]
+    AvTrackEnded { gen: u64, track_id: String },
+    #[allow(dead_code)]
+    AvError { gen: u64, message: String },
     Toggle,
     Next,
     Previous,
@@ -122,6 +136,71 @@ pub fn begin_bg_resolve_task() {
 /// Releases the iOS background resolve task (`SpotiRustBgResolve`) when playback stops or fails.
 pub fn end_bg_resolve_task() {
     imp::end_bg_resolve_task();
+}
+
+/// Native iOS `AVQueuePlayer` playback controls (no-ops on non-iOS platforms where `window.__spDeck` is used).
+#[allow(dead_code)]
+pub fn av_play(url: &str, play_gen: u64, track_id: &str) {
+    #[cfg(target_os = "ios")]
+    imp::av_play(url, play_gen, track_id);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (url, play_gen, track_id);
+    }
+}
+
+#[allow(dead_code)]
+pub fn av_preload_next(url: &str, track_id: &str) {
+    #[cfg(target_os = "ios")]
+    imp::av_preload_next(url, track_id);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (url, track_id);
+    }
+}
+
+#[allow(dead_code)]
+pub fn av_clear_preload() {
+    #[cfg(target_os = "ios")]
+    imp::av_preload_next("", "");
+}
+
+#[allow(dead_code)]
+pub fn av_pause() {
+    #[cfg(target_os = "ios")]
+    imp::av_pause();
+}
+
+#[allow(dead_code)]
+pub fn av_resume() {
+    #[cfg(target_os = "ios")]
+    imp::av_resume();
+}
+
+#[allow(dead_code)]
+pub fn av_seek(seconds: f64) {
+    #[cfg(target_os = "ios")]
+    imp::av_seek(seconds);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = seconds;
+    }
+}
+
+#[allow(dead_code)]
+pub fn av_stop() {
+    #[cfg(target_os = "ios")]
+    imp::av_stop();
+}
+
+#[allow(dead_code)]
+pub fn av_set_rate(rate: f64) {
+    #[cfg(target_os = "ios")]
+    imp::av_set_rate(rate);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = rate;
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -548,6 +627,13 @@ mod imp {
         fn spotirust_ios_haptic(style: c_int);
         fn spotirust_ios_begin_bg_resolve_task();
         fn spotirust_ios_end_bg_resolve_task();
+        fn spotirust_av_play(url_utf8: *const c_char, play_gen: u64, track_id_utf8: *const c_char);
+        fn spotirust_av_preload_next(url_utf8: *const c_char, track_id_utf8: *const c_char);
+        fn spotirust_av_pause();
+        fn spotirust_av_resume();
+        fn spotirust_av_seek(seconds: f64);
+        fn spotirust_av_stop();
+        fn spotirust_av_set_rate(rate: f64);
     }
 
     pub fn init() {
@@ -579,7 +665,59 @@ mod imp {
                 "prev" => Some(MediaKeyEvent::Previous),
                 "stop" => Some(MediaKeyEvent::Stop),
                 other => {
-                    if let Some(g) = other
+                    if let Some(rest) = other.strip_prefix("av_time:") {
+                        let mut parts = rest.split(':');
+                        let g = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                        let cur = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        let dur = parts.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        if g > 0 && cur.is_finite() && dur.is_finite() {
+                            Some(MediaKeyEvent::AvTime { gen: g, cur_sec: cur, dur_sec: dur })
+                        } else {
+                            None
+                        }
+                    } else if let Some(rest) = other.strip_prefix("av_status:") {
+                        let mut parts = rest.split(':');
+                        let g = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                        let st = parts.next().unwrap_or("");
+                        let up = parts.next().map(|v| v == "1").unwrap_or(false);
+                        if g == 0 {
+                            None
+                        } else {
+                            match st {
+                                "playing" => Some(MediaKeyEvent::AvPlaying(g)),
+                                "waiting" => Some(MediaKeyEvent::AvWaiting(g)),
+                                "paused" => Some(MediaKeyEvent::AvPaused { gen: g, user_paused: up }),
+                                _ => None,
+                            }
+                        }
+                    } else if let Some(rest) = other.strip_prefix("av_gapless:") {
+                        if let Some((g_s, tid_s)) = rest.split_once(':') {
+                            g_s.parse::<u64>().ok().map(|g| MediaKeyEvent::AvGaplessAdvanced {
+                                gen: g,
+                                track_id: tid_s.to_string(),
+                            })
+                        } else {
+                            None
+                        }
+                    } else if let Some(rest) = other.strip_prefix("av_ended:") {
+                        if let Some((g_s, tid_s)) = rest.split_once(':') {
+                            g_s.parse::<u64>().ok().map(|g| MediaKeyEvent::AvTrackEnded {
+                                gen: g,
+                                track_id: tid_s.to_string(),
+                            })
+                        } else {
+                            None
+                        }
+                    } else if let Some(rest) = other.strip_prefix("av_error:") {
+                        if let Some((g_s, msg_s)) = rest.split_once(':') {
+                            g_s.parse::<u64>().ok().map(|g| MediaKeyEvent::AvError {
+                                gen: g,
+                                message: msg_s.to_string(),
+                            })
+                        } else {
+                            None
+                        }
+                    } else if let Some(g) = other
                         .strip_prefix("deck_playing:")
                         .and_then(|v| v.parse::<u64>().ok())
                     {
@@ -724,6 +862,60 @@ mod imp {
     pub fn end_bg_resolve_task() {
         unsafe {
             spotirust_ios_end_bg_resolve_task();
+        }
+    }
+
+    pub fn av_play(url: &str, play_gen: u64, track_id: &str) {
+        let Ok(c_url) = CString::new(url) else {
+            return;
+        };
+        let Ok(c_tid) = CString::new(track_id) else {
+            return;
+        };
+        unsafe {
+            spotirust_av_play(c_url.as_ptr(), play_gen, c_tid.as_ptr());
+        }
+    }
+
+    pub fn av_preload_next(url: &str, track_id: &str) {
+        let Ok(c_url) = CString::new(url) else {
+            return;
+        };
+        let Ok(c_tid) = CString::new(track_id) else {
+            return;
+        };
+        unsafe {
+            spotirust_av_preload_next(c_url.as_ptr(), c_tid.as_ptr());
+        }
+    }
+
+    pub fn av_pause() {
+        unsafe {
+            spotirust_av_pause();
+        }
+    }
+
+    pub fn av_resume() {
+        unsafe {
+            spotirust_av_resume();
+        }
+    }
+
+    pub fn av_seek(seconds: f64) {
+        unsafe {
+            spotirust_av_seek(seconds);
+        }
+    }
+
+    pub fn av_stop() {
+        unsafe {
+            spotirust_av_stop();
+        }
+    }
+
+    pub fn av_set_rate(rate: f64) {
+        unsafe {
+            spotirust_av_set_rate(rate);
         }
     }
 }

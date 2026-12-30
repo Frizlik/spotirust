@@ -200,7 +200,7 @@ pub fn CinemaView() -> Element {
         let mut hls_active_audio = hls_active_audio;
         let mut active_playback = active_playback;
         // Интеграция с музыкальным плеером: ставим музыку на паузу (`userPaused = true`), не сбрасывая очередь!
-        let _ = document::eval("window.__spDeck?.pause()");
+        state.pause_audio();
         let mut playing_sig = state.is_playing;
         playing_sig.set(false);
 
@@ -1203,7 +1203,7 @@ pub fn CinemaView() -> Element {
                                                                 let raw_r = custom_stream_referer.read().trim().to_string();
                                                                 let ref_opt = if raw_r.is_empty() { None } else { Some(raw_r) };
                                                                 let item_d = det_direct.item.clone();
-                                                                let _ = document::eval("window.__spDeck?.pause()");
+                                                                state.pause_audio();
                                                                 let mut p_sig = state.is_playing;
                                                                 p_sig.set(false);
                                                                 custom_stream_open.set(false);

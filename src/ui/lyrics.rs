@@ -406,7 +406,9 @@ pub fn LyricsView() -> Element {
                                             value: "0",
                                             oninput: move |e| {
                                                 let v = e.value();
-                                                let _ = document::eval(&format!("window.__spDeck?.seek({v})"));
+                                                if let Ok(pct) = v.parse::<f64>() {
+                                                    state.seek_pct(pct);
+                                                }
                                             }
                                         }
                                         div { class: "imm-time-row",
@@ -521,7 +523,7 @@ pub fn LyricsView() -> Element {
                                                                     class: "lyric-line imm-lyric-line",
                                                                     "data-ts": "{ts:.3}",
                                                                     onclick: move |_| {
-                                                                        let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
+                                                                        state.seek_to_sec(seek_target, Some(idx_l));
                                                                     },
                                                                     "{text}"
                                                                     if show_sub {
@@ -730,7 +732,7 @@ pub fn LyricsView() -> Element {
                                                                                 class: "lyric-line imm-clip-lyric-item",
                                                                                 "data-ts": "{ts:.3}",
                                                                                 onclick: move |_| {
-                                                                                    let _ = document::eval(&format!("window.__spDeck?.seekToSec({seek_target:.3}, {idx_l})"));
+                                                                                    state.seek_to_sec(seek_target, Some(idx_l));
                                                                                 },
                                                                                 "{text}"
                                                                             }

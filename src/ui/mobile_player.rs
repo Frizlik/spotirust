@@ -445,8 +445,11 @@ pub fn MobileChrome() -> Element {
                                     oninput: move |e| {
                                         let val = e.value();
                                         let _ = document::eval(&format!(
-                                            "const el=document.getElementById('mob-scrub');if(el)el.style.setProperty('--pct','{val}%');window.__spDeck?.seek({val})"
+                                            "const el=document.getElementById('mob-scrub');if(el)el.style.setProperty('--pct','{val}%');"
                                         ));
+                                        if let Ok(pct) = val.parse::<f64>() {
+                                            state.seek_pct(pct);
+                                        }
                                     }
                                 }
                                 div { style: "display:flex;justify-content:space-between;font-size:12px;color:#b3b3b3;",

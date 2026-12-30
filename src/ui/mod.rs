@@ -742,7 +742,7 @@ impl AppState {
         orig_sig.set(Vec::new());
         pre_id_sig.set(String::new());
         pre_badge_sig.set(String::new());
-        let _ = document::eval("window.__spDeck?.clearPreload()");
+        self.clear_audio_preload();
         q_sig.set(tracks);
         qt.set(title);
         if !subtitle.is_empty() {
@@ -870,7 +870,7 @@ impl AppState {
                 self.play_from_queue_verified(idx - 1, Some(target.id.as_str()));
             } else {
                 eprintln!("[LockSkip] dir=prev idx=0/{} result=seek_0", q_len);
-                let _ = document::eval("window.__spDeck?.seekToSec(0)");
+                self.seek_to_sec(0.0, None);
             }
         }
     }
@@ -904,7 +904,7 @@ impl AppState {
             if idx > 0 && idx - 1 < q_len {
                 self.play_from_queue(idx - 1);
             } else {
-                let _ = document::eval("window.__spDeck?.seekToSec(0)");
+                self.seek_to_sec(0.0, None);
             }
         }
     }
@@ -939,6 +939,7 @@ impl AppState {
             return;
         };
         let gen = { *self.play_gen.read() };
+        let state = *self;
         let (prev_tr, next_tr, next_tr_2) = {
             let q = self.queue.read();
             let prev = if idx > 0 { q.get(idx - 1).cloned() } else { None };
@@ -980,7 +981,7 @@ impl AppState {
         preloaded_id_sig.set(String::new());
         prev_badge_sig.set(String::new());
         preloaded_prev_id_sig.set(String::new());
-        let _ = document::eval("window.__spDeck?.clearPreload()");
+        self.clear_audio_preload();
 
         // Объединяем предзагрузку `prev` и `next` в единый отменяемый `preload_task`,
         // чтобы при переключении трека `cancel_playback_tasks()` мгновенно отменял обе задачи.
@@ -1072,14 +1073,7 @@ impl AppState {
                                 "[Preload] ready track=\"{} - {}\" id={} dir=next provider={}",
                                 tr.artist, tr.title, tr.id, next_sourced.provider
                             );
-                            if let (Ok(njson), Ok(tid_json)) = (
-                                serde_json::to_string(&next_sourced),
-                                serde_json::to_string(&tr.id),
-                            ) {
-                                let _ = document::eval(&format!(
-                                    "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
-                                ));
-                            }
+                            state.preload_next_audio(&next_sourced, gen, &tr.id);
                         }
 
                         if let Some(seed_tr) = cur_for_tail {
@@ -1167,14 +1161,7 @@ impl AppState {
                         );
                         next_badge_sig.set(badge.to_string());
                         preloaded_id_sig.set(first_more.id.clone());
-                        if let (Ok(njson), Ok(tid_json)) = (
-                            serde_json::to_string(&next_sourced),
-                            serde_json::to_string(&first_more.id),
-                        ) {
-                            let _ = document::eval(&format!(
-                                "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
-                            ));
-                        }
+                        state.preload_next_audio(&next_sourced, gen, &first_more.id);
                     }
                 });
                 preload_slot.set(task);
@@ -1716,6 +1703,8 @@ impl AppState {
             .unwrap_or_else(|| "null".into());
         let rev = (*self.reverb_pct.read()).min(100);
         let a8d = if *self.audio_8d_enabled.read() { "true" } else { "false" };
+        #[cfg(target_os = "ios")]
+        media_controls::av_set_rate(rate);
         let _ = document::eval(&format!(
             "window.__spDeck?.setNormalization({norm_on}); window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
         ));
@@ -2221,9 +2210,7 @@ impl AppState {
         is_playing.set(false);
         media_controls::begin_bg_resolve_task();
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
-        let _ = document::eval(&format!(
-            "window.__spDeck?.stopAll({gen}, {tid_json})"
-        ));
+        self.stop_audio_for_gen(Some(gen), &tid_json);
         self.sync_external_presence(0.0);
         self.show_toast(format!("Переключаю на: {}...", cand.title), false);
 
@@ -2239,13 +2226,10 @@ impl AppState {
             match res {
                 Ok(Ok(sourced)) => {
                     state.refresh_cached_ids();
-                    if let Ok(sjson) = serde_json::to_string(&sourced) {
-                        let badge = audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
-                        current_audio_badge.set(badge.to_string());
-                        current_audio_source.set(format!("{} • Выбрано вручную", sourced.provider));
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json})"
-                        ));
+                    let badge = audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                    current_audio_badge.set(badge.to_string());
+                    current_audio_source.set(format!("{} • Выбрано вручную", sourced.provider));
+                    if state.start_audio_for_sourced(&sourced, gen, 0.0, 0, &tid_json, &track.id) {
                         state.show_toast(format!("Источник сохранён: {badge}"), false);
                         if { *state.auto_cache_audio.read() } && badge != "Офлайн" {
                             let lim = { *state.audio_cache_limit_mb.read() };
@@ -2263,7 +2247,7 @@ impl AppState {
                         return;
                     }
                     state.preload_upcoming_track();
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
                             is_loading_track.set(false);
@@ -2276,14 +2260,12 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, '')"
-                        ));
+                        state.stop_audio_for_gen(Some(gen), "''");
                         state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
-                            "Таймаут запуска выбранной версии (15с, этап: audio.play).".to_string()
+                            "Таймаут запуска выбранной версии (9с, этап: audio.play).".to_string()
                         } else {
-                            format!("Таймаут запуска выбранной версии (15с, этап: audio.play, {diag}).")
+                            format!("Таймаут запуска выбранной версии (9с, {diag}).")
                         };
                         state.show_toast(msg, true);
                     }
@@ -2292,7 +2274,7 @@ impl AppState {
                     is_loading_track.set(false);
                     is_playing.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!("window.__spDeck?.stopAll({gen}, '')"));
+                    state.stop_audio_for_gen(Some(gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast(format!("Не удалось загрузить версию: {e}"), true);
                 }
@@ -2300,7 +2282,7 @@ impl AppState {
                     is_loading_track.set(false);
                     is_playing.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!("window.__spDeck?.stopAll({gen}, '')"));
+                    state.stop_audio_for_gen(Some(gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast("Таймаут загрузки выбранной версии (15с).", true);
                 }
@@ -2524,7 +2506,9 @@ impl AppState {
         album_gen.set(next_alb);
         toast_gen.set(next_toast);
 
-        // Останавливаем воспроизведение и полностью сбрасываем обе деки JS + Discord RPC / SMTC
+        // Останавливаем воспроизведение и полностью сбрасываем плеер + Discord RPC / SMTC
+        #[cfg(target_os = "ios")]
+        media_controls::av_stop();
         let _ = document::eval("window.__spDeck?.stopAndReset()");
         discord_rpc::clear();
         media_controls::set_stopped();
@@ -3083,19 +3067,341 @@ impl AppState {
     }
 
     async fn read_audio_play_timeout_diag(gen: u64) -> Option<String> {
-        let js = format!("return window.__spDeck?.getAudioTimeoutDiag?.({gen}) || '';");
-        match tokio::time::timeout(std::time::Duration::from_millis(600), document::eval(&js)).await
+        #[cfg(target_os = "ios")]
         {
-            Ok(Ok(val)) => {
-                let s = val.as_str().unwrap_or("").trim().to_string();
-                if s == "PLAYING" {
-                    None
-                } else {
-                    Some(s)
-                }
-            }
-            _ => Some(String::new()),
+            let _ = gen;
+            return Some("AVQueuePlayer timeout".to_string());
         }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let js = format!("return window.__spDeck?.getAudioTimeoutDiag?.({gen}) || '';");
+            match tokio::time::timeout(std::time::Duration::from_millis(600), document::eval(&js)).await
+            {
+                Ok(Ok(val)) => {
+                    let s = val.as_str().unwrap_or("").trim().to_string();
+                    if s == "PLAYING" {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
+                _ => Some(String::new()),
+            }
+        }
+    }
+
+    pub fn pause_audio(&self) {
+        #[cfg(target_os = "ios")]
+        {
+            media_controls::av_pause();
+            let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = document::eval("window.__spDeck?.pause()");
+        }
+    }
+
+    pub fn stop_audio_for_gen(&self, gen: Option<u64>, tid_json: &str) {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (gen, tid_json);
+            media_controls::av_stop();
+            let _ = document::eval("window.__spDeck?.syncNativeProgress?.(0, 0, false)");
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let gen_js = gen.map(|g| g.to_string()).unwrap_or_else(|| "null".into());
+            let _ = document::eval(&format!("window.__spDeck?.stopAll({gen_js}, {tid_json})"));
+        }
+    }
+
+    pub fn start_audio_for_sourced(
+        &self,
+        sourced: &audio_source::SourcedTrack,
+        gen: u64,
+        resume_sec: f64,
+        resolve_ms: u64,
+        tid_json: &str,
+        track_id: &str,
+    ) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (resolve_ms, tid_json);
+            media_controls::av_play(&sourced.stream_url, gen, track_id);
+            if resume_sec > 3.0 {
+                media_controls::av_seek(resume_sec);
+            }
+            let dur = sourced.duration_sec as f64;
+            let _ = document::eval(&format!(
+                "window.__spDeck?.syncNativeProgress?.({resume_sec:.2}, {dur:.2}, false)"
+            ));
+            true
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = track_id;
+            if let Ok(sjson) = serde_json::to_string(sourced) {
+                let _ = document::eval(&format!(
+                    "window.__spDeck?.playNow({sjson}, {gen}, {resume_sec:.1}, {resolve_ms}, {tid_json})"
+                ));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    pub fn clear_audio_preload(&self) {
+        #[cfg(target_os = "ios")]
+        {
+            media_controls::av_clear_preload();
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = document::eval("window.__spDeck?.clearPreload()");
+        }
+    }
+
+    pub fn preload_next_audio(
+        &self,
+        sourced: &audio_source::SourcedTrack,
+        gen: u64,
+        track_id: &str,
+    ) {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = gen;
+            media_controls::av_preload_next(&sourced.stream_url, track_id);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if let (Ok(njson), Ok(tid_json)) = (
+                serde_json::to_string(sourced),
+                serde_json::to_string(track_id),
+            ) {
+                let _ = document::eval(&format!(
+                    "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
+                ));
+            }
+        }
+    }
+
+    pub fn seek_pct(&self, pct: f64) {
+        #[cfg(target_os = "ios")]
+        {
+            let dur = self
+                .current_track
+                .read()
+                .as_ref()
+                .map(|t| (t.duration_ms as f64) / 1000.0)
+                .unwrap_or(0.0);
+            if dur > 0.0 {
+                let target = (pct.clamp(0.0, 100.0) / 100.0) * dur;
+                media_controls::av_seek(target);
+                let playing = if *self.is_playing.read() { "true" } else { "false" };
+                let _ = document::eval(&format!(
+                    "window.__spDeck?.syncNativeProgress?.({target:.3}, {dur:.2}, {playing})"
+                ));
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = document::eval(&format!("window.__spDeck?.seek({pct})"));
+        }
+    }
+
+    pub fn seek_to_sec(&self, sec: f64, line_idx: Option<usize>) {
+        #[cfg(target_os = "ios")]
+        {
+            let target = sec.max(0.0);
+            media_controls::av_seek(target);
+            let dur = self
+                .current_track
+                .read()
+                .as_ref()
+                .map(|t| (t.duration_ms as f64) / 1000.0)
+                .unwrap_or(0.0);
+            let playing = if *self.is_playing.read() { "true" } else { "false" };
+            let line_js = line_idx
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "undefined".into());
+            let _ = document::eval(&format!(
+                "window.__spDeck?.syncNativeProgress?.({target:.3}, {dur:.2}, {playing}, {line_js})"
+            ));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if let Some(idx) = line_idx {
+                let _ = document::eval(&format!("window.__spDeck?.seekToSec({sec:.3}, {idx})"));
+            } else {
+                let _ = document::eval(&format!("window.__spDeck?.seekToSec({sec:.3})"));
+            }
+        }
+    }
+
+    /// Обработка аппаратного бесшовного перехода (`AVQueuePlayer` `AVPlayerActionAtItemEndAdvance`) на iOS:
+    /// мгновенно синхронизирует индекс очереди, UI, метаданные и сразу предзагружает `idx + 1` в `AVQueuePlayer`.
+    #[allow(dead_code)]
+    pub fn on_native_gapless_advance(&self, next_gen: u64, swapped_tid: String) {
+        let mut current_idx = self.current_idx;
+        let mut current_track = self.current_track;
+        let mut current_artist_summary = self.current_artist_summary;
+        let mut current_lyrics = self.current_lyrics;
+        let mut lyrics_loading = self.lyrics_loading;
+        let mut current_clip = self.current_clip;
+        let mut clip_loading = self.clip_loading;
+        let mut recent_tracks = self.recent_tracks;
+        let mut badge_sig = self.current_audio_badge;
+        let mut next_badge_sig = self.next_preloaded_badge;
+        let mut preloaded_id_sig = self.preloaded_next_track_id;
+        let mut retry_cnt = self.audio_retry_count;
+        let mut failed_provs = self.audio_failed_providers;
+        let mut failed_ids = self.audio_failed_ids;
+        let mut meta_slot = self.metadata_task;
+        let mut play_gen_mut = self.play_gen;
+        let mut is_playing_sig = self.is_playing;
+        let mut is_loading_sig = self.is_loading_track;
+        let queue = self.queue;
+
+        let cur_opt = { *current_idx.read() };
+        let cur_gen = { *play_gen_mut.read() };
+        let gen = next_gen.max(cur_gen);
+        if gen != cur_gen {
+            play_gen_mut.set(gen);
+        }
+
+        let target_opt = {
+            let q = queue.read();
+            if !swapped_tid.is_empty() {
+                if let Some(idx) = cur_opt {
+                    if q.get(idx + 1).map(|t| t.id.as_str()) == Some(swapped_tid.as_str()) {
+                        q.get(idx + 1).cloned().map(|t| (idx + 1, t))
+                    } else {
+                        q.iter()
+                            .position(|t| t.id == swapped_tid)
+                            .and_then(|p| q.get(p).cloned().map(|t| (p, t)))
+                    }
+                } else {
+                    q.iter()
+                        .position(|t| t.id == swapped_tid)
+                        .and_then(|p| q.get(p).cloned().map(|t| (p, t)))
+                }
+            } else {
+                cur_opt.and_then(|idx| q.get(idx + 1).cloned().map(|t| (idx + 1, t)))
+            }
+        };
+        let Some((next_idx, next_tr)) = target_opt else {
+            preloaded_id_sig.set(String::new());
+            return;
+        };
+
+        let preloaded_badge = { next_badge_sig.read().clone() };
+        self.clear_loop_ab();
+        retry_cnt.set(0);
+        failed_provs.set(Vec::new());
+        failed_ids.set(Vec::new());
+        preloaded_id_sig.set(String::new());
+        current_idx.set(Some(next_idx));
+        current_track.set(Some(next_tr.clone()));
+        is_playing_sig.set(true);
+        is_loading_sig.set(false);
+        current_lyrics.set(None);
+        lyrics_loading.set(true);
+        current_clip.set(None);
+        clip_loading.set(false);
+
+        let next_badge = if !preloaded_badge.is_empty() {
+            preloaded_badge
+        } else if self.is_track_cached(&next_tr.id) {
+            "Офлайн".to_string()
+        } else {
+            "Авто".to_string()
+        };
+        badge_sig.set(next_badge);
+        next_badge_sig.set(String::new());
+
+        let dur = (next_tr.duration_ms as f64) / 1000.0;
+        let _ = document::eval(&format!(
+            "window.__spDeck?.syncNativeProgress?.(0, {dur:.2}, true)"
+        ));
+
+        let dyn_on = { *self.dynamic_theme_enabled.read() };
+        self.apply_dynamic_theme_js(dyn_on, &next_tr.cover_url);
+        self.sync_external_presence(0.0);
+        if *self.bg_clip_ui_enabled.read() {
+            self.load_current_clip();
+        }
+
+        let mut rec = { recent_tracks.read().clone() };
+        rec.retain(|t| t.id != next_tr.id);
+        rec.insert(0, next_tr.clone());
+        rec.truncate(20);
+        recent_tracks.set(rec);
+
+        let next_art = next_tr.artist.clone();
+        let next_art_id = if artist_api::is_valid_spotify_id(&next_tr.artist_id) {
+            Some(next_tr.artist_id.clone())
+        } else {
+            let liked_snap = { self.liked_cache.read().clone() };
+            let q_snap = { queue.read().clone() };
+            build_artist_id_map(&liked_snap, &q_snap)
+                .get(&artist_api::primary_artist_name(&next_tr.artist).to_lowercase())
+                .cloned()
+        };
+
+        let prev_meta = { *meta_slot.read() };
+        meta_slot.set(None);
+        if let Some(t) = prev_meta {
+            t.cancel();
+        }
+        let lyr_tid = next_tr.id.clone();
+        let lyr_art = next_tr.artist.clone();
+        let lyr_title = next_tr.title.clone();
+        let lyr_dur = next_tr.duration_ms / 1000;
+        let play_gen_sig = self.play_gen;
+        let meta_task = spawn_forever(async move {
+            let (sum, lyr) = tokio::join!(
+                artist_api::fetch_artist_summary(&next_art, next_art_id.as_deref()),
+                lyrics_api::fetch_lyrics_for_track(&lyr_tid, &lyr_art, &lyr_title, lyr_dur),
+            );
+            if { *play_gen_sig.read() } == gen {
+                current_artist_summary.set(sum);
+                current_lyrics.set(lyr);
+                lyrics_loading.set(false);
+            }
+        });
+        meta_slot.set(meta_task);
+
+        self.preload_upcoming_track();
+    }
+
+    /// Обработка ошибки `AVPlayerItemStatusFailed` / `AVPlayerItemFailedToPlayToEndTime` от `AVQueuePlayer` на iOS.
+    #[allow(dead_code)]
+    pub fn on_native_av_error(&self, ev_gen: u64, message: String) {
+        let cur_gen = { *self.play_gen.read() };
+        if ev_gen != 0 && ev_gen != cur_gen {
+            return;
+        }
+        let attempt = { *self.audio_retry_count.read() };
+        if attempt < 2 {
+            eprintln!("[AVQueue][fallback] gen={ev_gen} attempt={attempt} err={message}");
+            self.handle_audio_playback_error(2, ev_gen, 0.0);
+            return;
+        }
+        let mut p = self.is_playing;
+        let mut l = self.is_loading_track;
+        p.set(false);
+        l.set(false);
+        media_controls::av_stop();
+        media_controls::end_bg_resolve_task();
+        self.sync_external_presence(0.0);
+        let msg = if message.trim().is_empty() {
+            "Не удалось воспроизвести трек (AVPlayer).".to_string()
+        } else {
+            format!("Ошибка аудио: {}", message.trim())
+        };
+        self.show_toast(msg, true);
     }
 
     pub fn play_from_queue(&self, idx: usize) {
@@ -3242,14 +3548,29 @@ impl AppState {
             ));
         }
 
-        if preloaded_id_match {
+        #[cfg(target_os = "ios")]
+        {
+            // На iOS воспроизведением управляет нативный AVQueuePlayer:
+            // сразу останавливаем предыдущий item (0 мс) и резолвим/стартуем новый трек через FFI
+            // (если трек уже был предзагружен в memory_cache/диск, resolve вернёт его за <1 мс!).
+            let _ = (&preloaded_id_match, &preloaded_badge_snap, &resolve_slot);
+            media_controls::av_stop();
+            let dur = (track.duration_ms as f64) / 1000.0;
             let _ = document::eval(&format!(
-                "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
+                "window.__spDeck?.syncNativeProgress?.(0, {dur:.2}, false)"
             ));
-        } else {
-            let _ = document::eval(&format!(
-                "window.__spDeck?.stopAll({gen}, {tid_json})"
-            ));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if preloaded_id_match {
+                let _ = document::eval(&format!(
+                    "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
+                ));
+            } else {
+                let _ = document::eval(&format!(
+                    "window.__spDeck?.stopAll({gen}, {tid_json})"
+                ));
+            }
         }
 
         let dyn_on = { *self.dynamic_theme_enabled.read() };
@@ -3308,8 +3629,8 @@ impl AppState {
         });
         metadata_slot.set(meta_task);
 
-        // Если трек уже переключился мгновенно с предзагруженной деки — вешаем 4с watchdog
-        // (на случай если iOS сбросила неактивную деку), иначе сразу греем следующие 2 трека!
+        // Если трек уже переключился мгновенно с предзагруженной деки (Desktop/Android) — вешаем 4с watchdog
+        #[cfg(not(target_os = "ios"))]
         if preloaded_id_match {
             current_audio_source.set(format!(
                 "{} • Preloaded",
@@ -3472,16 +3793,19 @@ impl AppState {
             match resolve_outcome {
                 Ok(Ok(sourced)) => {
                     let resolve_ms = t_click.elapsed().as_millis() as u64;
-                    if let Ok(sourced_json) = serde_json::to_string(&sourced) {
-                        let badge =
-                            audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
-                        current_audio_badge.set(badge.to_string());
-                        current_audio_source.set(format!("{} • Direct", sourced.provider));
-                        current_matched_id.set(sourced.matched_id.clone());
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {gen}, 0, {resolve_ms}, {tid_json})"
-                        ));
-
+                    let badge =
+                        audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                    current_audio_badge.set(badge.to_string());
+                    current_audio_source.set(format!("{} • Direct", sourced.provider));
+                    current_matched_id.set(sourced.matched_id.clone());
+                    if state.start_audio_for_sourced(
+                        &sourced,
+                        gen,
+                        0.0,
+                        resolve_ms,
+                        &tid_json,
+                        &track_id_for_src,
+                    ) {
                         let auto_cache = { *state.auto_cache_audio.read() };
                         if auto_cache && badge != "Офлайн" {
                             let limit_mb = { *state.audio_cache_limit_mb.read() };
@@ -3498,19 +3822,17 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, '')"
-                        ));
+                        state.stop_audio_for_gen(Some(gen), "''");
                         state.sync_external_presence(0.0);
                         state.show_toast("Ошибка сериализации аудиопотока.", true);
                         return;
                     }
 
-                    // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне + 2с Tokio-страховка на iOS
+                    // Сразу после старта текущего трека предзагружаем следующие 2 трека в фоне + 2с Tokio-страховка
                     state.preload_upcoming_track();
                     state.schedule_post_play_preload_check(gen);
 
-                    // Жёсткий Rust-предохранитель 9с на этап audio.play (страхует 8с дедлайн JS — бесконечный спиннер невозможен)
+                    // Жёсткий Rust-предохранитель 9с на этап audio.play (бесконечный спиннер невозможен)
                     tokio::time::sleep(std::time::Duration::from_secs(9)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
@@ -3524,9 +3846,7 @@ impl AppState {
                         is_loading_track.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({gen}, '')"
-                        ));
+                        state.stop_audio_for_gen(Some(gen), "''");
                         state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
                             "Таймаут запуска аудио (9с, этап: audio.play). Попробуй ещё раз."
@@ -3543,9 +3863,7 @@ impl AppState {
                     is_playing.set(false);
                     is_loading_track.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({gen}, '')"
-                    ));
+                    state.stop_audio_for_gen(Some(gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
                 }
@@ -3553,9 +3871,7 @@ impl AppState {
                     is_playing.set(false);
                     is_loading_track.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({gen}, '')"
-                    ));
+                    state.stop_audio_for_gen(Some(gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast(
                         "Таймаут загрузки трека (15с, этап: resolve). Источники не ответили.",
@@ -3680,16 +3996,19 @@ impl AppState {
             }
             match retry_res {
                 Ok(Ok(sourced)) => {
-                    if let Ok(sourced_json) = serde_json::to_string(&sourced) {
-                        let badge =
-                            audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
-                        current_audio_badge.set(badge.to_string());
-                        current_audio_source.set(format!("{} • Direct", sourced.provider));
-                        current_matched_id.set(sourced.matched_id.clone());
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1}, 0, {tid_json_retry})"
-                        ));
-                    } else {
+                    let badge =
+                        audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
+                    current_audio_badge.set(badge.to_string());
+                    current_audio_source.set(format!("{} • Direct", sourced.provider));
+                    current_matched_id.set(sourced.matched_id.clone());
+                    if !state.start_audio_for_sourced(
+                        &sourced,
+                        cur_gen,
+                        resume_sec,
+                        0,
+                        &tid_json_retry,
+                        &tid,
+                    ) {
                         loading_sig.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
@@ -3710,9 +4029,7 @@ impl AppState {
                         loading_sig.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.stopAll({cur_gen}, '')"
-                        ));
+                        state.stop_audio_for_gen(Some(cur_gen), "''");
                         state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
                             "Таймаут запуска аудио после смены источника (9с, этап: audio.play)."
@@ -3729,9 +4046,7 @@ impl AppState {
                     is_playing.set(false);
                     loading_sig.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({cur_gen}, '')"
-                    ));
+                    state.stop_audio_for_gen(Some(cur_gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast(e, true);
                 }
@@ -3739,9 +4054,7 @@ impl AppState {
                     is_playing.set(false);
                     loading_sig.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval(&format!(
-                        "window.__spDeck?.stopAll({cur_gen}, '')"
-                    ));
+                    state.stop_audio_for_gen(Some(cur_gen), "''");
                     state.sync_external_presence(0.0);
                     state.show_toast("Таймаут подбора запасного источника (15с, этап: resolve).", true);
                 }
@@ -3823,7 +4136,7 @@ impl AppState {
         orig_sig.set(Vec::new());
         pre_id_sig.set(String::new());
         pre_badge_sig.set(String::new());
-        let _ = document::eval("window.__spDeck?.clearPreload()");
+        self.clear_audio_preload();
         queue.set(tracks);
         queue_title.set(title);
         queue_subtitle.set(subtitle);
@@ -4836,6 +5149,9 @@ impl AppState {
             rem.set(0);
             playing.set(false);
             self.sync_auto_advance_guard();
+            #[cfg(target_os = "ios")]
+            self.pause_audio();
+            #[cfg(not(target_os = "ios"))]
             let _ = document::eval("window.__spDeck?.sleepFadeOutAndPause()");
             self.sync_external_presence(0.0);
             self.show_toast("Таймер сна: воспроизведение остановлено", false);
@@ -4890,7 +5206,7 @@ impl AppState {
                         if more.is_empty() {
                             playing_sig.set(false);
                             media_controls::end_bg_resolve_task();
-                            let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                            state.stop_audio_for_gen(None, "''");
                             state.sync_external_presence(0.0);
                             return;
                         }
@@ -4904,7 +5220,7 @@ impl AppState {
                         } else {
                             playing_sig.set(false);
                             media_controls::end_bg_resolve_task();
-                            let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                            state.stop_audio_for_gen(None, "''");
                             state.sync_external_presence(0.0);
                         }
                     });
@@ -4912,14 +5228,14 @@ impl AppState {
                     let mut playing = self.is_playing;
                     playing.set(false);
                     media_controls::end_bg_resolve_task();
-                    let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                    self.stop_audio_for_gen(None, "''");
                     self.sync_external_presence(0.0);
                 }
             } else {
                 let mut playing = self.is_playing;
                 playing.set(false);
                 media_controls::end_bg_resolve_task();
-                let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                self.stop_audio_for_gen(None, "''");
                 self.sync_external_presence(0.0);
             }
         }
@@ -4937,11 +5253,27 @@ impl AppState {
             loading.set(false);
             playing.set(false);
             media_controls::end_bg_resolve_task();
-            let _ = document::eval("window.__spDeck?.pause()");
+            self.pause_audio();
             self.sync_external_presence(0.0);
             return;
         }
-        let _ = document::eval("window.__spDeck?.toggle()");
+        #[cfg(target_os = "ios")]
+        {
+            let mut playing = self.is_playing;
+            if *playing.read() {
+                playing.set(false);
+                media_controls::av_pause();
+                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
+            } else if self.current_track.read().is_some() {
+                media_controls::av_resume();
+            } else {
+                self.retry_or_play_current_track();
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = document::eval("window.__spDeck?.toggle()");
+        }
     }
 
     pub fn retry_or_play_current_track(&self) {

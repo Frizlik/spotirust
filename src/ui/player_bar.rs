@@ -482,8 +482,11 @@ pub fn PlayerBar() -> Element {
                             oninput: move |e| {
                                 let val = e.value();
                                 let _ = document::eval(&format!(
-                                    "const el=document.getElementById('pb-scrub');if(el)el.style.setProperty('--pct', '{val}%'); window.__spDeck?.seek({val})"
+                                    "const el=document.getElementById('pb-scrub');if(el)el.style.setProperty('--pct', '{val}%');"
                                 ));
+                                if let Ok(pct) = val.parse::<f64>() {
+                                    state.seek_pct(pct);
+                                }
                             }
                         }
                     }
