@@ -2,20 +2,24 @@
 //! - Потоково декодирует MP3 / AAC (M4A) / FLAC / OGG Vorbis / WAV / ALAC в единый PCM-поток
 //!   (`f32` stereo, `44100 Гц`) и подаёт чанки в две независимые деки `AVAudioPlayerNode` (A = 0, B = 1)
 //!   через `AVAudioUnitTimePitch` (аппаратный темп с сохранением тональности) и `AVAudioUnitEQ`
-//!   (low-shelf 150 Гц для мягкого bass-swap при сведении).
+//!   (low-shelf 150 Гц для bass-swap при сведении).
 //! - Полностью lock-free управление деками: общий `Mutex` НИКОГДА не удерживается во время FFI-вызовов
-//!   `AVAudioEngine`, HTTP I/O, декодирования `symphonia` или ожидания буфера (`sleep`).
-//! - Каждая дека имеет независимый атомарный токен поколения (`Arc<AtomicU64>`), так что `Next`, `Seek`
-//!   и завершение кроссфейда срабатывают мгновенно (< 0.1 мс), а старые потоки/HTTP-запросы отменяются
-//!   в фоне не позже чем через 50 мс без `.join()`.
-//! - За 15 секунд до конца текущего трека подготавливается второй декодер на неактивной деке.
-//! - За `crossfade_secs` до конца запускается вторая дека с equal-power кроссфейдом (`cos`/`sin`)
-//!   и мягким bass-swap (`0 -> -12 dB` у уходящего трека, `-12 dB -> 0 dB` у входящего).
+//!   `AVAudioEngine`, HTTP I/O, декодирования `symphonia`, BPM-анализа или ожидания буфера.
+//! - Режим **AutoMix (сведение в бит)**:
+//!   - В фоне анализирует хвост текущего трека и первые ~18 с следующего (за 22 с до конца) через `beatmatch`.
+//!   - При уверенности >= 0.45 и разнице темпов в пределах ±10% (с учётом кратности 0.5x/2x) запускает
+//!     входящую деку ровно в ближайшую сильную долю с `rate = bpm_out / bpm_in`, выполняет equal-power
+//!     кроссфейд + bass-swap на сильной доле в середине перехода, а затем за 7 с плавно возвращает темп к 1.0.
+//!   - При несовместимых темпах или низкой уверенности (эмбиент/подкаст) делает мягкий короткий
+//!     кроссфейд 3–4 с с учётом `entry_sec` / `outro_sec` и `rate = 1.0`.
+//! - Точная двухшаговая перемотка (`SeekMode::Coarse` + коррекция VBR-перелёта + быстрый пропуск
+//!   пакетов без декодирования PCM) с реальным `time_base` и исходным `sample_rate` трека.
 //! - Для HLS (`.m3u8`) или нестандартных кодеков автоматически используется `AVQueuePlayer` фолбэк.
 
 #![allow(dead_code)]
 
 use crate::audio_source::{self, ResolvedStreamSource};
+use crate::beatmatch::{self, BeatAnalysis};
 use crate::media_controls;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -29,7 +33,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 pub const TARGET_SAMPLE_RATE: u32 = 44_100;
 pub const TARGET_CHANNELS: usize = 2;
@@ -37,14 +41,25 @@ pub const TARGET_CHANNELS: usize = 2;
 const CHUNK_FRAMES: usize = 4_096;
 /// Целевой запас вперёд в `AVAudioPlayerNode`: ~1.8 секунды (в диапазоне 1.5–2.0 с).
 const TARGET_BUFFER_FRAMES: i64 = 79_380;
-/// Предзагрузка и подготовка второго декодера на неактивную деку за 15 секунд до конца трека.
-const PRELOAD_TRIGGER_REMAINING_SEC: f64 = 15.0;
-/// Начальный преддекодированный запас PCM для резервной деки (~1.6 с), чтобы старт кроссфейда был 0 мс.
+/// Предзагрузка второго декодера и фоновый BPM-анализ начала следующего трека за 22 с до конца текущего.
+const PRELOAD_TRIGGER_REMAINING_SEC: f64 = 22.0;
+/// Начальный преддекодированный запас PCM для мгновенного старта кроссфейда (~1.6 с).
 const STANDBY_PREBUFFER_FRAMES: usize = 70_560;
+/// Длина окна анализа начала входящего трека (18 с) для BPM/фазы/тихого интро.
+const INTRO_ANALYSIS_FRAMES: usize = 18 * TARGET_SAMPLE_RATE as usize;
+/// Длина окна анализа хвоста уходящего трека (14 с, начиная за 24 с до конца).
+const TAIL_ANALYSIS_FRAMES: usize = 14 * TARGET_SAMPLE_RATE as usize;
+/// Длительность плавного возврата темпа `ratio -> 1.0` после завершения кроссфейда.
+const TEMPO_RECOVERY_SECS: f32 = 7.0;
 /// Размер одной HTTP Range-страницы (совпадает с прогретым head-кэшем локального прокси 256 КБ).
 const HTTP_PAGE_SIZE: u64 = 262_144;
 /// Максимум кэшированных страниц в RAM на один декодер (~4 МБ).
 const HTTP_MAX_CACHED_PAGES: usize = 16;
+
+/// Флаги для `spotirust_engine_set_active_deck_meta`.
+const META_FLAG_NORMAL: i32 = 0;
+const META_FLAG_PROMOTED: i32 = 1;
+const META_FLAG_SEEK_COMPLETE: i32 = 2;
 
 /// События, передаваемые из нативного двухдекового движка в UI-цикл (`src/main.rs`).
 #[derive(Clone, Debug)]
@@ -74,7 +89,6 @@ pub enum EngineEvent {
 }
 
 /// Независимый атомарный токен отмены для конкретной деки / конкретного запуска декодера.
-/// Позволяет мгновенно инвалидировать любой поток декодера или HTTP-запрос без блокировок.
 #[derive(Clone)]
 struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -107,8 +121,7 @@ impl CancelToken {
     }
 }
 
-/// FFI-обёртка к lock-free `SpotiRustDualDeckEngine` в `src/ios_auth.m`
-/// (на не-iOS — пустые заглушки, чтобы весь модуль декодера и кроссфейда компилировался и тестировался на Windows).
+/// FFI-обёртка к lock-free `SpotiRustDualDeckEngine` в `src/ios_auth.m`.
 mod ffi {
     #[cfg(target_os = "ios")]
     use std::ffi::CString;
@@ -133,13 +146,14 @@ mod ffi {
         fn spotirust_engine_stop_deck(deck: c_int);
         fn spotirust_engine_queued_frames(deck: c_int) -> i64;
         fn spotirust_engine_played_frames(deck: c_int) -> i64;
+        fn spotirust_engine_begin_seek(target_sec: f64) -> u64;
         fn spotirust_engine_set_active_deck_meta(
             deck: c_int,
             play_gen: u64,
             track_id_utf8: *const c_char,
             elapsed_sec: f64,
             duration_sec: f64,
-            promoted: c_int,
+            meta_flags: c_int,
         );
     }
 
@@ -261,13 +275,25 @@ mod ffi {
         }
     }
 
+    pub fn begin_seek(target_sec: f64) -> u64 {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            spotirust_engine_begin_seek(target_sec)
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = target_sec;
+            0
+        }
+    }
+
     pub fn set_active_deck_meta(
         deck: usize,
         play_gen: u64,
         track_id: &str,
         elapsed_sec: f64,
         duration_sec: f64,
-        promoted: bool,
+        meta_flags: i32,
     ) {
         #[cfg(target_os = "ios")]
         {
@@ -279,13 +305,13 @@ mod ffi {
                     c_tid.as_ptr(),
                     elapsed_sec,
                     duration_sec,
-                    if promoted { 1 } else { 0 },
+                    meta_flags as c_int,
                 );
             }
         }
         #[cfg(not(target_os = "ios"))]
         {
-            let _ = (deck, play_gen, track_id, elapsed_sec, duration_sec, promoted);
+            let _ = (deck, play_gen, track_id, elapsed_sec, duration_sec, meta_flags);
         }
     }
 }
@@ -293,11 +319,26 @@ mod ffi {
 /// Вычисляет кривые equal-power кроссфейда (`cos`/`sin`) и мягкого bass-swap (`0..-12 dB`)
 /// для прогресса перехода `t` в `[0.0, 1.0]`.
 pub fn crossfade_curve(t: f32) -> (f32, f32, f32, f32) {
+    crossfade_curve_with_swap(t, 0.5, false)
+}
+
+/// Equal-power громкость (`cos`/`sin`) + переключение НЧ-фильтра (`bass-swap`):
+/// при `beat_focused == true` (режим AutoMix) переключение баса происходит сфокусированно
+/// вокруг сильной доли в середине перехода (`swap_center_t`), чтобы бочки менялись чисто в бит.
+pub fn crossfade_curve_with_swap(t: f32, swap_center_t: f32, beat_focused: bool) -> (f32, f32, f32, f32) {
     let x = t.clamp(0.0, 1.0);
     let angle = x * std::f32::consts::FRAC_PI_2;
     let out_vol = angle.cos();
     let in_vol = angle.sin();
-    let smooth = x * x * (3.0 - 2.0 * x);
+
+    let eq_phase = if beat_focused {
+        let c = swap_center_t.clamp(0.25, 0.75);
+        let half_w = 0.12f32;
+        ((x - (c - half_w)) / (2.0 * half_w)).clamp(0.0, 1.0)
+    } else {
+        x
+    };
+    let smooth = eq_phase * eq_phase * (3.0 - 2.0 * eq_phase);
     let out_low_db = -12.0 * smooth;
     let in_low_db = -12.0 * (1.0 - smooth);
     (out_vol, in_vol, out_low_db, in_low_db)
@@ -474,7 +515,7 @@ impl MediaSource for ArcBytesMediaSource {
 }
 
 /// Потоковый HTTP Range-источник (`127.0.0.1/stream?key=...`) с постраничным кэшем 256 КБ,
-/// поддержкой `Seek`, дочитыванием неполных страниц и мгновенной отменой по `CancelToken` (<= 50 мс).
+/// поддержкой `Seek`, дочитыванием неполных страниц и отменой по `CancelToken` (<= 50 мс).
 struct HttpRangeMediaSource {
     url: String,
     client: reqwest::Client,
@@ -537,7 +578,11 @@ impl HttpRangeMediaSource {
         self.content_type.as_deref()
     }
 
-    fn fetch_range_chunk(&self, start: u64, end: u64) -> Result<(u16, Option<String>, Option<u64>, Option<u64>, Vec<u8>), String> {
+    fn fetch_range_chunk(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<(u16, Option<String>, Option<u64>, Option<u64>, Vec<u8>), String> {
         if self.cancel.is_cancelled() {
             return Err("cancelled".to_string());
         }
@@ -638,8 +683,11 @@ impl HttpRangeMediaSource {
                         self.seekable = true;
                     }
 
-                    // Если сервер на page 0 отдал полный 200 OK — раскладываем по страницам сразу
-                    if status == 200 && page_idx == 0 && assembled.is_empty() && (body.len() as u64) > HTTP_PAGE_SIZE {
+                    if status == 200
+                        && page_idx == 0
+                        && assembled.is_empty()
+                        && (body.len() as u64) > HTTP_PAGE_SIZE
+                    {
                         for (idx, chunk) in body.chunks(HTTP_PAGE_SIZE as usize).enumerate() {
                             self.insert_page(idx as u64, chunk.to_vec());
                         }
@@ -665,7 +713,6 @@ impl HttpRangeMediaSource {
                     if assembled.len() >= target_len {
                         break;
                     }
-                    // Страница пришла неполной (короткий чанк апстрима) — дочитываем остаток в следующей итерации
                 }
                 Err(e) => {
                     if e == "cancelled" {
@@ -673,7 +720,6 @@ impl HttpRangeMediaSource {
                     }
                     last_err = e;
                     if attempt < 2 {
-                        // Короткая пауза с проверкой отмены каждые 25 мс
                         for _ in 0..3 {
                             if self.cancel.is_cancelled() {
                                 return Err("cancelled".to_string());
@@ -749,7 +795,6 @@ impl Read for HttpRangeMediaSource {
                 std::io::Error::new(kind, format!("range fetch: {e}"))
             })?;
         }
-        // Если страница в кэше оказалась короче, чем total_len, пробуем перекачать 1 раз
         if let Some(page) = self.pages.get(&page_idx) {
             if page_off >= page.len() && self.total_len.map(|t| self.pos < t).unwrap_or(false) {
                 self.pages.remove(&page_idx);
@@ -808,11 +853,14 @@ impl MediaSource for HttpRangeMediaSource {
     }
 }
 
-/// Декодер `symphonia` поверх файла/буфера/HTTP с автоматическим ресэмплингом в stereo `f32` 44100 Гц.
+/// Декодер `symphonia` поверх файла/буфера/HTTP с автоматическим ресэмплингом в stereo `f32` 44100 Гц
+/// и точным двухшаговым `seek_to_accurate` на базе реального `time_base` и исходного `sample_rate`.
 pub struct SymphoniaStreamDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
+    src_sample_rate: u32,
     duration_sec: f64,
     resampler: StereoResampler,
     sample_buf: Option<SampleBuffer<f32>>,
@@ -866,6 +914,7 @@ impl SymphoniaStreamDecoder {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
+        let time_base = codec_params.time_base;
         let src_rate = codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
         let src_channels = codec_params
             .channels
@@ -873,7 +922,7 @@ impl SymphoniaStreamDecoder {
             .unwrap_or(TARGET_CHANNELS)
             .max(1);
 
-        let probed_dur = match (codec_params.n_frames, codec_params.time_base) {
+        let probed_dur = match (codec_params.n_frames, time_base) {
             (Some(frames), Some(tb)) => {
                 let t = tb.calc_time(frames);
                 (t.seconds as f64) + t.frac
@@ -895,6 +944,8 @@ impl SymphoniaStreamDecoder {
             format,
             decoder,
             track_id,
+            time_base,
+            src_sample_rate: src_rate,
             duration_sec,
             resampler: StereoResampler::new(src_rate, src_channels, TARGET_SAMPLE_RATE),
             sample_buf: None,
@@ -954,8 +1005,22 @@ impl SymphoniaStreamDecoder {
         self.duration_sec
     }
 
-    pub fn seek_to(&mut self, target_sec: f64) -> Result<f64, String> {
-        let clamped = target_sec.max(0.0);
+    /// Переводит контейнерный timestamp `ts` в секунды строго по реальному `time_base`
+    /// и исходной частоте дискретизации `src_sample_rate` трека (например, 48000 Гц), а не 44100 Гц.
+    #[inline]
+    pub fn ts_to_sec(&self, ts: u64) -> f64 {
+        if let Some(tb) = self.time_base {
+            let t = tb.calc_time(ts);
+            (t.seconds as f64) + t.frac
+        } else if self.src_sample_rate > 0 {
+            (ts as f64) / (self.src_sample_rate as f64)
+        } else {
+            (ts as f64) / (TARGET_SAMPLE_RATE as f64)
+        }
+    }
+
+    fn coarse_seek_raw(&mut self, sec: f64) -> Result<f64, String> {
+        let clamped = sec.max(0.0);
         let secs = clamped.floor() as u64;
         let frac = clamped - (secs as f64);
         let res = self
@@ -968,27 +1033,78 @@ impl SymphoniaStreamDecoder {
                 },
             )
             .map_err(|e| format!("seek failed: {e}"))?;
+        Ok(self.ts_to_sec(res.actual_ts))
+    }
+
+    /// Быстрый двухшаговый seek с проверкой отмены на каждом пакете:
+    /// 1) `SeekMode::Coarse` до `target_sec` + проверка реального `actual_ts` через `time_base`.
+    /// 2) При перелёте на VBR (`actual_sec > target_sec + 0.5`): корректирующий `Coarse`-seek на
+    ///    `target_sec * (target_sec / actual_sec)`.
+    /// 3) При недолёте (`actual_sec < target_sec - 0.5`): быстрый пропуск пакетов через
+    ///    `format.next_packet()` БЕЗ декодирования PCM, пока `packet_sec < target_sec - 0.25`.
+    fn seek_to_accurate(&mut self, target_sec: f64, cancel: &CancelToken) -> Result<f64, String> {
+        let target = if self.duration_sec > 1.0 {
+            target_sec.clamp(0.0, (self.duration_sec - 0.2).max(0.0))
+        } else {
+            target_sec.max(0.0)
+        };
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+
+        let mut actual_sec = self.coarse_seek_raw(target)?;
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+
+        // Шаг 3 (коррекция перелёта VBR)
+        if actual_sec > target + 0.5 && actual_sec > 0.1 {
+            let corrected = (target * (target / actual_sec)).max(0.0);
+            if let Ok(a2) = self.coarse_seek_raw(corrected) {
+                actual_sec = a2;
+            }
+        }
+
+        // Шаг 2 (быстрая докрутка пакетами без декодирования PCM при недолёте > 0.5 с)
+        if actual_sec < target - 0.5 {
+            let mut skipped_packets = 0usize;
+            while !cancel.is_cancelled() && actual_sec < target - 0.25 {
+                match self.format.next_packet() {
+                    Ok(pkt) => {
+                        if pkt.track_id() != self.track_id {
+                            continue;
+                        }
+                        actual_sec = self.ts_to_sec(pkt.ts());
+                        skipped_packets += 1;
+                        // Предохранитель на случай аномального контейнера без прогресса ts
+                        if skipped_packets > 25_000 {
+                            break;
+                        }
+                    }
+                    Err(SymphoniaError::IoError(ref ioe))
+                        if ioe.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        self.eof = true;
+                        break;
+                    }
+                    Err(SymphoniaError::IoError(ref ioe))
+                        if ioe.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        return Err("cancelled".to_string());
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
         self.decoder.reset();
         self.resampler.reset();
         self.eof = false;
         self.consecutive_decode_errs = 0;
-
-        let actual = self
-            .format
-            .tracks()
-            .iter()
-            .find(|t| t.id == self.track_id)
-            .and_then(|t| t.codec_params.time_base)
-            .map(|tb| {
-                let t = tb.calc_time(res.actual_ts);
-                (t.seconds as f64) + t.frac
-            })
-            .unwrap_or(clamped);
-        Ok(actual)
+        Ok(actual_sec)
     }
 
     /// Декодирует в `out` (interleaved stereo `f32` `44100 Гц`) минимум `min_frames` кадров.
-    /// Возвращает `Ok(true)` если данные есть, `Ok(false)` при чистом EOF.
     pub fn decode_frames(&mut self, out: &mut Vec<f32>, min_frames: usize) -> Result<bool, String> {
         let target_samples = min_frames * TARGET_CHANNELS;
         while out.len() < target_samples {
@@ -1061,14 +1177,13 @@ impl SymphoniaStreamDecoder {
     }
 }
 
-// MARK: - Lock-Free / Non-Blocking Dual-Deck Controller
+// MARK: - Lock-Free / Non-Blocking Dual-Deck Controller + AutoMix
 
 enum StandbyCmd {
     Start,
     Cancel,
 }
 
-/// Отложенная FFI-операция, выполняемая СТРОГО ПОСЛЕ освобождения `Mutex<ControllerState>`.
 enum DeferredFfiOp {
     StopDeck(usize),
     SetVolume(usize, f32),
@@ -1089,7 +1204,7 @@ enum DeferredFfiOp {
         track_id: String,
         elapsed: f64,
         duration: f64,
-        promoted: bool,
+        meta_flags: i32,
     },
 }
 
@@ -1124,8 +1239,8 @@ fn execute_ffi_ops(ops: Vec<DeferredFfiOp>) {
                 track_id,
                 elapsed,
                 duration,
-                promoted,
-            } => ffi::set_active_deck_meta(deck, gen, &track_id, elapsed, duration, promoted),
+                meta_flags,
+            } => ffi::set_active_deck_meta(deck, gen, &track_id, elapsed, duration, meta_flags),
         }
     }
 }
@@ -1138,12 +1253,15 @@ struct DeckSlot {
     base_offset_sec: f64,
     active: bool,
     eof_reached: bool,
-    /// Постоянный атомарный счётчик поколения деки (инкрементируется при любом stop/seek/switch).
     deck_gen: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
     preloaded_ready: bool,
     preloaded_pcm: Vec<f32>,
     standby_tx: Option<mpsc::SyncSender<StandbyCmd>>,
+    /// Анализ хвоста (уходящая дека — таймкоды в абсолютных секундах трека).
+    out_analysis: Option<BeatAnalysis>,
+    /// Анализ начала (резервная входящая дека — таймкоды в секундах от начала трека).
+    in_analysis: Option<BeatAnalysis>,
 }
 
 impl Default for DeckSlot {
@@ -1161,6 +1279,8 @@ impl Default for DeckSlot {
             preloaded_ready: false,
             preloaded_pcm: Vec::new(),
             standby_tx: None,
+            out_analysis: None,
+            in_analysis: None,
         }
     }
 }
@@ -1179,18 +1299,32 @@ struct ActiveCrossfade {
     to_deck: usize,
     started_at: Instant,
     duration_sec: f32,
+    beat_focused: bool,
+    bass_swap_center_t: f32,
+    /// После завершения кроссфейда плавно вернуть `rate` входящей деки с `from_rate` до `to_rate`.
+    post_tempo_recovery: Option<(f32, f32)>,
+}
+
+struct ActiveTempoRamp {
+    deck: usize,
+    from_rate: f32,
+    to_rate: f32,
+    started_at: Instant,
+    duration_sec: f32,
 }
 
 struct ControllerState {
     active_deck: usize,
     decks: [DeckSlot; 2],
     crossfade_secs: f32,
+    automix_enabled: bool,
     gapless_enabled: bool,
     master_volume: f32,
     playback_rate: f32,
     paused: bool,
     using_fallback_avqueue: bool,
     crossfade: Option<ActiveCrossfade>,
+    tempo_ramp: Option<ActiveTempoRamp>,
     pending_next: Option<PendingNextTrack>,
     events: VecDeque<EngineEvent>,
     rt_handle: Option<tokio::runtime::Handle>,
@@ -1204,12 +1338,14 @@ impl ControllerState {
             active_deck: 0,
             decks: [DeckSlot::default(), DeckSlot::default()],
             crossfade_secs: 5.0,
+            automix_enabled: true,
             gapless_enabled: true,
             master_volume: 1.0,
             playback_rate: 1.0,
             paused: false,
             using_fallback_avqueue: false,
             crossfade: None,
+            tempo_ramp: None,
             pending_next: None,
             events: VecDeque::new(),
             rt_handle: None,
@@ -1235,8 +1371,6 @@ impl ControllerState {
         });
     }
 
-    /// Чисто in-memory отмена деки (0 FFI-вызовов под мьютексом!):
-    /// инкрементирует атомарное поколение деки и возвращает отложенные FFI-операции.
     fn reset_deck_slot_pure(&mut self, deck: usize, ffi_ops: &mut Vec<DeferredFfiOp>) -> u64 {
         let slot = &mut self.decks[deck];
         slot.cancel_flag.store(true, Ordering::Release);
@@ -1253,9 +1387,12 @@ impl ControllerState {
         slot.url.clear();
         slot.duration_sec = 0.0;
         slot.base_offset_sec = 0.0;
+        slot.out_analysis = None;
+        slot.in_analysis = None;
         ffi_ops.push(DeferredFfiOp::StopDeck(deck));
         ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
         ffi_ops.push(DeferredFfiOp::SetVolume(deck, self.master_volume));
+        ffi_ops.push(DeferredFfiOp::SetRate(deck as i32, self.playback_rate));
         new_gen
     }
 
@@ -1290,25 +1427,25 @@ fn ensure_ticker_running(ctrl: &Arc<Mutex<ControllerState>>) {
     std::thread::Builder::new()
         .name("spotirust-ios-xfade".into())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(30));
             tick_controller(&ctrl_bg);
         })
         .ok();
 }
 
-/// Основной 40 мс цикл мониторинга (НИКОГДА не вызывает FFI внутри `Mutex`!):
-/// 1. Обновляет equal-power кроссфейд и bass-swap.
-/// 2. За 15 с до конца подготавливает второй декодер на неактивной деке.
-/// 3. За `crossfade_secs` до конца запускает вторую деку и плавный переход.
-/// 4. Синхронизирует `currentTime` с UI и `MPNowPlayingInfoCenter`.
+/// Основной 30 мс цикл мониторинга (0 FFI-вызовов под мьютексом!):
+/// 1. Активный equal-power кроссфейд + bass-swap (по биту в режиме AutoMix).
+/// 2. Плавный возврат темпа `ratio -> 1.0` после завершения кроссфейда за 7 с.
+/// 3. Подготовка второго декодера и фоновый BPM-анализ начала следующего трека за 22 с до конца.
+/// 4. Точный запуск AutoMix перехода в ближайшую сильную долю (или короткий кроссфейд 3–4 с).
 fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
-    // Читаем lock-free атомарные счётчики обоих дек ДО захвата Mutex
     let queued_snap = [ffi::queued_frames(0), ffi::queued_frames(1)];
     let played_snap = [ffi::played_frames(0), ffi::played_frames(1)];
 
     let mut ffi_ops: Vec<DeferredFfiOp> = Vec::new();
     let mut wake_standby_tx: Option<mpsc::SyncSender<StandbyCmd>> = None;
-    let mut spawn_standby_args: Option<(usize, String, String, f64, tokio::runtime::Handle)> = None;
+    let mut spawn_standby_args: Option<(usize, String, String, f64, bool, tokio::runtime::Handle)> =
+        None;
 
     {
         let mut st = ctrl.lock().unwrap();
@@ -1316,7 +1453,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
             return;
         }
 
-        // 1. Активный кроссфейд (~25 Гц -> 125 плавных шагов за 5 с)
+        // 1. Активный кроссфейд (~33 Гц -> суперплавный фейд и точный bass-swap)
         if let Some(xf) = &st.crossfade {
             if !st.paused {
                 let elapsed = xf.started_at.elapsed().as_secs_f32();
@@ -1325,23 +1462,50 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                 } else {
                     1.0
                 };
-                let (out_vol, in_vol, out_low_db, in_low_db) = crossfade_curve(t);
+                let (out_vol, in_vol, out_low_db, in_low_db) =
+                    crossfade_curve_with_swap(t, xf.bass_swap_center_t, xf.beat_focused);
                 let master = st.master_volume;
                 let from_d = xf.from_deck;
                 let to_d = xf.to_deck;
+                let recovery = xf.post_tempo_recovery;
 
-                let from_done = t >= 1.0
-                    || (st.decks[from_d].eof_reached && queued_snap[from_d] <= 0);
+                let from_done =
+                    t >= 1.0 || (st.decks[from_d].eof_reached && queued_snap[from_d] <= 0);
                 if from_done {
                     ffi_ops.push(DeferredFfiOp::SetVolume(to_d, master));
                     ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, 0.0));
                     st.reset_deck_slot_pure(from_d, &mut ffi_ops);
                     st.crossfade = None;
+                    if let Some((from_rate, to_rate)) = recovery {
+                        if (from_rate - to_rate).abs() > 0.004 {
+                            st.tempo_ramp = Some(ActiveTempoRamp {
+                                deck: to_d,
+                                from_rate,
+                                to_rate,
+                                started_at: Instant::now(),
+                                duration_sec: TEMPO_RECOVERY_SECS,
+                            });
+                        }
+                    }
                 } else {
                     ffi_ops.push(DeferredFfiOp::SetVolume(from_d, out_vol * master));
                     ffi_ops.push(DeferredFfiOp::SetLowEq(from_d, out_low_db));
                     ffi_ops.push(DeferredFfiOp::SetVolume(to_d, in_vol * master));
                     ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, in_low_db));
+                }
+            }
+        }
+
+        // 2. Плавный возврат темпа `ratio -> user_playback_rate` за 7 секунд после сведения
+        if let Some(ref ramp) = st.tempo_ramp {
+            if !st.paused {
+                let p = (ramp.started_at.elapsed().as_secs_f32() / ramp.duration_sec).clamp(0.0, 1.0);
+                let smooth = p * p * (3.0 - 2.0 * p);
+                let cur_rate = ramp.from_rate + (ramp.to_rate - ramp.from_rate) * smooth;
+                let deck = ramp.deck;
+                ffi_ops.push(DeferredFfiOp::SetRate(deck as i32, cur_rate));
+                if p >= 1.0 {
+                    st.tempo_ramp = None;
                 }
             }
         }
@@ -1355,6 +1519,8 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
             let eof_reached = st.decks[active].eof_reached;
             let played = played_snap[active];
             let queued = queued_snap[active];
+            // Фактически проигранные фреймы (выведены через AVAudioPlayerNodeCompletionDataPlayedBack),
+            // а не опережающий буфер декодера!
             let cur_sec = base_off + (played as f64) / (TARGET_SAMPLE_RATE as f64);
             let remaining = if dur_sec > 0.5 {
                 (dur_sec - cur_sec).max(0.0)
@@ -1362,7 +1528,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                 f64::INFINITY
             };
 
-            // 2. Периодическая синхронизация времени (~250 мс)
+            // Периодическая синхронизация времени (~250 мс)
             if st.last_time_emit.elapsed() >= Duration::from_millis(250) {
                 st.last_time_emit = Instant::now();
                 st.push_time_coalesced(gen, cur_sec, dur_sec);
@@ -1372,15 +1538,16 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                     track_id: tid.clone(),
                     elapsed: cur_sec,
                     duration: dur_sec,
-                    promoted: false,
+                    meta_flags: META_FLAG_NORMAL,
                 });
             }
 
             if !st.paused {
-                // 3. За 15 секунд до конца трека — подготавливаем второй декодер на неактивную деку
+                // 3. За 22 секунды до конца трека — подготавливаем второй декодер + BPM-анализ интро
                 let standby = 1 - active;
                 let standby_inactive = !st.decks[standby].active;
                 let rt_opt = st.rt_handle.clone();
+                let automix_on = st.automix_enabled;
                 if st.crossfade.is_none()
                     && remaining <= PRELOAD_TRIGGER_REMAINING_SEC
                     && standby_inactive
@@ -1393,41 +1560,161 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                                 next.url.clone(),
                                 next.track_id.clone(),
                                 next.duration_sec,
+                                automix_on,
                                 rt,
                             ));
                         }
                     }
                 }
 
-                // 4. Триггер кроссфейда или бесшовного gapless-перехода
+                // 4. Триггер AutoMix / Crossfade / Gapless перехода
                 let mut transitioned = false;
                 if st.crossfade.is_none() && st.decks[standby].preloaded_ready {
-                    let cf_setting = st.crossfade_secs;
-                    let cf_dur = if cf_setting > 0.25 && dur_sec > (cf_setting as f64) + 4.0 {
-                        cf_setting
+                    let out_an = st.decks[active].out_analysis.clone();
+                    let in_an = st.decks[standby].in_analysis.clone();
+
+                    // Учитываем тихое аутро уходящего трека, чтобы не сводить в пустоту
+                    let effective_end = out_an
+                        .as_ref()
+                        .map(|a| a.outro_sec)
+                        .filter(|&o| o > cur_sec + 1.5 && o <= dur_sec + 0.5)
+                        .unwrap_or(dur_sec);
+                    let rem_to_end = if effective_end > 0.5 {
+                        (effective_end - cur_sec).max(0.0)
                     } else {
-                        0.0
-                    };
-                    let trigger_by_time = if cf_dur > 0.25 {
-                        remaining <= (cf_dur as f64)
-                    } else if st.gapless_enabled {
-                        remaining <= 0.18 || (eof_reached && queued <= (CHUNK_FRAMES as i64))
-                    } else {
-                        eof_reached && queued <= 0
+                        remaining
                     };
 
-                    if trigger_by_time {
+                    let (out_bpm, out_conf) = out_an
+                        .as_ref()
+                        .map(|a| (a.bpm, a.confidence))
+                        .unwrap_or((0.0, 0.0));
+                    let (in_bpm, in_conf) = in_an
+                        .as_ref()
+                        .map(|a| (a.bpm, a.confidence))
+                        .unwrap_or((0.0, 0.0));
+                    let (adj_in_bpm, bpm_ratio) = beatmatch::match_bpm_ratio(out_bpm, in_bpm);
+
+                    let can_beatmatch = st.automix_enabled
+                        && st.crossfade_secs > 0.25
+                        && out_conf >= 0.45
+                        && in_conf >= 0.45
+                        && (0.90..=1.10).contains(&bpm_ratio)
+                        && effective_end > 12.0;
+
+                    let (cf_dur, use_beatmatch, target_in_rate, beat_offset_ms, swap_center_t, should_fire) =
+                        if can_beatmatch {
+                            // AutoMix: 6–8 с (или пользовательская длина, если > 8 с)
+                            let desired_cf = if st.crossfade_secs >= 6.0 {
+                                st.crossfade_secs.min(12.0)
+                            } else {
+                                6.5f32
+                            };
+                            let beat_period = if out_bpm >= 60.0 {
+                                60.0 / (out_bpm as f64)
+                            } else {
+                                0.5
+                            };
+                            let in_window = rem_to_end <= (desired_cf as f64) + beat_period;
+                            if in_window {
+                                let beat_opt = out_an.as_ref().and_then(|a| {
+                                    beatmatch::next_beat_at_or_after(
+                                        &a.beat_timestamps,
+                                        a.bpm,
+                                        (cur_sec - 0.025).max(0.0),
+                                        effective_end,
+                                    )
+                                });
+                                let (fire, offset_ms, mid_swap_t) = match beat_opt {
+                                    Some(b) if cur_sec >= b - 0.022 => {
+                                        // Попали ровно в сильную долю!
+                                        let off_ms = (cur_sec - b) * 1000.0;
+                                        let mid_sec = cur_sec + (desired_cf as f64) * 0.5;
+                                        let mid_beat = out_an
+                                            .as_ref()
+                                            .and_then(|a| {
+                                                beatmatch::next_beat_at_or_after(
+                                                    &a.beat_timestamps,
+                                                    a.bpm,
+                                                    mid_sec - beat_period * 0.5,
+                                                    cur_sec + (desired_cf as f64) * 0.78,
+                                                )
+                                            })
+                                            .unwrap_or(mid_sec);
+                                        let swap_t = (((mid_beat - cur_sec) / (desired_cf as f64))
+                                            as f32)
+                                            .clamp(0.32, 0.68);
+                                        (true, off_ms, swap_t)
+                                    }
+                                    _ if rem_to_end <= (desired_cf as f64) - 0.35 => {
+                                        // Предохранитель, чтобы не пропустить окно перехода
+                                        (true, 0.0, 0.5)
+                                    }
+                                    _ => (false, 0.0, 0.5),
+                                };
+                                (
+                                    desired_cf,
+                                    true,
+                                    (bpm_ratio * st.playback_rate).clamp(0.5, 2.0),
+                                    offset_ms,
+                                    mid_swap_t,
+                                    fire,
+                                )
+                            } else {
+                                (desired_cf, true, st.playback_rate, 0.0, 0.5, false)
+                            }
+                        } else {
+                            // Несовместимые BPM / низкая уверенность (эмбиент, подкаст) либо AutoMix выкл
+                            let desired_cf = if st.crossfade_secs > 0.25 && effective_end > 8.0 {
+                                if st.automix_enabled {
+                                    // Мягкий короткий кроссфейд 3–4 с с учётом entry_sec / outro_sec
+                                    st.crossfade_secs.clamp(3.0, 4.0)
+                                } else if effective_end > (st.crossfade_secs as f64) + 3.0 {
+                                    st.crossfade_secs
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            };
+                            let fire = if desired_cf > 0.25 {
+                                rem_to_end <= (desired_cf as f64)
+                            } else if st.gapless_enabled {
+                                rem_to_end <= 0.18 || (eof_reached && queued <= (CHUNK_FRAMES as i64))
+                            } else {
+                                eof_reached && queued <= 0
+                            };
+                            (desired_cf, false, st.playback_rate, 0.0, 0.5, fire)
+                        };
+
+                    if should_fire {
                         let next_gen = gen.wrapping_add(1).max(1);
                         let next_tid = st.decks[standby].track_id.clone();
                         let next_dur = st.decks[standby].duration_sec;
+                        let entry_off = st.decks[standby].base_offset_sec;
                         let pre_pcm = std::mem::take(&mut st.decks[standby].preloaded_pcm);
-                        let rate = st.playback_rate;
                         let master = st.master_volume;
+                        let user_rate = st.playback_rate;
+
+                        eprintln!(
+                            "[iOS-AutoMix] out_bpm={:.1} in_bpm={:.1} adj_in={:.1} ratio={:.4} mode={} beat_offset_ms={:.0} cf={:.1}s out_conf={:.2} in_conf={:.2} entry={:.2}s outro={:.2}s",
+                            out_bpm,
+                            in_bpm,
+                            adj_in_bpm,
+                            bpm_ratio,
+                            if use_beatmatch { "beatmatch" } else { "crossfade" },
+                            beat_offset_ms,
+                            cf_dur,
+                            out_conf,
+                            in_conf,
+                            entry_off,
+                            effective_end
+                        );
 
                         st.decks[standby].gen = next_gen;
                         st.decks[standby].active = true;
                         st.decks[standby].preloaded_ready = false;
-                        st.decks[standby].base_offset_sec = 0.0;
+                        st.tempo_ramp = None;
                         wake_standby_tx = st.decks[standby].standby_tx.take();
 
                         if cf_dur > 0.25 {
@@ -1437,7 +1724,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                             ffi_ops.push(DeferredFfiOp::SetVolume(standby, master));
                             ffi_ops.push(DeferredFfiOp::SetLowEq(standby, 0.0));
                         }
-                        ffi_ops.push(DeferredFfiOp::SetRate(standby as i32, rate));
+                        ffi_ops.push(DeferredFfiOp::SetRate(standby as i32, target_in_rate));
                         ffi_ops.push(DeferredFfiOp::StartDeck {
                             deck: standby,
                             gen: next_gen,
@@ -1451,9 +1738,9 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                             deck: standby,
                             gen: next_gen,
                             track_id: next_tid.clone(),
-                            elapsed: 0.0,
+                            elapsed: entry_off,
                             duration: next_dur,
-                            promoted: true,
+                            meta_flags: META_FLAG_PROMOTED,
                         });
 
                         st.active_deck = standby;
@@ -1464,11 +1751,19 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                         });
 
                         if cf_dur > 0.25 {
+                            let post_rec = if use_beatmatch && (target_in_rate - user_rate).abs() > 0.004 {
+                                Some((target_in_rate, user_rate))
+                            } else {
+                                None
+                            };
                             st.crossfade = Some(ActiveCrossfade {
                                 from_deck: active,
                                 to_deck: standby,
                                 started_at: Instant::now(),
                                 duration_sec: cf_dur,
+                                beat_focused: use_beatmatch,
+                                bass_swap_center_t: swap_center_t,
+                                post_tempo_recovery: post_rec,
                             });
                         } else {
                             st.reset_deck_slot_pure(active, &mut ffi_ops);
@@ -1477,34 +1772,34 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                     }
                 }
 
-                // 5. Естественное окончание трека (только для текущей активной деки и без кроссфейда!)
+                // 5. Естественное окончание трека (если резервная дека не была подготовлена)
                 if !transitioned && eof_reached && queued <= 0 && st.crossfade.is_none() {
                     st.reset_deck_slot_pure(active, &mut ffi_ops);
                     st.push_event(EngineEvent::TrackEnded { gen, track_id: tid });
                 }
             }
         }
-    } // Mutex<ControllerState> ОСВОБОЖДЁН здесь!
+    }
 
-    // Выполняем все lock-free FFI операции ВНЕ мьютекса
     execute_ffi_ops(ffi_ops);
 
     if let Some(tx) = wake_standby_tx {
         let _ = tx.try_send(StandbyCmd::Start);
     }
 
-    if let Some((standby_deck, url, tid, dur_sec, rt)) = spawn_standby_args {
-        spawn_standby_decoder(ctrl, standby_deck, url, tid, dur_sec, rt);
+    if let Some((standby_deck, url, tid, dur_sec, automix_on, rt)) = spawn_standby_args {
+        spawn_standby_decoder(ctrl, standby_deck, url, tid, dur_sec, automix_on, rt);
     }
 }
 
-/// Поток подготовки второго декодера на неактивную деку.
+/// Поток подготовки второго декодера на неактивную деку + фоновый BPM/BeatGrid/Intro анализ (~18 с).
 fn spawn_standby_decoder(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
     url: String,
     track_id: String,
     duration_sec: f64,
+    automix_enabled: bool,
     rt: tokio::runtime::Handle,
 ) {
     let (tx, rx) = mpsc::sync_channel::<StandbyCmd>(1);
@@ -1550,9 +1845,14 @@ fn spawn_standby_decoder(
                 }
             };
 
-            let mut pre_pcm = Vec::with_capacity(STANDBY_PREBUFFER_FRAMES * TARGET_CHANNELS);
-            match dec.decode_frames(&mut pre_pcm, STANDBY_PREBUFFER_FRAMES) {
-                Ok(true) if !pre_pcm.is_empty() => {}
+            let target_decode_frames = if automix_enabled {
+                INTRO_ANALYSIS_FRAMES
+            } else {
+                STANDBY_PREBUFFER_FRAMES
+            };
+            let mut intro_pcm = Vec::with_capacity(target_decode_frames * TARGET_CHANNELS);
+            match dec.decode_frames(&mut intro_pcm, target_decode_frames) {
+                Ok(true) if !intro_pcm.is_empty() => {}
                 Ok(_) | Err(_) => {
                     if !cancel.is_cancelled() {
                         let mut st = ctrl_bg.lock().unwrap();
@@ -1569,13 +1869,47 @@ fn spawn_standby_decoder(
                 return;
             }
 
+            // Фоновый BPM + Beat Grid + тихое интро анализ (занимает ~10–18 мс, не блокирует UI/аудио)
+            let (in_analysis, start_sec) = if automix_enabled {
+                let an = beatmatch::analyze_pcm_stereo(&intro_pcm, TARGET_SAMPLE_RATE);
+                let start = beatmatch::incoming_start_point(&an);
+                (Some(an), start)
+            } else {
+                (None, 0.0)
+            };
+
+            let total_intro_frames = intro_pcm.len() / TARGET_CHANNELS;
+            let start_frame = ((start_sec * (TARGET_SAMPLE_RATE as f64)).round() as usize)
+                .min(total_intro_frames.saturating_sub(CHUNK_FRAMES));
+            let start_sample = start_frame * TARGET_CHANNELS;
+            let actual_entry_sec = (start_frame as f64) / (TARGET_SAMPLE_RATE as f64);
+
+            // Первые ~1.6 с от точки входа отдаём в `preloaded_pcm` для старта за 0 мс,
+            // остаток уже декодированного интро держим локально в этом потоке (без повторного декода!)
+            let pre_end_sample =
+                (start_sample + STANDBY_PREBUFFER_FRAMES * TARGET_CHANNELS).min(intro_pcm.len());
+            let pre_pcm = intro_pcm[start_sample..pre_end_sample].to_vec();
+            let leftover_pcm = if pre_end_sample < intro_pcm.len() {
+                intro_pcm[pre_end_sample..].to_vec()
+            } else {
+                Vec::new()
+            };
+            drop(intro_pcm);
+
+            let final_dur = dec.duration_sec().max(duration_sec);
+            let decoded_end_sec = actual_entry_sec
+                + ((pre_pcm.len() + leftover_pcm.len()) / TARGET_CHANNELS) as f64
+                    / (TARGET_SAMPLE_RATE as f64);
+
             {
                 let mut st = ctrl_bg.lock().unwrap();
                 if cancel.is_cancelled() {
                     return;
                 }
-                st.decks[deck].duration_sec = dec.duration_sec().max(duration_sec);
+                st.decks[deck].duration_sec = final_dur;
+                st.decks[deck].base_offset_sec = actual_entry_sec;
                 st.decks[deck].preloaded_pcm = pre_pcm;
+                st.decks[deck].in_analysis = in_analysis.clone();
                 st.decks[deck].preloaded_ready = true;
                 if let Some(ref mut next) = st.pending_next {
                     if next.track_id == track_id {
@@ -1583,10 +1917,14 @@ fn spawn_standby_decoder(
                         next.prepared_deck = Some(deck);
                     }
                 }
-                eprintln!("[iOS-Engine] standby deck {deck} armed for crossfade track={track_id}");
+                if let Some(ref a) = in_analysis {
+                    eprintln!(
+                        "[iOS-AutoMix] standby deck {deck} analyzed track={track_id} bpm={:.1} conf={:.2} entry={:.2}s",
+                        a.bpm, a.confidence, actual_entry_sec
+                    );
+                }
             }
 
-            // Ожидаем команды запуска кроссфейда с периодической проверкой токена отмены (50 мс)
             loop {
                 if cancel.is_cancelled() {
                     return;
@@ -1596,7 +1934,25 @@ fn spawn_standby_decoder(
                         if cancel.is_cancelled() {
                             return;
                         }
-                        stream_decoder_loop(&ctrl_bg, deck, dec, cancel);
+                        // Сначала отдаём оставшийся уже декодированный хвост интро
+                        for chunk in leftover_pcm.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
+                            while !cancel.is_cancelled()
+                                && ffi::queued_frames(deck) >= TARGET_BUFFER_FRAMES
+                            {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if cancel.is_cancelled() || !ffi::push_pcm(deck, chunk) {
+                                return;
+                            }
+                        }
+                        stream_decoder_loop(
+                            &ctrl_bg,
+                            deck,
+                            dec,
+                            cancel,
+                            decoded_end_sec,
+                            final_dur,
+                        );
                         return;
                     }
                     Ok(StandbyCmd::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1607,14 +1963,25 @@ fn spawn_standby_decoder(
 }
 
 /// Основной цикл подачи PCM-чанков в `AVAudioPlayerNode` с поддержанием запаса ~1.8 с.
-/// Проверяет `cancel` каждые 25 мс, никогда не держит `Mutex` во время декодирования или FFI.
+/// Также собирает окно хвоста (~14 с, начиная за 24 с до конца) и отправляет его на фоновый
+/// BPM/BeatGrid/Outro анализ без блокировки декодера.
 fn stream_decoder_loop(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
     mut dec: SymphoniaStreamDecoder,
     cancel: CancelToken,
+    mut decoded_sec: f64,
+    dur_sec: f64,
 ) {
     let mut pcm_buf: Vec<f32> = Vec::with_capacity(CHUNK_FRAMES * TARGET_CHANNELS * 2);
+    let tail_capture_start = if dur_sec >= 24.0 {
+        (dur_sec - 24.0).max(0.0)
+    } else {
+        0.0
+    };
+    let mut tail_buf: Vec<f32> = Vec::new();
+    let mut tail_start_sec: Option<f64> = None;
+    let mut tail_dispatched = false;
 
     while !cancel.is_cancelled() {
         while !cancel.is_cancelled() && ffi::queued_frames(deck) >= TARGET_BUFFER_FRAMES {
@@ -1627,6 +1994,23 @@ fn stream_decoder_loop(
         pcm_buf.clear();
         match dec.decode_frames(&mut pcm_buf, CHUNK_FRAMES) {
             Ok(true) if !pcm_buf.is_empty() => {
+                let chunk_frames = pcm_buf.len() / TARGET_CHANNELS;
+                // Собираем окно хвоста трека для фонового BPM-анализа AutoMix
+                if !tail_dispatched && dur_sec >= 14.0 && decoded_sec >= tail_capture_start {
+                    if tail_start_sec.is_none() {
+                        tail_start_sec = Some(decoded_sec);
+                        tail_buf.reserve(TAIL_ANALYSIS_FRAMES * TARGET_CHANNELS);
+                    }
+                    tail_buf.extend_from_slice(&pcm_buf);
+                    if tail_buf.len() >= TAIL_ANALYSIS_FRAMES * TARGET_CHANNELS {
+                        tail_dispatched = true;
+                        let pcm_for_bg = std::mem::take(&mut tail_buf);
+                        let start_s = tail_start_sec.unwrap_or(tail_capture_start);
+                        spawn_tail_bpm_analysis(ctrl, deck, cancel.clone(), pcm_for_bg, start_s);
+                    }
+                }
+                decoded_sec += (chunk_frames as f64) / (TARGET_SAMPLE_RATE as f64);
+
                 for chunk in pcm_buf.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
                     if cancel.is_cancelled() {
                         return;
@@ -1637,7 +2021,11 @@ fn stream_decoder_loop(
                 }
             }
             Ok(_) => {
-                // Чистый EOF — помечаем ТОЛЬКО если поколение этой деки не изменилось!
+                if !tail_dispatched && tail_buf.len() >= (4 * TARGET_SAMPLE_RATE as usize) * TARGET_CHANNELS {
+                    let pcm_for_bg = std::mem::take(&mut tail_buf);
+                    let start_s = tail_start_sec.unwrap_or(tail_capture_start);
+                    spawn_tail_bpm_analysis(ctrl, deck, cancel.clone(), pcm_for_bg, start_s);
+                }
                 if !cancel.is_cancelled() {
                     let mut st = ctrl.lock().unwrap();
                     if !cancel.is_cancelled() {
@@ -1661,6 +2049,45 @@ fn stream_decoder_loop(
     }
 }
 
+/// Запускает фоновый поток анализа BPM/BeatGrid/Outro для хвоста активного трека.
+fn spawn_tail_bpm_analysis(
+    ctrl: &Arc<Mutex<ControllerState>>,
+    deck: usize,
+    cancel: CancelToken,
+    pcm: Vec<f32>,
+    tail_start_sec: f64,
+) {
+    let ctrl_bg = Arc::clone(ctrl);
+    let _ = std::thread::Builder::new()
+        .name(format!("spotirust-bpm-out-d{deck}"))
+        .spawn(move || {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let mut an = beatmatch::analyze_pcm_stereo(&pcm, TARGET_SAMPLE_RATE);
+            if cancel.is_cancelled() {
+                return;
+            }
+            for ts in &mut an.beat_timestamps {
+                *ts += tail_start_sec;
+            }
+            an.entry_sec += tail_start_sec;
+            an.outro_sec += tail_start_sec;
+
+            eprintln!(
+                "[iOS-AutoMix] tail analyzed deck={deck} bpm={:.1} conf={:.2} beats={} outro={:.2}s",
+                an.bpm,
+                an.confidence,
+                an.beat_timestamps.len(),
+                an.outro_sec
+            );
+            let mut st = ctrl_bg.lock().unwrap();
+            if !cancel.is_cancelled() {
+                st.decks[deck].out_analysis = Some(an);
+            }
+        });
+}
+
 /// Запускает воспроизведение трека на iOS (высший приоритет — мгновенно отменяет кроссфейд и обе деки).
 pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, resume_sec: f64) {
     let ctrl = controller();
@@ -1672,6 +2099,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
         let mut st = ctrl.lock().unwrap();
         st.rt_handle = Some(rt.clone());
         st.crossfade = None;
+        st.tempo_ramp = None;
         st.pending_next = None;
         st.paused = false;
         st.using_fallback_avqueue = false;
@@ -1686,7 +2114,6 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
         st.decks[0].base_offset_sec = if resume_sec > 1.0 { resume_sec } else { 0.0 };
         (0usize, tok)
     };
-    // Lock-free остановка старых дек ВНЕ мьютекса
     execute_ffi_ops(ffi_ops);
 
     let ctrl_bg = Arc::clone(ctrl);
@@ -1708,7 +2135,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
             let mut dec = match open_res {
                 Ok(mut d) => {
                     if resume_sec > 1.0 {
-                        if let Ok(actual) = d.seek_to(resume_sec) {
+                        if let Ok(actual) = d.seek_to_accurate(resume_sec, &cancel) {
                             if !cancel.is_cancelled() {
                                 let mut st = ctrl_bg.lock().unwrap();
                                 if !cancel.is_cancelled() {
@@ -1766,7 +2193,11 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                 if cancel.is_cancelled() {
                     return;
                 }
-                let d = dec.duration_sec().max(duration_sec);
+                let d = if dec.duration_sec() > 1.0 {
+                    dec.duration_sec()
+                } else {
+                    duration_sec
+                };
                 st.decks[deck].duration_sec = d;
                 st.decks[deck].active = true;
                 (
@@ -1798,7 +2229,14 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                     return;
                 }
             }
-            ffi::set_active_deck_meta(deck, gen, &track_id, base_off, final_dur, false);
+            ffi::set_active_deck_meta(
+                deck,
+                gen,
+                &track_id,
+                base_off,
+                final_dur,
+                META_FLAG_SEEK_COMPLETE,
+            );
             {
                 let mut st = ctrl_bg.lock().unwrap();
                 if !cancel.is_cancelled() {
@@ -1807,7 +2245,9 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                 }
             }
 
-            stream_decoder_loop(&ctrl_bg, deck, dec, cancel);
+            let initial_decoded_sec =
+                base_off + ((first_pcm.len() / TARGET_CHANNELS) as f64) / (TARGET_SAMPLE_RATE as f64);
+            stream_decoder_loop(&ctrl_bg, deck, dec, cancel, initial_decoded_sec, final_dur);
         });
 }
 
@@ -1840,7 +2280,6 @@ fn activate_avqueue_fallback(
     }
 }
 
-/// Регистрирует следующий трек для предзагрузки (за 15 с до конца текущего трека будет поднят второй декодер).
 pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
     let ctrl = controller();
     let rt_opt = tokio::runtime::Handle::try_current().ok();
@@ -1924,13 +2363,13 @@ pub fn sync_external_pause_state(paused: bool) {
     st.paused = paused;
 }
 
-/// Мгновенная неблокирующая остановка обеих дек и фолбэка (высший приоритет, 0 блокировок UI).
 pub fn stop() {
     let ctrl = controller();
     let mut ffi_ops = Vec::new();
     {
         let mut st = ctrl.lock().unwrap();
         st.crossfade = None;
+        st.tempo_ramp = None;
         st.pending_next = None;
         st.paused = false;
         st.using_fallback_avqueue = false;
@@ -1941,9 +2380,10 @@ pub fn stop() {
     media_controls::av_stop();
 }
 
-/// Мгновенная неблокирующая перемотка (высший приоритет):
-/// инкрементирует атомарное поколение деки -> lock-free `stop_deck` вне мьютекса ->
-/// фоновый поток открывает новый Range-запрос и делает `SeekMode::Coarse`.
+/// Мгновенная неблокирующая точная перемотка:
+/// 1) Ставит оптимистичный guard в `MPNowPlayingInfoCenter` (`begin_seek`).
+/// 2) Инкрементирует атомарное поколение деки и останавливает старую деку вне `Mutex`.
+/// 3) В фоновом потоке открывает новый Range-запрос и выполняет двухшаговый `seek_to_accurate`.
 pub fn seek(target_sec: f64) {
     let ctrl = controller();
     let rt_opt = tokio::runtime::Handle::try_current().ok();
@@ -1962,12 +2402,12 @@ pub fn seek(target_sec: f64) {
             if !st.decks[deck].active || st.decks[deck].url.is_empty() {
                 return;
             }
-            // Если шёл кроссфейд — мгновенно отменяем уходящую деку и выравниваем активную
             if let Some(xf) = st.crossfade.take() {
                 st.reset_deck_slot_pure(xf.from_deck, &mut ffi_ops);
                 ffi_ops.push(DeferredFfiOp::SetVolume(deck, st.master_volume));
                 ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
             }
+            st.tempo_ramp = None;
             let gen = st.decks[deck].gen;
             let url = st.decks[deck].url.clone();
             let tid = st.decks[deck].track_id.clone();
@@ -1980,10 +2420,10 @@ pub fn seek(target_sec: f64) {
                 None => return,
             };
 
-            // Отменяем предыдущий декодер / seek на этой деке через атомарный токен (0 блокировок!)
             st.decks[deck].cancel_flag.store(true, Ordering::Release);
             let new_cancel = st.arm_new_token(deck);
             st.decks[deck].eof_reached = false;
+            st.decks[deck].out_analysis = None;
             st.decks[deck].base_offset_sec = safe_target;
             ffi_ops.push(DeferredFfiOp::StopDeck(deck));
 
@@ -2001,13 +2441,15 @@ pub fn seek(target_sec: f64) {
             ))
         }
     };
-    // Все lock-free FFI-вызовы строго ВНЕ мьютекса!
-    execute_ffi_ops(ffi_ops);
 
     let Some((deck, gen, url, tid, dur, was_paused, master, rate, cancel, rt)) = seek_job else {
         media_controls::av_seek(safe_target);
         return;
     };
+
+    // Оптимистично фиксируем позицию на Lock Screen до завершения фонового seek
+    let _seek_gen = ffi::begin_seek(safe_target);
+    execute_ffi_ops(ffi_ops);
 
     let ctrl_bg = Arc::clone(ctrl);
     let _ = std::thread::Builder::new()
@@ -2025,7 +2467,10 @@ pub fn seek(target_sec: f64) {
             ) else {
                 return;
             };
-            let actual = dec.seek_to(safe_target).unwrap_or(safe_target);
+            let actual = match dec.seek_to_accurate(safe_target, &cancel) {
+                Ok(a) => a,
+                Err(_) => return,
+            };
             if cancel.is_cancelled() {
                 return;
             }
@@ -2034,13 +2479,20 @@ pub fn seek(target_sec: f64) {
             if cancel.is_cancelled() {
                 return;
             }
+            let real_dur = if dec.duration_sec() > 1.0 {
+                dec.duration_sec()
+            } else {
+                dur
+            };
             let paused_now = {
                 let mut st = ctrl_bg.lock().unwrap();
                 if cancel.is_cancelled() {
                     return;
                 }
                 st.decks[deck].base_offset_sec = actual;
+                st.decks[deck].duration_sec = real_dur;
                 st.decks[deck].active = true;
+                st.push_time_coalesced(gen, actual, real_dur);
                 st.paused
             };
             if cancel.is_cancelled() {
@@ -2067,14 +2519,28 @@ pub fn seek(target_sec: f64) {
             if was_paused || paused_now {
                 ffi::pause();
             }
-            ffi::set_active_deck_meta(deck, gen, &tid, actual, dur, false);
-            stream_decoder_loop(&ctrl_bg, deck, dec, cancel);
+            ffi::set_active_deck_meta(
+                deck,
+                gen,
+                &tid,
+                actual,
+                real_dur,
+                META_FLAG_SEEK_COMPLETE,
+            );
+            let decoded_sec =
+                actual + ((first_pcm.len() / TARGET_CHANNELS) as f64) / (TARGET_SAMPLE_RATE as f64);
+            stream_decoder_loop(&ctrl_bg, deck, dec, cancel, decoded_sec, real_dur);
         });
 }
 
 pub fn set_crossfade_secs(secs: u32) {
     let mut st = controller().lock().unwrap();
     st.crossfade_secs = (secs.min(12)) as f32;
+}
+
+pub fn set_automix_enabled(enabled: bool) {
+    let mut st = controller().lock().unwrap();
+    st.automix_enabled = enabled;
 }
 
 pub fn set_gapless_enabled(enabled: bool) {
@@ -2103,6 +2569,7 @@ pub fn set_playback_rate(rate: f32) {
     let use_fallback = {
         let mut st = controller().lock().unwrap();
         st.playback_rate = clamped;
+        st.tempo_ramp = None;
         st.using_fallback_avqueue
     };
     ffi::set_rate(-1, clamped);
@@ -2181,9 +2648,10 @@ mod tests {
     }
 
     #[test]
-    fn symphonia_decodes_in_memory_wav_to_44100_stereo() {
+    fn symphonia_decodes_and_accurately_seeks_48khz_wav() {
+        // 48000 Гц WAV (4 секунды) — проверяем что ts_to_sec и seek используют 48000 Гц, а не 44100 Гц
         let sr = 48_000u32;
-        let num_samples = 4_800u32;
+        let num_samples = sr * 4;
         let data_bytes = num_samples * 2;
         let mut wav = Vec::with_capacity(44 + data_bytes as usize);
         wav.extend_from_slice(b"RIFF");
@@ -2209,15 +2677,30 @@ mod tests {
         let mut dec =
             SymphoniaStreamDecoder::open_media_source(src, Some("audio/wav"), Some("wav"), 0.0)
                 .expect("WAV probe/open must succeed");
+        assert!(
+            (dec.duration_sec() - 4.0).abs() < 0.05,
+            "48kHz duration must be 4.0s, got {:.3}s",
+            dec.duration_sec()
+        );
+
+        let tok = CancelToken::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(1)),
+            1,
+        );
+        let actual = dec
+            .seek_to_accurate(2.5, &tok)
+            .expect("accurate seek must succeed");
+        assert!(
+            (actual - 2.5).abs() < 0.28,
+            "accurate seek to 2.5s landed at {actual:.3}s"
+        );
+
         let mut pcm = Vec::new();
         let has_data = dec
             .decode_frames(&mut pcm, 4_000)
             .expect("WAV decode must succeed");
         assert!(has_data);
-        assert!(
-            pcm.len() >= 8_000,
-            "expected >= 4000 stereo frames, got {}",
-            pcm.len() / 2
-        );
+        assert!(pcm.len() >= 8_000);
     }
 }

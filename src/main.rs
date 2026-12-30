@@ -3,6 +3,7 @@
 mod artist;
 mod audio_source;
 mod auth;
+mod beatmatch;
 mod cinema;
 mod cookies;
 mod desktop_tray;
@@ -139,6 +140,7 @@ fn App() -> Element {
     let cfg_auto = initial_cfg.auto_check_updates;
     let cfg_viz = initial_cfg.viz_intensity.min(100);
     let cfg_cf = initial_cfg.crossfade_secs.min(12);
+    let cfg_automix = initial_cfg.automix_enabled;
     let cfg_gapless = initial_cfg.gapless_enabled;
     let cfg_vol = initial_cfg.volume_pct.min(100);
     let cfg_wave = initial_cfg.autoplay_wave;
@@ -162,6 +164,7 @@ fn App() -> Element {
     #[cfg(target_os = "ios")]
     {
         ios_audio_engine::set_crossfade_secs(cfg_cf);
+        ios_audio_engine::set_automix_enabled(cfg_automix);
         ios_audio_engine::set_gapless_enabled(cfg_gapless);
         ios_audio_engine::set_volume_pct(cfg_vol);
         ios_audio_engine::set_playback_rate(cfg_rate);
@@ -213,6 +216,7 @@ fn App() -> Element {
         is_downloading_update: use_signal(|| false),
 
         crossfade_secs: use_signal(move || cfg_cf),
+        automix_enabled: use_signal(move || cfg_automix),
         gapless_enabled: use_signal(move || cfg_gapless),
         volume_pct: use_signal(move || cfg_vol),
         is_muted: use_signal(move || cfg_vol == 0),
@@ -352,6 +356,8 @@ fn App() -> Element {
 window.__spDeck = window.__spDeck || (function() {
     let lastActiveLyricIdx = -1;
     let currentReqId = 0;
+    let mobScrubActive = false;
+    let nativeTickIgnoreUntil = 0;
 
     // Чистый двухдековый HTML5 <audio> движок + Web Audio API 10-band EQ / Speed / A-B Loop / Dynamic Theme
     let activeDeck = 0;
@@ -2166,8 +2172,14 @@ window.__spDeck = window.__spDeck || (function() {
         const mc = document.getElementById('mob-cur');
         const md = document.getElementById('mob-dur');
         const mf = document.getElementById('mob-mini-fill');
-        if (ms && dur > 0) { ms.value = pct; ms.style.setProperty('--pct', pct + '%'); }
-        if (mc) mc.textContent = curStr;
+        if (!mobScrubActive) {
+            if (ms && dur > 0) {
+                const maxVal = Number(ms.max) || 100;
+                ms.value = (pct / 100) * maxVal;
+                ms.style.setProperty('--pct', pct + '%');
+            }
+            if (mc) mc.textContent = curStr;
+        }
         if (md && dur > 0) md.textContent = durStr;
         if (mf) mf.style.width = pct + '%';
 
@@ -4285,10 +4297,46 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             } catch (_) {}
         },
+        setMobScrubbing(active) {
+            mobScrubActive = !!active;
+        },
+        previewMobScrub(pct, sec) {
+            mobScrubActive = true;
+            const safePct = Math.min(100, Math.max(0, Number(pct) || 0));
+            const ms = document.getElementById('mob-scrub');
+            const mc = document.getElementById('mob-cur');
+            const mf = document.getElementById('mob-mini-fill');
+            if (ms) {
+                const maxVal = Number(ms.max) || 1000;
+                ms.value = (safePct / 100) * maxVal;
+                ms.style.setProperty('--pct', safePct + '%');
+            }
+            if (mc && isFinite(Number(sec)) && Number(sec) >= 0) {
+                mc.textContent = fmt(Number(sec));
+            }
+            if (mf) mf.style.width = safePct + '%';
+        },
+        commitMobScrub(targetSec, durSec) {
+            const c = (isFinite(Number(targetSec)) && Number(targetSec) >= 0) ? Number(targetSec) : 0;
+            const d = (isFinite(Number(durSec)) && Number(durSec) > 0) ? Number(durSec) : lastDurSec;
+            mobScrubActive = false;
+            nativeTickIgnoreUntil = Date.now() + 400;
+            lastCurSec = c;
+            if (d > 0) lastDurSec = d;
+            if (d > 0) {
+                updateProgressUi(c, d);
+            }
+            updateSyncedLyrics(c);
+        },
         syncNativeProgress(curSec, durSec, playing, lineIdx) {
             const c = (isFinite(Number(curSec)) && Number(curSec) >= 0) ? Number(curSec) : 0;
             const d = (isFinite(Number(durSec)) && Number(durSec) > 0) ? Number(durSec) : lastDurSec;
             const isPl = !!playing;
+            if (mobScrubActive || Date.now() < nativeTickIgnoreUntil) {
+                if (d > 0) lastDurSec = d;
+                lastPlaying = isPl;
+                return;
+            }
             if (c < 1.0 && lastCurSec > 3.0) {
                 listenAccumSec = 0;
                 listenLastTime = c;

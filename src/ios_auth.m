@@ -354,6 +354,8 @@ void spotirust_ios_media_set_track_playback_ex(
     _Atomic float _deckRate[2];
     _Atomic float _deckLowEqDb[2];
     _Atomic int _primaryDeck;
+    _Atomic uint64_t _seekGen;
+    _Atomic double _seekGuardUntil;
 }
 + (instancetype)shared;
 - (BOOL)hasAnyActiveDeck;
@@ -371,10 +373,11 @@ void spotirust_ios_media_set_track_playback_ex(
 - (int64_t)queuedFramesForDeck:(int)deck;
 - (int64_t)playedFramesForDeck:(int)deck;
 - (int32_t)pendingBuffersForDeck:(int)deck;
+- (uint64_t)beginSeekToSeconds:(double)targetSec;
 - (void)handleInterruptionBegan;
 - (BOOL)handleInterruptionEnded;
 - (void)handleRouteChange:(AVAudioSessionRouteChangeReason)reason;
-- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec promoted:(BOOL)promoted;
+- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec metaFlags:(int)metaFlags;
 @end
 
 @class SpotiRustAVEngine;
@@ -399,6 +402,8 @@ void spotirust_ios_media_set_track_playback_ex(
         atomic_init(&_osInterrupted, NO);
         atomic_init(&_wasPlayingBeforeInterruption, NO);
         atomic_init(&_primaryDeck, 0);
+        atomic_init(&_seekGen, 1);
+        atomic_init(&_seekGuardUntil, 0.0);
         for (int i = 0; i < 2; i++) {
             atomic_init(&_deckActive[i], NO);
             atomic_init(&_deckGen[i], 1);
@@ -869,7 +874,23 @@ void spotirust_ios_media_set_track_playback_ex(
     }
 }
 
-- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec promoted:(BOOL)promoted {
+- (uint64_t)beginSeekToSeconds:(double)targetSec {
+    double safeTarget = (isfinite(targetSec) && targetSec >= 0.0) ? targetSec : 0.0;
+    uint64_t nextSeekGen = atomic_fetch_add_explicit(&_seekGen, 1, memory_order_acq_rel) + 1;
+    atomic_store_explicit(&_seekGuardUntil, CFAbsoluteTimeGetCurrent() + 1.5, memory_order_release);
+    void (^applyOptimistic)(void) = ^{
+        gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safeTarget);
+        spotirust_ios_apply_now_playing_main();
+    };
+    if ([NSThread isMainThread]) {
+        applyOptimistic();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyOptimistic);
+    }
+    return nextSeekGen;
+}
+
+- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec metaFlags:(int)metaFlags {
     if (deck < 0 || deck > 1) return;
     atomic_store_explicit(&_primaryDeck, deck, memory_order_release);
     float rate = atomic_load_explicit(&_deckRate[deck], memory_order_acquire);
@@ -877,9 +898,25 @@ void spotirust_ios_media_set_track_playback_ex(
                          && !atomic_load_explicit(&_osInterrupted, memory_order_acquire)
                          && atomic_load_explicit(&_deckActive[deck], memory_order_acquire));
 
+    if (metaFlags == 1 || metaFlags == 2) {
+        // Новый трек (кроссфейд) или завершение двухшагового seek — снимаем seek-guard
+        atomic_store_explicit(&_seekGuardUntil, 0.0, memory_order_release);
+    } else {
+        // Обычный периодический тик: пока идёт фоновый seek, не откатываем Lock Screen к старому времени!
+        double guardUntil = atomic_load_explicit(&_seekGuardUntil, memory_order_acquire);
+        if (guardUntil > 0.0 && CFAbsoluteTimeGetCurrent() < guardUntil) {
+            return;
+        }
+    }
+
+    uint64_t capturedSeekGen = atomic_load_explicit(&_seekGen, memory_order_acquire);
     NSString *tidCopy = [trackId ?: @"" copy];
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (promoted) {
+        if (metaFlags == 0 && atomic_load_explicit(&self->_seekGen, memory_order_acquire) != capturedSeekGen) {
+            return;
+        }
+        double safeEl = (isfinite(elapsedSec) && elapsedSec >= 0.0) ? elapsedSec : 0.0;
+        if (metaFlags == 1) {
             if (playGen > 0) {
                 gActiveMediaGen = playGen;
                 gIgnoreMediaGen = 0;
@@ -889,13 +926,13 @@ void spotirust_ios_media_set_track_playback_ex(
             }
             if (gNextTrackInfo.count > 0 && [gNextTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
                 [gNowPlayingInfo addEntriesFromDictionary:gNextTrackInfo];
-                gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
                 if (gNextCoverURL.length > 8 && gNextArtworkImage) {
                     gNowPlayingCoverURL = [gNextCoverURL copy];
                     gNowPlayingArtworkImage = gNextArtworkImage;
                 }
                 [gNextTrackInfo removeAllObjects];
             }
+            gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safeEl);
             gTrackConfirmedPlaying = isPlayingNow;
             gLastKnownPlaying = isPlayingNow;
             gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? @(rate) : @(0.0);
@@ -905,14 +942,18 @@ void spotirust_ios_media_set_track_playback_ex(
             spotirust_ios_apply_now_playing_main();
             return;
         }
-        double safeEl = (isfinite(elapsedSec) && elapsedSec >= 0.0) ? elapsedSec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safeEl);
+        BOOL needApply = (metaFlags == 2);
         if (isfinite(durationSec) && durationSec > 0.0) {
             NSNumber *prevDur = gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration];
-            gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(durationSec);
-            if (!prevDur || prevDur.doubleValue <= 0.1) {
-                spotirust_ios_apply_now_playing_main();
+            if (!prevDur || fabs(prevDur.doubleValue - durationSec) > 0.5) {
+                gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(durationSec);
+                needApply = YES;
             }
+        }
+        if (needApply) {
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? @(rate) : @(0.0);
+            spotirust_ios_apply_now_playing_main();
         }
     });
 }
@@ -1462,9 +1503,13 @@ int64_t spotirust_engine_played_frames(int deck) {
     return [[SpotiRustDualDeckEngine shared] playedFramesForDeck:deck];
 }
 
-void spotirust_engine_set_active_deck_meta(int deck, uint64_t play_gen, const char * _Nullable track_id_utf8, double elapsed_sec, double duration_sec, int promoted) {
+uint64_t spotirust_engine_begin_seek(double target_sec) {
+    return [[SpotiRustDualDeckEngine shared] beginSeekToSeconds:target_sec];
+}
+
+void spotirust_engine_set_active_deck_meta(int deck, uint64_t play_gen, const char * _Nullable track_id_utf8, double elapsed_sec, double duration_sec, int meta_flags) {
     NSString *tidStr = track_id_utf8 ? [NSString stringWithUTF8String:track_id_utf8] : @"";
-    [[SpotiRustDualDeckEngine shared] updateActiveDeckMeta:deck gen:play_gen trackId:tidStr elapsed:elapsed_sec duration:duration_sec promoted:(promoted != 0)];
+    [[SpotiRustDualDeckEngine shared] updateActiveDeckMeta:deck gen:play_gen trackId:tidStr elapsed:elapsed_sec duration:duration_sec metaFlags:meta_flags];
 }
 
 static void spotirust_ios_end_bg_resolve_task_main(void) {
@@ -1752,6 +1797,8 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
             if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
                 MPChangePlaybackPositionCommandEvent *posEv = (MPChangePlaybackPositionCommandEvent *)event;
                 double targetPos = posEv.positionTime;
+                // Оптимистично фиксируем позицию на экране блокировки и блокируем устаревшие тики от старого seek_gen
+                [[SpotiRustDualDeckEngine shared] beginSeekToSeconds:targetPos];
                 if (![[SpotiRustDualDeckEngine shared] hasAnyActiveDeck]) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [[SpotiRustAVEngine shared] seekToSeconds:targetPos];

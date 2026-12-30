@@ -126,6 +126,7 @@ pub fn MobileChrome() -> Element {
     let mut show_profile_menu = state.show_profile_menu;
     let mut show_login_modal = state.show_login_modal;
     let mut show_mob_sleep = use_signal(|| false);
+    let mut scrub_time = use_signal(|| Option::<f64>::None);
 
     let cur_page = state.current_page();
     let can_back = state.can_go_back()
@@ -434,27 +435,109 @@ pub fn MobileChrome() -> Element {
                                 }
                             }
 
-                            div { style: "max-width:360px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:6px;",
-                                input {
-                                    id: "mob-scrub",
-                                    class: "sp-range imm-scrub",
-                                    r#type: "range",
-                                    min: "0",
-                                    max: "100",
-                                    value: "0",
-                                    oninput: move |e| {
-                                        let val = e.value();
-                                        let _ = document::eval(&format!(
-                                            "const el=document.getElementById('mob-scrub');if(el)el.style.setProperty('--pct','{val}%');"
-                                        ));
-                                        if let Ok(pct) = val.parse::<f64>() {
-                                            state.seek_pct(pct);
+                            {
+                                let dur_sec_total = (tr.duration_ms as f64) / 1000.0;
+                                let active_scrub = *scrub_time.read();
+                                let is_scrubbing = active_scrub.is_some();
+                                let scrub_label = active_scrub.filter(|&sec| sec >= 0.0).map(|sec| {
+                                    let s = sec.max(0.0).floor() as u64;
+                                    format!("{}:{:02}", s / 60, s % 60)
+                                });
+                                rsx! {
+                                    div {
+                                        style: "max-width:360px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:4px;",
+                                        div {
+                                            id: "mob-scrub-wrap",
+                                            class: if is_scrubbing { "mob-scrub-wrap scrubbing" } else { "mob-scrub-wrap" },
+                                            input {
+                                                id: "mob-scrub",
+                                                class: "sp-range imm-scrub",
+                                                r#type: "range",
+                                                min: "0",
+                                                max: "1000",
+                                                step: "1",
+                                                value: "0",
+                                                onpointerdown: move |_| {
+                                                    if scrub_time.read().is_none() {
+                                                        scrub_time.set(Some(-1.0));
+                                                    }
+                                                    let _ = document::eval("window.__spDeck?.setMobScrubbing?.(true)");
+                                                },
+                                                ontouchstart: move |_| {
+                                                    if scrub_time.read().is_none() {
+                                                        scrub_time.set(Some(-1.0));
+                                                    }
+                                                    let _ = document::eval("window.__spDeck?.setMobScrubbing?.(true)");
+                                                },
+                                                oninput: move |e| {
+                                                    if let Ok(raw) = e.value().parse::<f64>() {
+                                                        let pct = (raw / 10.0).clamp(0.0, 100.0);
+                                                        let eff_dur = if dur_sec_total > 0.0 { dur_sec_total } else { 0.0 };
+                                                        let sec = (pct / 100.0) * eff_dur;
+                                                        scrub_time.set(Some(sec));
+                                                        let _ = document::eval(&format!(
+                                                            "window.__spDeck?.previewMobScrub?.({pct:.3}, {sec:.3});"
+                                                        ));
+                                                    }
+                                                },
+                                                onpointerup: move |_| {
+                                                    let cur_opt = *scrub_time.read();
+                                                    scrub_time.set(None);
+                                                    if let Some(sec) = cur_opt {
+                                                        if sec >= 0.0 {
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spDeck?.commitMobScrub?.({sec:.3}, {dur_sec_total:.2});"
+                                                            ));
+                                                            state.seek_to_sec(sec, None);
+                                                        } else {
+                                                            let _ = document::eval("window.__spDeck?.setMobScrubbing?.(false)");
+                                                        }
+                                                    }
+                                                },
+                                                ontouchend: move |_| {
+                                                    let cur_opt = *scrub_time.read();
+                                                    scrub_time.set(None);
+                                                    if let Some(sec) = cur_opt {
+                                                        if sec >= 0.0 {
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spDeck?.commitMobScrub?.({sec:.3}, {dur_sec_total:.2});"
+                                                            ));
+                                                            state.seek_to_sec(sec, None);
+                                                        } else {
+                                                            let _ = document::eval("window.__spDeck?.setMobScrubbing?.(false)");
+                                                        }
+                                                    }
+                                                },
+                                                onpointercancel: move |_| {
+                                                    scrub_time.set(None);
+                                                    let _ = document::eval("window.__spDeck?.setMobScrubbing?.(false)");
+                                                },
+                                                onchange: move |e| {
+                                                    let cur_opt = *scrub_time.read();
+                                                    scrub_time.set(None);
+                                                    if let Ok(raw) = e.value().parse::<f64>() {
+                                                        let pct = (raw / 10.0).clamp(0.0, 100.0);
+                                                        let sec = (pct / 100.0) * dur_sec_total;
+                                                        // Если pointerup/touchend уже зафиксировал этот seek — не дублируем
+                                                        if cur_opt.is_some() {
+                                                            let _ = document::eval(&format!(
+                                                                "window.__spDeck?.commitMobScrub?.({sec:.3}, {dur_sec_total:.2});"
+                                                            ));
+                                                            state.seek_to_sec(sec, None);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { style: "display:flex;justify-content:space-between;font-size:12px;color:#b3b3b3;font-variant-numeric:tabular-nums;",
+                                            if let Some(lbl) = scrub_label {
+                                                span { id: "mob-cur", style: "color:#fff;font-weight:600;", "{lbl}" }
+                                            } else {
+                                                span { id: "mob-cur", "0:00" }
+                                            }
+                                            span { id: "mob-dur", "{dur_text}" }
                                         }
                                     }
-                                }
-                                div { style: "display:flex;justify-content:space-between;font-size:12px;color:#b3b3b3;",
-                                    span { id: "mob-cur", "0:00" }
-                                    span { id: "mob-dur", "{dur_text}" }
                                 }
                             }
 

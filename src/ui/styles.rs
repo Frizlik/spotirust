@@ -657,10 +657,12 @@ body.dynamic-theme .home-grad,
 .imm-mini-btn:hover { background: rgba(255, 255, 255, 0.18); color: #ffffff; }
 .imm-mini-btn.on { color: var(--accent); background: rgba(29, 185, 84, 0.18); }
 
-.imm-scrub-wrap { display: flex; flex-direction: column; gap: 6px; }
-.imm-scrub { width: 100%; height: 4px; flex: none; }
-.imm-scrub-wrap:hover .sp-range { --slider-fill: #ffffff; }
-.imm-scrub-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
+.imm-scrub-wrap { display: flex; flex-direction: column; gap: 6px; touch-action: none; }
+.imm-scrub { width: 100%; height: 4px; flex: none; touch-action: none; }
+@media (hover: hover) {
+    .imm-scrub-wrap:hover .sp-range { --slider-fill: #ffffff; }
+    .imm-scrub-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
+}
 .imm-time-row { display: flex; justify-content: space-between; font-size: 11px; color: rgba(255, 255, 255, 0.65); font-variant-numeric: tabular-nums; }
 .imm-controls { display: flex; align-items: center; justify-content: center; gap: 28px; }
 .imm-play-btn { width: 44px; height: 44px; border-radius: 9999px; background: #ffffff; color: #000000; border: none; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45); transition: transform 0.14s var(--encore-productive), background-color 0.14s var(--encore-productive); }
@@ -789,14 +791,22 @@ body.dynamic-theme .home-grad,
 .cf-badge.on { color: var(--text-bright-accent); background: rgba(30, 215, 96, 0.14); }
 
 /* Прогресс-бар и слайдер громкости (4px track #4d4d4d, white -> hover #1db954 + 12px white thumb) */
-.sp-range { -webkit-appearance: none; appearance: none; height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--slider-fill, #ffffff) var(--pct, 0%), #4d4d4d var(--pct, 0%)); outline: none; cursor: pointer; transition: background 0.12s ease; }
+.sp-range { -webkit-appearance: none; appearance: none; height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--slider-fill, #ffffff) var(--pct, 0%), #4d4d4d var(--pct, 0%)); outline: none; cursor: pointer; transition: background 0.12s ease; touch-action: none; }
 .sp-range.scrub { flex: 1; }
 .sp-range.vol { width: 93px; }
-.sp-range:hover, .sp-range:active, .pb-scrub-row:hover .sp-range, .pb-vol-wrap:hover .sp-range { --slider-fill: var(--progress-active); }
 .sp-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #ffffff; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5); opacity: 0; transition: opacity 0.12s var(--encore-productive), transform 0.12s var(--encore-productive); }
-.sp-range:hover::-webkit-slider-thumb, .sp-range:active::-webkit-slider-thumb, .pb-scrub-row:hover .sp-range::-webkit-slider-thumb, .pb-vol-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
 .sp-range::-moz-range-thumb { width: 12px; height: 12px; border: none; border-radius: 50%; background: #ffffff; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5); opacity: 0; transition: opacity 0.12s var(--encore-productive); }
-.sp-range:hover::-moz-range-thumb, .sp-range:active::-moz-range-thumb, .pb-scrub-row:hover .sp-range::-moz-range-thumb, .pb-vol-wrap:hover .sp-range::-moz-range-thumb { opacity: 1; }
+@media (hover: hover) {
+    .sp-range:hover, .sp-range:active, .pb-scrub-row:hover .sp-range, .pb-vol-wrap:hover .sp-range { --slider-fill: var(--progress-active); }
+    .sp-range:hover::-webkit-slider-thumb, .sp-range:active::-webkit-slider-thumb, .pb-scrub-row:hover .sp-range::-webkit-slider-thumb, .pb-vol-wrap:hover .sp-range::-webkit-slider-thumb { opacity: 1; }
+    .sp-range:hover::-moz-range-thumb, .sp-range:active::-moz-range-thumb, .pb-scrub-row:hover .sp-range::-moz-range-thumb, .pb-vol-wrap:hover .sp-range::-moz-range-thumb { opacity: 1; }
+}
+/* Мобильный полноэкранный прогресс-бар: touch-action:none и подсветка ТОЛЬКО во время перетаскивания (без залипания :hover на iOS) */
+.mob-scrub-wrap { width: 100%; padding: 10px 0; display: flex; align-items: center; touch-action: none; -webkit-user-select: none; user-select: none; cursor: pointer; }
+.mob-scrub-wrap .sp-range { width: 100%; height: 4px; --slider-fill: #ffffff; }
+.mob-scrub-wrap.scrubbing .sp-range { height: 6px; --slider-fill: var(--progress-active); }
+.mob-scrub-wrap.scrubbing .sp-range::-webkit-slider-thumb { opacity: 1; width: 14px; height: 14px; transform: scale(1.08); }
+.mob-scrub-wrap.scrubbing .sp-range::-moz-range-thumb { opacity: 1; width: 14px; height: 14px; }
 
 /* Кнопки управления плеера (dwp-now-playing-bar.css — 4px green indicator dot) */
 .ctrl-btn, .pb-icon { width: 32px; height: 32px; background: none; border: none; color: var(--text-subdued); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; transition: color 0.15s var(--encore-productive), transform 0.12s var(--encore-productive); position: relative; flex-shrink: 0; }

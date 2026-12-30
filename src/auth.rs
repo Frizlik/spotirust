@@ -80,6 +80,8 @@ pub struct AppConfig {
     #[serde(default = "default_crossfade")]
     pub crossfade_secs: u32,
     #[serde(default = "default_true")]
+    pub automix_enabled: bool,
+    #[serde(default = "default_true")]
     pub gapless_enabled: bool,
     #[serde(default = "default_volume")]
     pub volume_pct: u32,
@@ -163,6 +165,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             viz_intensity: default_viz_intensity(),
             crossfade_secs: default_crossfade(),
+            automix_enabled: true,
             gapless_enabled: true,
             volume_pct: default_volume(),
             autoplay_wave: true,

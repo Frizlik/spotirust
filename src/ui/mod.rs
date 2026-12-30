@@ -239,6 +239,7 @@ pub struct AppState {
 
     // Аудиодвижок и честный Shuffle / Repeat
     pub crossfade_secs: Signal<u32>,
+    pub automix_enabled: Signal<bool>,
     pub gapless_enabled: Signal<bool>,
     pub volume_pct: Signal<u32>,
     pub is_muted: Signal<bool>,
@@ -610,6 +611,7 @@ impl AppState {
         cfg.provider_selected = true;
         cfg.viz_intensity = (*self.viz_intensity.read()).min(100);
         cfg.crossfade_secs = (*self.crossfade_secs.read()).min(12);
+        cfg.automix_enabled = *self.automix_enabled.read();
         cfg.gapless_enabled = *self.gapless_enabled.read();
         cfg.volume_pct = (*self.volume_pct.read()).min(100);
         cfg.autoplay_wave = *self.autoplay_wave.read();
@@ -5401,6 +5403,14 @@ impl AppState {
         #[cfg(target_os = "ios")]
         crate::ios_audio_engine::set_crossfade_secs(clamped);
         let _ = document::eval(&format!("window.__spDeck?.setCrossfade({clamped})"));
+        self.persist_config();
+    }
+
+    pub fn set_automix_enabled(&self, enabled: bool) {
+        let mut am = self.automix_enabled;
+        am.set(enabled);
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::set_automix_enabled(enabled);
         self.persist_config();
     }
 

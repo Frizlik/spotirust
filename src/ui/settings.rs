@@ -213,6 +213,7 @@ pub fn SettingsView() -> Element {
 
     let cf = *state.crossfade_secs.read();
     let cf_pct = (cf * 100) / 12;
+    let automix_on = *state.automix_enabled.read();
     let viz_pct = *state.viz_intensity.read();
     let gapless = *state.gapless_enabled.read();
     let norm_on = *state.audio_normalization_enabled.read();
@@ -284,6 +285,19 @@ pub fn SettingsView() -> Element {
                                 }
                             }
                             span { style: "font-size:12px;color:#b3b3b3;", "12с" }
+                        }
+                    }
+
+                    div { class: "settings-row",
+                        div {
+                            div { class: "settings-label", "AutoMix (сведение в бит)" }
+                            div { class: "settings-desc",
+                                "Анализирует BPM, фазу сильной доли и тихое интро/аутро: подгоняет темп (AVAudioUnitTimePitch, ±10%) и сводит треки ровно в бит с bass-swap."
+                            }
+                        }
+                        button {
+                            class: if automix_on { "toggle-switch on" } else { "toggle-switch" },
+                            onclick: move |_| state.set_automix_enabled(!automix_on),
                         }
                     }
 
