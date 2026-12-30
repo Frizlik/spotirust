@@ -4727,8 +4727,6 @@ impl AppState {
             return;
         };
         media_controls::begin_bg_resolve_task();
-        // Синхронно разблокируем d0 (на случай вызова вне DOM-элемента с data-sp-play-track="1")
-        let _ = document::eval("window.__spDeck?.unlock?.(true)");
         is_loading_track.set(true);
         is_playing.set(false);
         let pool = self.liked_cache.read().clone();

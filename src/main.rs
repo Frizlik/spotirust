@@ -389,6 +389,10 @@ window.__spDeck = window.__spDeck || (function() {
     let startingNewTrack = false;
     let isLoadingTrack = false;
     let playInFlight = false;
+    let playRetryTimer = null;
+    let playRetryCleanup = null;
+    let lastUnlockGestureMs = 0;
+    let unlockInFlight = false;
     let playingEventSeen = false;
     let trackConfirmedPlaying = false;
     let playStartCurSec = 0;
@@ -518,6 +522,17 @@ window.__spDeck = window.__spDeck || (function() {
         if (confirmPollTimer) {
             clearInterval(confirmPollTimer);
             confirmPollTimer = null;
+        }
+    }
+
+    function clearPlayRetry() {
+        if (playRetryTimer) {
+            clearTimeout(playRetryTimer);
+            playRetryTimer = null;
+        }
+        if (playRetryCleanup) {
+            try { playRetryCleanup(); } catch (_) {}
+            playRetryCleanup = null;
         }
     }
 
@@ -1391,11 +1406,19 @@ window.__spDeck = window.__spDeck || (function() {
             return;
         }
         const alreadyUnlocked = IS_IOS ? !!deckUnlocked[activeDeck] : (deckUnlocked[0] && deckUnlocked[1]);
-        // При явном тапе (forceRefresh = true) на паузе/пустой деке на iOS всегда обновляем
-        // user-gesture unlock на d0 синхронно внутри обработчика тапа до async resolve / загрузки «Моей волны»!
-        if (!forceRefresh && alreadyUnlocked) {
+        // КРИТИЧНО: никогда не трогаем d0 повторно на click после touchstart, не перезаписываем
+        // реальный трек на SILENT_WAV и не вмешиваемся во время загрузки/запуска (иначе AbortError)!
+        if (alreadyUnlocked || isLoadingTrack || startingNewTrack || playInFlight || unlockInFlight) {
             return;
         }
+        const nowMs = Date.now();
+        if (nowMs - lastUnlockGestureMs < 400) {
+            return;
+        }
+        if (IS_IOS && activeHasReal && !forceRefresh) {
+            return;
+        }
+        lastUnlockGestureMs = nowMs;
         const indices = IS_IOS ? [activeDeck] : [0, 1];
         indices.forEach((idx) => {
             const el = getAudio(idx);
@@ -1406,17 +1429,15 @@ window.__spDeck = window.__spDeck || (function() {
                 el.setAttribute('webkit-playsinline', 'true');
                 if (IS_IOS) el.removeAttribute('crossorigin');
             } catch (_) {}
-            if (!IS_IOS) return;
-            if (!forceRefresh && deckUnlocked[idx]) return;
+            if (!IS_IOS || deckUnlocked[idx]) return;
             const curSrc = el.getAttribute('src') || '';
+            // Никогда не затираем реальный URL трека тихим WAV
             if (curSrc && !curSrc.startsWith('data:audio/wav')) {
-                if (!el.paused) {
-                    deckUnlocked[idx] = true;
-                    return;
-                }
-                if (!forceRefresh) return;
+                if (!el.paused) deckUnlocked[idx] = true;
+                return;
             }
             try {
+                unlockInFlight = true;
                 ensureIosAudible(el);
                 if (curSrc !== SILENT_WAV) {
                     el.src = SILENT_WAV;
@@ -1424,6 +1445,8 @@ window.__spDeck = window.__spDeck || (function() {
                 const pr = el.play();
                 if (pr && typeof pr.then === 'function') {
                     pr.then(() => {
+                        unlockInFlight = false;
+                        deckUnlocked[idx] = true;
                         try {
                             if (!iosKeepAliveActive && !isLoadingTrack && !switchingTrack && !startingNewTrack && (el.getAttribute('src') || '') === SILENT_WAV) {
                                 suppressPauseNotify = true;
@@ -1435,9 +1458,12 @@ window.__spDeck = window.__spDeck || (function() {
                         } catch (_) {
                             suppressPauseNotify = false;
                         }
-                        deckUnlocked[idx] = true;
-                    }).catch(() => {});
+                    }).catch(() => {
+                        unlockInFlight = false;
+                    });
                 } else {
+                    unlockInFlight = false;
+                    deckUnlocked[idx] = true;
                     try {
                         if (!iosKeepAliveActive && !isLoadingTrack && !switchingTrack && !startingNewTrack && (el.getAttribute('src') || '') === SILENT_WAV) {
                             suppressPauseNotify = true;
@@ -1449,9 +1475,10 @@ window.__spDeck = window.__spDeck || (function() {
                     } catch (_) {
                         suppressPauseNotify = false;
                     }
-                    deckUnlocked[idx] = true;
                 }
-            } catch (_) {}
+            } catch (_) {
+                unlockInFlight = false;
+            }
         });
     }
 
@@ -1470,6 +1497,7 @@ window.__spDeck = window.__spDeck || (function() {
         switchingTrack = false;
         playInFlight = false;
         silentHangRetries = 0;
+        clearPlayRetry();
         clearConfirmPoll();
         clearStallWatchdog();
         stopIosKeepAlive(el);
@@ -1537,6 +1565,7 @@ window.__spDeck = window.__spDeck || (function() {
         lastProgressAtMs = Date.now();
         loadStartedAtMs = Date.now();
         pendingSeekSec = resumePos > 0 ? resumePos : null;
+        clearPlayRetry();
         clearConfirmPoll();
         clearStallWatchdog();
         clearUnexpectedPauseRetries();
@@ -1587,6 +1616,7 @@ window.__spDeck = window.__spDeck || (function() {
             trackConfirmedPlaying = false;
             loadStartedAtMs = Date.now();
             lastProgressAtMs = Date.now();
+            clearPlayRetry();
             clearConfirmPoll();
             clearStallWatchdog();
             clearUnexpectedPauseRetries();
@@ -1608,6 +1638,7 @@ window.__spDeck = window.__spDeck || (function() {
         playInFlight = false;
         playingEventSeen = false;
         trackConfirmedPlaying = false;
+        clearPlayRetry();
         clearConfirmPoll();
         const curPos = (isFinite(el.currentTime) && el.currentTime > 1) ? el.currentTime : 0;
         const pendPos = (pendingSeekSec != null && isFinite(pendingSeekSec) && pendingSeekSec > 1) ? pendingSeekSec : 0;
@@ -1667,13 +1698,18 @@ window.__spDeck = window.__spDeck || (function() {
         }, delayMs);
     }
 
-    function ensurePlay(el, reqId, retryCount) {
+    function ensurePlay(el, reqId, retryCount, stepTag) {
         if (!el) return;
         const expectedReq = reqId != null ? reqId : currentReqId;
         const expectedSwitch = switchEpoch;
         const attempt = retryCount || 0;
+        const tag = String(stepTag || ('try' + attempt));
         if (userPaused || osInterrupted || !shouldBePlaying || expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
-        if (playInFlight && attempt > 0) return;
+        const preSrc = el.getAttribute('src') || '';
+        if (!preSrc || preSrc.startsWith('data:audio/wav')) return;
+        // Никогда не накладываем второй el.play() поверх уже выполняющегося (иначе WebKit отдаст AbortError)!
+        if (playInFlight) return;
+        clearPlayRetry();
         ensureIosAudible(el);
         try {
             playInFlight = true;
@@ -1697,49 +1733,72 @@ window.__spDeck = window.__spDeck || (function() {
                     if (!err) return;
                     const name = String(err.name || 'PlayError');
                     const msg = String(err.message || err);
-                    const src = String(el.currentSrc || el.getAttribute('src') || '');
-                    const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
-                    logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
+                    const rawSrc = String(el.currentSrc || el.getAttribute('src') || '');
+                    const srcKind = !rawSrc
+                        ? 'empty'
+                        : (rawSrc.startsWith('data:audio/wav')
+                            ? 'SILENT_WAV'
+                            : (rawSrc.indexOf('/stream') >= 0 ? '/stream' : rawSrc.slice(0, 32)));
+                    const diagStr = 'step=' + tag + ' rs=' + el.readyState + ' ns=' + el.networkState + ' src=' + srcKind + ' paused=' + el.paused;
+                    logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + ' (' + diagStr + ')');
+                    // Если abort пришёл по SILENT_WAV или уже сменился src на другой трек — тихо игнорируем
+                    if (name === 'AbortError' && (!rawSrc || rawSrc.startsWith('data:audio/wav'))) {
+                        return;
+                    }
                     if (name === 'AbortError' || name === 'NotAllowedError') {
                         const maxAttempts = name === 'AbortError' ? 4 : 2;
                         if (shouldBePlaying && !userPaused && !osInterrupted && attempt < maxAttempts) {
                             let fired = false;
-                            const retryOnce = () => {
+                            const retryOnce = (triggerWhy) => {
                                 if (fired) return;
                                 fired = true;
+                                clearPlayRetry();
                                 if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || !shouldBePlaying || userPaused || osInterrupted || el !== getAudio(activeDeck)) return;
+                                const liveSrc = el.getAttribute('src') || '';
+                                if (!liveSrc || liveSrc.startsWith('data:audio/wav')) return;
                                 if (el.paused && !el.ended && !playInFlight) {
-                                    ensurePlay(el, expectedReq, attempt + 1);
+                                    ensurePlay(el, expectedReq, attempt + 1, name + '_' + triggerWhy);
                                 }
                             };
-                            if (el.readyState >= 3) {
-                                setTimeout(retryOnce, [180, 420, 850, 1400][attempt] || 500);
+                            if (name === 'AbortError' && el.readyState < 2) {
+                                // Ждём реальной готовности буфера (loadeddata / canplay) либо паузы 250мс+
+                                // вместо слепого спама play() подряд!
+                                const onReady = (ev) => retryOnce(ev && ev.type ? ev.type : 'ready');
+                                el.addEventListener('loadeddata', onReady, { once: true });
+                                el.addEventListener('canplay', onReady, { once: true });
+                                playRetryCleanup = () => {
+                                    try { el.removeEventListener('loadeddata', onReady); } catch (_) {}
+                                    try { el.removeEventListener('canplay', onReady); } catch (_) {}
+                                };
+                                playRetryTimer = setTimeout(() => retryOnce('t' + ([250, 500, 900, 1400][attempt] || 600)), [250, 500, 900, 1400][attempt] || 600);
                             } else {
-                                el.addEventListener('canplay', retryOnce, { once: true });
-                                setTimeout(retryOnce, [220, 550, 1000, 1500][attempt] || 600);
+                                const waitMs = name === 'AbortError'
+                                    ? ([200, 350, 650, 1100][attempt] || 400)
+                                    : ([200, 500][attempt] || 350);
+                                playRetryTimer = setTimeout(() => retryOnce('t' + waitMs), waitMs);
                             }
                             return;
                         }
-                        // При реальном исчерпании попыток НЕ сбрасываем тихо в ▶ без сообщения —
-                        // показываем короткий понятный тост!
                         isLoadingTrack = false;
                         startingNewTrack = false;
+                        clearPlayRetry();
                         clearStallWatchdog();
                         if (name === 'NotAllowedError') {
-                            triggerError('iOS заблокировал автозапуск аудио (NotAllowedError). Нажми Play.');
+                            triggerError('Автозапуск заблокирован (NotAllowedError: ' + diagStr + '). Нажми Play.');
                         } else {
-                            triggerError('Не удалось запустить аудио (AbortError). Попробуй ещё раз.');
+                            triggerError('Не удалось запустить аудио (AbortError: ' + diagStr + '). Попробуй ещё раз.');
                         }
                         return;
                     }
                     isLoadingTrack = false;
                     startingNewTrack = false;
+                    clearPlayRetry();
                     clearStallWatchdog();
                     if (name === 'NotSupportedError') {
                         fallbackOrRetryActiveDeck(el, expectedReq, 'NotSupportedError');
                         return;
                     }
-                    triggerError('Audio ' + name + ' (этап: audio.play): ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
+                    triggerError('Audio ' + name + ' (' + diagStr + '): ' + msg);
                 });
             } else {
                 playInFlight = false;
@@ -1750,35 +1809,33 @@ window.__spDeck = window.__spDeck || (function() {
         } catch (err) {
             playInFlight = false;
             isLoadingTrack = false;
+            clearPlayRetry();
             clearStallWatchdog();
             if (err) {
                 triggerError('Audio play() error (этап: audio.play): ' + String(err.message || err));
             }
         }
-        // Страховка автостарта после resolve: если play() не в полёте, метаданные уже пришли,
-        // а d0 остался на паузе при userPaused === false — аккуратно запускаем play().
+        // Одна аккуратная страховка автостарта через 1.2с ТОЛЬКО если play() не в полёте и нет ожидающего ретрая
         if (attempt === 0) {
-            [400, 1300, 2800].forEach((delayMs) => {
-                setTimeout(() => {
-                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || userPaused || osInterrupted || !shouldBePlaying || switchingTrack || playInFlight) return;
-                    if (el !== getAudio(activeDeck)) return;
-                    const src = el.getAttribute('src') || '';
-                    if (!src || src.startsWith('data:audio/wav')) return;
-                    if (!el.paused && !el.ended && (el.readyState >= 2 || el.currentTime > 0.05)) {
-                        markTrackStarted(el, expectedReq);
-                        return;
-                    }
-                    if (el.paused && !el.ended && el.readyState >= 1) {
-                        logDeckLine('[Deck] ensurePlay guard (' + delayMs + 'ms, rs=' + el.readyState + ')');
-                        ensurePlay(el, expectedReq, 1);
-                    }
-                }, delayMs);
-            });
+            setTimeout(() => {
+                if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || userPaused || osInterrupted || !shouldBePlaying || switchingTrack || playInFlight || playRetryTimer || playRetryCleanup) return;
+                if (el !== getAudio(activeDeck)) return;
+                const src = el.getAttribute('src') || '';
+                if (!src || src.startsWith('data:audio/wav')) return;
+                if (!el.paused && !el.ended && (el.readyState >= 2 || el.currentTime > 0.05)) {
+                    markTrackStarted(el, expectedReq);
+                    return;
+                }
+                if (el.paused && !el.ended && el.readyState >= 2) {
+                    logDeckLine('[Deck] ensurePlay guard (1200ms, rs=' + el.readyState + ')');
+                    ensurePlay(el, expectedReq, 1, 'guard1200');
+                }
+            }, 1200);
         }
     }
 
-    function safePlay(el, reqId, retryCount) {
-        ensurePlay(el, reqId, retryCount);
+    function safePlay(el, reqId, retryCount, stepTag) {
+        ensurePlay(el, reqId, retryCount, stepTag);
     }
 
     function resumeAnalyser() {
@@ -2296,6 +2353,7 @@ window.__spDeck = window.__spDeck || (function() {
             unexpectedPauseRetryCount = 0;
             fgReloadGen = -1;
             pendingSeekSec = null;
+            clearPlayRetry();
             clearConfirmPoll();
             clearFgVerifyTimer();
             clearStallWatchdog();
@@ -2595,8 +2653,9 @@ window.__spDeck = window.__spDeck || (function() {
         document.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
         document.addEventListener('click', onFirstGesture, { capture: true, passive: true });
 
-        // Синхронный unlockDecks(true) + prepareSwitch() прямо внутри реального DOM-тапа/клика
-        // по треку, Next/Prev или «Моей волне» (фаза capture, ДО IPC в Rust и ДО async-резолвера)!
+        // Синхронный unlockDecks(false) на первом жесте (touchstart или click, с debounce 400ms,
+        // без повторного вызова на click после touchstart и без перезаписи активного трека!) +
+        // prepareSwitch() строго на click (фаза capture, ДО IPC в Rust и ДО async-резолвера).
         const handlePlayGesture = (e, isClick) => {
             const t = e.target;
             if (!t || !t.closest) return;
@@ -2604,7 +2663,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (!playHost) return;
             const nestedCtrl = t.closest('button, a, input, .artist-link, .track-album, .dl-btn, .row-action-btn, .icon-btn');
             if (nestedCtrl && nestedCtrl !== playHost && playHost.contains(nestedCtrl)) return;
-            unlockDecks(true);
+            unlockDecks(false);
             if (isClick) {
                 window.__spDeck?.prepareSwitch?.();
             }
@@ -2686,9 +2745,9 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!el.paused && trackConfirmedPlaying) {
                     syncMediaSessionPosition(true);
                     pushNativeMediaSync(true);
-                } else if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && !el.ended) {
+                } else if (!playInFlight && !playRetryTimer && !playRetryCleanup && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && !el.ended && el.readyState >= 2) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
-                        ensurePlay(el, currentReqId, 0);
+                        ensurePlay(el, currentReqId, 0, 'loadedmetadata');
                     }
                 }
             });
@@ -2698,10 +2757,10 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!src || src.startsWith('data:audio/wav')) return;
                 if (!isFinite(el.duration) || el.duration <= 0) return;
                 updateProgressUi(el.currentTime || 0, el.duration);
-                if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
+                if (!playInFlight && !playRetryTimer && !playRetryCleanup && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended && el.readyState >= 2) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         logDeckLine('[Deck] durationchange while paused (userPaused=false), forcing play()');
-                        ensurePlay(el, currentReqId, 0);
+                        ensurePlay(el, currentReqId, 0, 'durationchange');
                     }
                 }
             });
@@ -2712,9 +2771,9 @@ window.__spDeck = window.__spDeck || (function() {
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
-                if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
+                if (!playInFlight && !playRetryTimer && !playRetryCleanup && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
-                        ensurePlay(el, currentReqId, 0);
+                        ensurePlay(el, currentReqId, 0, 'loadeddata');
                     }
                 }
             });
@@ -2728,9 +2787,9 @@ window.__spDeck = window.__spDeck || (function() {
                             clearStallWatchdog();
                         }
                         markTrackStarted(el, currentReqId);
-                    } else if (!playInFlight && el.paused && !el.ended) {
+                    } else if (!playInFlight && !playRetryTimer && !playRetryCleanup && el.paused && !el.ended) {
                         logDeckLine('[Deck] canplay while paused (userPaused=false), forcing play()');
-                        ensurePlay(el, currentReqId, 0);
+                        ensurePlay(el, currentReqId, 0, 'canplay');
                     }
                 }
             });
@@ -3133,8 +3192,10 @@ window.__spDeck = window.__spDeck || (function() {
             switchingTrack = true;
             isLoadingTrack = true;
             startingNewTrack = false;
+            playInFlight = false;
             trackConfirmedPlaying = false;
             playingEventSeen = false;
+            clearPlayRetry();
             clearConfirmPoll();
             switchEpoch++;
             resumeAnalyser();
@@ -3209,6 +3270,7 @@ window.__spDeck = window.__spDeck || (function() {
             lastProgressAtMs = 0;
             loadStartedAtMs = 0;
             silentHangRetries = 0;
+            clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
             clearFgVerifyTimer();
@@ -3476,6 +3538,7 @@ window.__spDeck = window.__spDeck || (function() {
             stallPausedKickDone = false;
             unexpectedPauseRetryCount = 0;
             fgReloadGen = -1;
+            clearPlayRetry();
             clearConfirmPoll();
             clearFgVerifyTimer();
             clearStallWatchdog();
@@ -3503,15 +3566,11 @@ window.__spDeck = window.__spDeck || (function() {
             setDeckGain(activeDeck, masterVol / 100, true);
             ensureIosAudible(cur);
             pendingSeekSec = seekAfter > 0 ? seekAfter : null;
-            const prevSrcBeforeAssign = cur.getAttribute('src') || '';
             const nextPlayUrl = rewriteLocalProxyUrl(sourced.streamUrl, localProxyPort);
             cur.src = nextPlayUrl;
-            // На iOS повторный вызов cur.load() при смене src на новый URL избыточен (сеттер src уже
-            // запускает загрузку) и сбивает user-gesture unlock / порождает AbortError. Вызываем load()
-            // только при перезагрузке того же URL или на non-iOS!
-            if (!IS_IOS || prevSrcBeforeAssign === nextPlayUrl) {
-                try { cur.load(); } catch (_) {}
-            }
+            // Вызываем cur.load() синхронно ДО cur.play(): по спецификации HTML5/WebKit без load()
+            // сеттер src ставит ресурс-селект в очередь и через 1мс сбивает вызванный следом play() с AbortError!
+            try { cur.load(); } catch (_) {}
             if (seekAfter > 0) {
                 try { cur.currentTime = seekAfter; } catch (_) {}
             }
@@ -3519,7 +3578,7 @@ window.__spDeck = window.__spDeck || (function() {
             userPaused = false;
             shouldBePlaying = true;
             startProgressWatchdog();
-            ensurePlay(cur, currentReqId, 0);
+            ensurePlay(cur, currentReqId, 0, 'playNow');
         },
         preloadNext(sourced, reqId, trackId) {
             ensureAudioListeners();
@@ -3578,6 +3637,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
             clearFgVerifyTimer();
@@ -3668,6 +3728,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
             clearFgVerifyTimer();
@@ -3749,6 +3810,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
             clearFgVerifyTimer();
