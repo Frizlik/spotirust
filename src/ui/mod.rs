@@ -3361,7 +3361,7 @@ impl AppState {
                                 "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json_wd})"
                             ));
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
                         if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                             let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
                                 is_loading_track.set(false);
@@ -3379,9 +3379,9 @@ impl AppState {
                             ));
                             state.sync_external_presence(0.0);
                             let msg = if diag.is_empty() {
-                                "Таймаут запуска аудио (15с, этап: audio.play).".to_string()
+                                "Таймаут запуска аудио (9с, этап: audio.play).".to_string()
                             } else {
-                                format!("Таймаут запуска аудио (15с, этап: audio.play, {diag}).")
+                                format!("Таймаут запуска аудио (9с, {diag}).")
                             };
                             state.show_toast(msg, true);
                         }
@@ -3510,8 +3510,8 @@ impl AppState {
                     state.preload_upcoming_track();
                     state.schedule_post_play_preload_check(gen);
 
-                    // Гарантированный сторожевой таймер 15с на этап audio.play (покрывает медленный LTE + 3с silent-hang reload)
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    // Жёсткий Rust-предохранитель 9с на этап audio.play (страхует 8с дедлайн JS — бесконечный спиннер невозможен)
+                    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
                             is_loading_track.set(false);
@@ -3529,11 +3529,11 @@ impl AppState {
                         ));
                         state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
-                            "Таймаут запуска аудио (15с, этап: audio.play). Попробуй ещё раз."
+                            "Таймаут запуска аудио (9с, этап: audio.play). Попробуй ещё раз."
                                 .to_string()
                         } else {
                             format!(
-                                "Таймаут запуска аудио (15с, этап: audio.play, {diag}). Попробуй ещё раз."
+                                "Таймаут запуска аудио (9с, {diag}). Попробуй ещё раз."
                             )
                         };
                         state.show_toast(msg, true);
@@ -3697,7 +3697,7 @@ impl AppState {
                         return;
                     }
                     state.preload_upcoming_track();
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
                     if { *play_gen.read() } == cur_gen && { *loading_sig.read() } {
                         let Some(diag) = Self::read_audio_play_timeout_diag(cur_gen).await else {
                             loading_sig.set(false);
@@ -3715,11 +3715,11 @@ impl AppState {
                         ));
                         state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
-                            "Таймаут запуска аудио после смены источника (15с, этап: audio.play)."
+                            "Таймаут запуска аудио после смены источника (9с, этап: audio.play)."
                                 .to_string()
                         } else {
                             format!(
-                                "Таймаут запуска аудио после смены источника (15с, этап: audio.play, {diag})."
+                                "Таймаут запуска аудио после смены источника (9с, {diag})."
                             )
                         };
                         state.show_toast(msg, true);
@@ -4733,8 +4733,13 @@ impl AppState {
         let prov_name = active_prov.display_name();
         eprintln!("[SpotiRust][wave] Настраиваю «Мою волну» из {prov_name}...");
         spawn_forever(async move {
-            match library::generate_my_wave(&pool, &tok).await {
-                Ok(wave) => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                library::generate_my_wave(&pool, &tok),
+            )
+            .await
+            {
+                Ok(Ok(wave)) => {
                     if *provider_gen.read() != pgen {
                         return;
                     }
@@ -4761,7 +4766,7 @@ impl AppState {
                         true,
                     );
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     if *provider_gen.read() != pgen {
                         return;
                     }
@@ -4771,6 +4776,15 @@ impl AppState {
                     is_err.set(true);
                     status.set(e.clone());
                     state.show_toast(e, true);
+                }
+                Err(_) => {
+                    if *provider_gen.read() != pgen {
+                        return;
+                    }
+                    is_loading_track.set(false);
+                    is_playing.set(false);
+                    media_controls::end_bg_resolve_task();
+                    state.show_toast("Таймаут загрузки «Моей волны» (15с). Попробуй ещё раз.", true);
                 }
             }
         });

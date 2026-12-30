@@ -303,6 +303,7 @@ static AVAudioPlayer *gSilentKeepAlivePlayer = nil;
 static NSData *gSilentKeepAliveWavData = nil;
 static BOOL gNativeKeepAliveActive = NO;
 static uint64_t gNativeKeepAliveGen = 0;
+static CFAbsoluteTime gLastTrackStartTime = 0;
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 static void spotirust_ios_apply_now_playing_main(void);
@@ -849,6 +850,7 @@ void spotirust_ios_media_set_track_metadata(
                 gIgnoreMediaGen = 0;
                 gTrackConfirmedPlaying = NO;
                 gLastKnownPlaying = NO;
+                gLastTrackStartTime = CFAbsoluteTimeGetCurrent();
                 // Очищаем устаревшие отложенные события os_pause/pause из очереди до старта нового трека,
                 // чтобы они не прервали cur.play() с AbortError уже после переключения!
                 spotirust_drop_queued_media_events(@[@"os_pause", @"pause"]);
@@ -1239,6 +1241,7 @@ void spotirust_ios_configure_audio(void) {
         if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
             return;
         }
+        gLastTrackStartTime = CFAbsoluteTimeGetCurrent();
         gSkipResolveInFlight = YES;
         spotirust_ios_begin_bg_resolve_task_main();
     } else if ([type isEqualToString:@"endBgTask"]) {
@@ -1326,16 +1329,33 @@ void spotirust_ios_configure_audio(void) {
                                 if (@available(iOS 14.5, *)) {
                                     reasonVal = note.userInfo[AVAudioSessionInterruptionReasonKey];
                                 }
+                                UIApplicationState appState = [UIApplication sharedApplication].applicationState;
                                 NSLog(@"[AudioSession] InterruptionBegan reason=%@ wasSusp=%@ appState=%ld",
                                       reasonVal ? [reasonVal stringValue] : @"none",
                                       wasSusp ? [wasSusp stringValue] : @"none",
-                                      (long)[UIApplication sharedApplication].applicationState);
+                                      (long)appState);
                                 if (wasSusp && wasSusp.boolValue) {
                                     return;
                                 }
                                 if (@available(iOS 14.5, *)) {
                                     if (reasonVal && (reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonAppWasSuspended
                                                       || reasonVal.unsignedIntegerValue == 2 /* BuiltInMicMuted */)) {
+                                        return;
+                                    }
+                                }
+                                // КРИТИЧНО: WKWebView воспроизводит <audio> в отдельном процессе GPUProcess.
+                                // При старте трека в foreground (UIApplicationStateActive) активация аудио в GPUProcess
+                                // может вызвать InterruptionBegan у host AVAudioSession — если в этот момент вызвать
+                                // osInterruptPause(), мы сами убьём d0.play() с AbortError и повесим спиннер!
+                                BOOL startingTrack = ((CFAbsoluteTimeGetCurrent() - gLastTrackStartTime) < 3.0) || !gTrackConfirmedPlaying;
+                                if (appState == UIApplicationStateActive) {
+                                    if (startingTrack) {
+                                        NSLog(@"[AudioSession] ignoring self-interruption during active track start in foreground");
+                                        return;
+                                    }
+                                    AVAudioSession *sess = [AVAudioSession sharedInstance];
+                                    if (!sess.isOtherAudioPlaying && !sess.secondaryAudioShouldBeSilencedHint) {
+                                        NSLog(@"[AudioSession] ignoring transient foreground interruption (otherAudio=0, silenceHint=0)");
                                         return;
                                     }
                                 }

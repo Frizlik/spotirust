@@ -912,6 +912,34 @@ pub async fn register_file_stream(path: PathBuf, content_type: &str) -> Result<S
     Ok(format!("http://127.0.0.1:{port}/stream?key={key}"))
 }
 
+/// Определяет реальный аудио MIME-тип по магическим байтам файла (для кэшированных треков,
+/// сохранённых под `.m4a`, которые фактически могут быть MP3 / AAC / FLAC / OGG / WAV).
+fn detect_audio_mime_from_header(head: &[u8], fallback: &str) -> String {
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        return "audio/mp4".to_string();
+    }
+    if head.len() >= 3 && &head[0..3] == b"ID3" {
+        return "audio/mpeg".to_string();
+    }
+    if head.len() >= 4 && &head[0..4] == b"fLaC" {
+        return "audio/flac".to_string();
+    }
+    if head.len() >= 4 && &head[0..4] == b"OggS" {
+        return "audio/ogg".to_string();
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return "audio/wav".to_string();
+    }
+    if head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 {
+        // ADTS AAC has layer bits (bits 1..2) == 00 (e.g. 0xFF 0xF1 / 0xFF 0xF9); MP3 has layer != 00
+        if (head[1] & 0x06) == 0 {
+            return "audio/aac".to_string();
+        }
+        return "audio/mpeg".to_string();
+    }
+    fallback.to_string()
+}
+
 async fn serve_file_to_socket(
     mut socket: TcpStream,
     path: PathBuf,
@@ -938,6 +966,10 @@ async fn serve_file_to_socket(
             .await;
         return;
     }
+
+    let mut magic = [0u8; 16];
+    let magic_len = file.read(&mut magic).await.unwrap_or(0);
+    let effective_content_type = detect_audio_mime_from_header(&magic[..magic_len], content_type);
 
     let (status_line, start, end, content_range_hdr) = if let Some(ref rh) = range_hdr {
         let trimmed = rh.trim();
@@ -991,18 +1023,22 @@ async fn serve_file_to_socket(
 
     let len = end - start + 1;
     let mut header = format!(
-        "{status_line}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
+        "{status_line}\r\nContent-Type: {effective_content_type}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nContent-Length: {len}\r\n"
     );
     if let Some(cr) = content_range_hdr {
         header.push_str(&cr);
     }
     header.push_str("Connection: close\r\n\r\n");
 
-    if socket.write_all(header.as_bytes()).await.is_err() || head_only {
+    if socket.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    if head_only {
+        let _ = socket.flush().await;
         return;
     }
 
-    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
         return;
     }
 
@@ -1021,6 +1057,7 @@ async fn serve_file_to_socket(
             Err(_) => break,
         }
     }
+    let _ = socket.flush().await;
 }
 
 async fn serve_buffered_to_socket(
@@ -1098,7 +1135,11 @@ async fn serve_buffered_to_socket(
     }
     header.push_str("Connection: close\r\n\r\n");
 
-    if socket.write_all(header.as_bytes()).await.is_err() || head_only {
+    if socket.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    if head_only {
+        let _ = socket.flush().await;
         return;
     }
     let slice = &data[start..=end];
@@ -1107,6 +1148,7 @@ async fn serve_buffered_to_socket(
             break;
         }
     }
+    let _ = socket.flush().await;
 }
 
 async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
@@ -9530,5 +9572,71 @@ mod tests {
         assert_eq!(&b2[..], &payload[..]);
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_local_cached_mp3_with_sniffed_mime_and_206_range() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "spotirust_test_cached_mp3_{}.m4a",
+            std::process::id()
+        ));
+        let mut payload = vec![0xAAu8; 4096];
+        payload[0] = b'I';
+        payload[1] = b'D';
+        payload[2] = b'3';
+        payload[3] = 0x03;
+        std::fs::write(&tmp_path, &payload).expect("write temp mp3-in-m4a");
+
+        let proxy_url = super::register_file_stream(tmp_path.clone(), "audio/mp4")
+            .await
+            .expect("register local file stream");
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
+            .build()
+            .unwrap();
+
+        // 1. iOS probe Range: bytes=0-1 must return 206 with sniffed audio/mpeg & Accept-Ranges: bytes
+        let r1 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 206);
+        assert_eq!(
+            r1.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        assert_eq!(
+            r1.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            r1.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1/4096")
+        );
+        let b1 = r1.bytes().await.unwrap();
+        assert_eq!(&b1[..], b"ID");
+
+        // 2. Full GET without Range must return 200 OK with full 4096 bytes (proving seek(0) worked after magic sniff)
+        let r2 = client.get(&proxy_url).send().await.unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(
+            r2.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        assert_eq!(
+            r2.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("4096")
+        );
+        let b2 = r2.bytes().await.unwrap();
+        assert_eq!(b2.len(), 4096);
+        assert_eq!(&b2[..4], &[b'I', b'D', b'3', 0x03]);
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
