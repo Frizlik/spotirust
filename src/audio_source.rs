@@ -405,21 +405,97 @@ fn fastest_mirror() -> &'static RwLock<Option<String>> {
     MIRROR.get_or_init(|| RwLock::new(None))
 }
 
-fn proxy_server_port() -> &'static Mutex<Option<u16>> {
-    static PORT: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
-    PORT.get_or_init(|| Mutex::new(None))
+fn proxy_server_state() -> &'static Mutex<(Option<u16>, Option<Instant>)> {
+    static PORT: OnceLock<Mutex<(Option<u16>, Option<Instant>)>> = OnceLock::new();
+    PORT.get_or_init(|| Mutex::new((None, None)))
 }
 
-/// Поднимает локальный Range-прокси сервер на `127.0.0.1` (CORS-free потоки для `<audio>`).
-pub async fn ensure_proxy_server_port() -> Result<u16, String> {
-    let mut guard = proxy_server_port().lock().await;
-    if let Some(p) = *guard {
-        return Ok(p);
+/// Заменяет номер порта в локальном URL `http://127.0.0.1:<old>/...` (или `http://localhost:<old>/...`).
+pub fn rewrite_local_proxy_port(url: &str, new_port: u16) -> String {
+    for prefix in ["http://127.0.0.1:", "http://localhost:"] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            if let Some(slash_idx) = rest.find('/') {
+                return format!("{prefix}{new_port}{}", &rest[slash_idx..]);
+            }
+            return format!("{prefix}{new_port}");
+        }
+    }
+    url.to_string()
+}
+
+fn is_local_proxy_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+async fn is_proxy_port_alive(port: u16) -> bool {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(("127.0.0.1", port)))
+            .await
+    else {
+        return false;
+    };
+    let req = b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if tokio::time::timeout(Duration::from_millis(250), stream.write_all(req))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 24];
+    match tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n >= 12 => buf[..n].starts_with(b"HTTP/1.1 200"),
+        _ => false,
+    }
+}
+
+async fn rewrite_memory_cache_proxy_port(new_port: u16) {
+    let mut cache = memory_cache().write().await;
+    for (sourced, _) in cache.values_mut() {
+        if is_local_proxy_url(&sourced.stream_url) {
+            sourced.stream_url = rewrite_local_proxy_port(&sourced.stream_url, new_port);
+        }
+        for fb in &mut sourced.fallback_urls {
+            if is_local_proxy_url(fb) {
+                *fb = rewrite_local_proxy_port(fb, new_port);
+            }
+        }
+    }
+}
+
+async fn ensure_proxy_server_port_inner(force_probe: bool) -> Result<u16, String> {
+    let mut guard = proxy_server_state().lock().await;
+    let old_port = guard.0;
+    if let Some(p) = old_port {
+        let recently_ok = !force_probe
+            && guard
+                .1
+                .map(|ts| ts.elapsed() < Duration::from_millis(1500))
+                .unwrap_or(false);
+        if recently_ok {
+            return Ok(p);
+        }
+        if is_proxy_port_alive(p).await {
+            guard.1 = Some(Instant::now());
+            return Ok(p);
+        }
+        eprintln!("[PROXY] local TCP listener on 127.0.0.1:{p} is unresponsive, restarting...");
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("Не удалось поднять локальный аудио-прокси: {e}"))?;
+    // При перезапуске сначала пробуем вернуть тот же порт, иначе берём свободный порт от ОС.
+    let listener = if let Some(prev) = old_port {
+        match TcpListener::bind(("127.0.0.1", prev)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("Не удалось поднять локальный аудио-прокси: {e}"))?,
+        }
+    } else {
+        TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Не удалось поднять локальный аудио-прокси: {e}"))?
+    };
     let port = listener
         .local_addr()
         .map_err(|e| e.to_string())?
@@ -436,13 +512,21 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
                 .expect("test proxy runtime");
             rt.block_on(async move {
                 let listener = TcpListener::from_std(std_listener).expect("test proxy listener");
+                let mut err_streak = 0u32;
                 loop {
                     match listener.accept().await {
                         Ok((socket, _)) => {
+                            err_streak = 0;
                             let _ = socket.set_nodelay(true);
                             tokio::spawn(handle_proxy_http(socket, port));
                         }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                        Err(_) => {
+                            err_streak += 1;
+                            if err_streak >= 8 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
             });
@@ -451,20 +535,68 @@ pub async fn ensure_proxy_server_port() -> Result<u16, String> {
     #[cfg(not(test))]
     {
         tokio::spawn(async move {
+            let mut err_streak = 0u32;
             loop {
                 match listener.accept().await {
                     Ok((socket, _)) => {
+                        err_streak = 0;
                         let _ = socket.set_nodelay(true);
                         tokio::spawn(handle_proxy_http(socket, port));
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(e) => {
+                        err_streak += 1;
+                        if err_streak >= 5 {
+                            eprintln!("[PROXY] accept loop dead on 127.0.0.1:{port} ({e}), clearing port");
+                            let mut st = proxy_server_state().lock().await;
+                            if st.0 == Some(port) {
+                                *st = (None, None);
+                            }
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
         });
     }
 
-    *guard = Some(port);
+    *guard = (Some(port), Some(Instant::now()));
+    drop(guard);
+
+    if old_port.is_some() && old_port != Some(port) {
+        eprintln!("[PROXY] restarted local HTTP proxy on new port 127.0.0.1:{port}");
+        rewrite_memory_cache_proxy_port(port).await;
+    }
     Ok(port)
+}
+
+/// Поднимает/проверяет локальный Range-прокси сервер на `127.0.0.1` (CORS-free потоки для `<audio>`).
+pub async fn ensure_proxy_server_port() -> Result<u16, String> {
+    ensure_proxy_server_port_inner(false).await
+}
+
+/// Принудительная проверка живости локального TCP listener (`didBecomeActive`, перед скачиванием/стартом)
+/// с автоматическим переподнятием сервера при закрытии сокета iOS в фоне.
+pub async fn ensure_proxy_server_alive() -> Result<u16, String> {
+    ensure_proxy_server_port_inner(true).await
+}
+
+async fn refresh_sourced_proxy_urls(mut sourced: SourcedTrack) -> SourcedTrack {
+    let needs_proxy = is_local_proxy_url(&sourced.stream_url)
+        || sourced.fallback_urls.iter().any(|u| is_local_proxy_url(u));
+    if needs_proxy {
+        if let Ok(port) = ensure_proxy_server_port().await {
+            if is_local_proxy_url(&sourced.stream_url) {
+                sourced.stream_url = rewrite_local_proxy_port(&sourced.stream_url, port);
+            }
+            for fb in &mut sourced.fallback_urls {
+                if is_local_proxy_url(fb) {
+                    *fb = rewrite_local_proxy_port(fb, port);
+                }
+            }
+        }
+    }
+    sourced
 }
 
 pub(crate) fn is_clean_direct_https_url(url: &str) -> bool {
@@ -982,6 +1114,12 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
     if method.eq_ignore_ascii_case("OPTIONS") {
         let _ = socket
             .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Origin, Content-Type, Accept\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    if path == "/ping" {
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
             .await;
         return;
     }
@@ -4984,6 +5122,16 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
+fn extract_proxy_key_from_url(stream_url: &str) -> Option<String> {
+    let (_, query) = stream_url.split_once('?')?;
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("key="))
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map(|s| s.into_owned())
+        .filter(|s| !s.is_empty())
+}
+
 async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<PathBuf, String> {
     let dir = audio_cache_dir();
     tokio::fs::create_dir_all(&dir)
@@ -4992,9 +5140,70 @@ async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<P
     let target = dir.join(format!("{safe_id}.m4a"));
     let tmp = dir.join(format!("{safe_id}.m4a.tmp"));
 
-    let client = if stream_url.starts_with("http://127.0.0.1:")
-        || stream_url.starts_with("http://localhost:")
-    {
+    // Если URL указывает на наш локальный прокси 127.0.0.1 — извлекаем исходную цель из proxy_stream_map()
+    // и качаем/копируем НАПРЯМУЮ в Rust без HTTP-запроса на собственный локальный сокет!
+    let mut effective_url = stream_url.to_string();
+    let mut custom_ua: Option<String> = None;
+    let mut custom_referer: Option<String> = None;
+    let mut use_local_client = false;
+
+    if is_local_proxy_url(stream_url) {
+        let target_opt = if let Some(key) = extract_proxy_key_from_url(stream_url) {
+            proxy_stream_map().read().await.get(&key).cloned()
+        } else {
+            None
+        };
+        match target_opt {
+            Some(ProxyStreamTarget::Buffered { data, .. }) => {
+                if data.len() as u64 <= MIN_CACHED_AUDIO_BYTES {
+                    return Err(format!(
+                        "Слишком маленький аудиофайл ({} байт), кэширование отменено",
+                        data.len()
+                    ));
+                }
+                tokio::fs::write(&tmp, data.as_ref())
+                    .await
+                    .map_err(|e| format!("Ошибка записи в кэш: {e}"))?;
+                if target.exists() {
+                    let _ = tokio::fs::remove_file(&target).await;
+                }
+                tokio::fs::rename(&tmp, &target)
+                    .await
+                    .map_err(|e| format!("Не удалось переместить файл кэша: {e}"))?;
+                return Ok(target);
+            }
+            Some(ProxyStreamTarget::LocalFile { path, .. }) => {
+                tokio::fs::copy(&path, &tmp)
+                    .await
+                    .map_err(|e| format!("Ошибка копирования локального файла в кэш: {e}"))?;
+                if target.exists() {
+                    let _ = tokio::fs::remove_file(&target).await;
+                }
+                tokio::fs::rename(&tmp, &target)
+                    .await
+                    .map_err(|e| format!("Не удалось переместить файл кэша: {e}"))?;
+                return Ok(target);
+            }
+            Some(ProxyStreamTarget::Upstream {
+                url, ua, referer, ..
+            }) => {
+                effective_url = url;
+                custom_ua = Some(ua);
+                custom_referer = referer;
+                use_local_client = false;
+            }
+            _ => {
+                // Локальный прокси всё же нужен (например HlsManifest) — проверяем/переподнимаем listener
+                // и используем local_proxy_client() с .no_proxy().
+                if let Ok(port) = ensure_proxy_server_alive().await {
+                    effective_url = rewrite_local_proxy_port(stream_url, port);
+                }
+                use_local_client = true;
+            }
+        }
+    }
+
+    let client = if use_local_client {
         local_proxy_client()
     } else {
         stream_client()
@@ -5005,16 +5214,20 @@ async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<P
             .await
             .map_err(|e| format!("Не удалось создать временный файл кэша: {e}"))?;
 
-        let mut resp = tokio::time::timeout(
-            Duration::from_secs(15),
-            client
-                .get(stream_url)
-                .header(ACCEPT_ENCODING, "identity")
-                .send(),
-        )
-        .await
-        .map_err(|_| "Таймаут загрузки аудиопотока".to_string())?
-        .map_err(|e| format!("Ошибка загрузки аудиопотока: {e}"))?;
+        let mut req_builder = client
+            .get(&effective_url)
+            .header(ACCEPT_ENCODING, "identity");
+        if let Some(ref ua) = custom_ua {
+            req_builder = req_builder.header(USER_AGENT, ua);
+        } else if !use_local_client {
+            req_builder = req_builder.header(USER_AGENT, WEB_UA);
+        }
+        req_builder = apply_optional_referer(req_builder, custom_referer.as_deref());
+
+        let mut resp = tokio::time::timeout(Duration::from_secs(15), req_builder.send())
+            .await
+            .map_err(|_| "Таймаут загрузки аудиопотока".to_string())?
+            .map_err(|e| format!("Ошибка загрузки аудиопотока: {e}"))?;
 
         let status = resp.status().as_u16();
         if status != 200 && status != 206 {
@@ -5049,13 +5262,19 @@ async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<P
                         .map_err(|e| format!("Ошибка записи в кэш: {e}"))?;
                 }
                 Ok(Ok(None)) => break,
-                Ok(Err(e)) => return Err(format!("Ошибка чтения аудиопотока: {e}")),
+                Ok(Err(e)) => {
+                    // При обрыве апстрима на середине (LTE / googlevideo) пробуем докачать через Range ниже
+                    if expected_total.map(|t| written > 0 && written < t).unwrap_or(false) {
+                        break;
+                    }
+                    return Err(format!("Ошибка чтения аудиопотока: {e}"));
+                }
                 Err(_) => return Err("Таймаут чтения чанка аудиопотока".to_string()),
             }
         }
 
-        if status == 206 {
-            if let Some(total) = expected_total {
+        if let Some(total) = expected_total {
+            if written < total {
                 let mut iterations = 0usize;
                 while written < total {
                     iterations += 1;
@@ -5064,17 +5283,21 @@ async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<P
                     }
                     let range_end = written.saturating_add(499_999).min(total - 1);
                     let range_val = format!("bytes={written}-{range_end}");
-                    let mut r2 = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        client
-                            .get(stream_url)
-                            .header(ACCEPT_ENCODING, "identity")
-                            .header(RANGE, &range_val)
-                            .send(),
-                    )
-                    .await
-                    .map_err(|_| "Таймаут Range-запроса при кэшировании".to_string())?
-                    .map_err(|e| format!("Ошибка Range-запроса при кэшировании: {e}"))?;
+                    let mut r2_builder = client
+                        .get(&effective_url)
+                        .header(ACCEPT_ENCODING, "identity")
+                        .header(RANGE, &range_val);
+                    if let Some(ref ua) = custom_ua {
+                        r2_builder = r2_builder.header(USER_AGENT, ua);
+                    } else if !use_local_client {
+                        r2_builder = r2_builder.header(USER_AGENT, WEB_UA);
+                    }
+                    r2_builder = apply_optional_referer(r2_builder, custom_referer.as_deref());
+
+                    let mut r2 = tokio::time::timeout(Duration::from_secs(15), r2_builder.send())
+                        .await
+                        .map_err(|_| "Таймаут Range-запроса при кэшировании".to_string())?
+                        .map_err(|e| format!("Ошибка Range-запроса при кэшировании: {e}"))?;
 
                     let sc2 = r2.status().as_u16();
                     if sc2 != 206 {
@@ -5102,12 +5325,6 @@ async fn download_url_to_cache_file(safe_id: &str, stream_url: &str) -> Result<P
                         return Err("Пустой Range-ответ при докачке кэша".to_string());
                     }
                 }
-            }
-        } else if let Some(exp) = expected_total {
-            if exp > 0 && written < exp {
-                return Err(format!(
-                    "Неполная загрузка аудио: получено {written} из {exp} байт"
-                ));
             }
         }
 
@@ -5995,9 +6212,9 @@ pub async fn resolve_audio_url(
     title: &str,
     duration_ms: u64,
 ) -> Result<SourcedTrack, String> {
-    resolve_audio_url_inner(track_id, artist, title, duration_ms)
-        .await
-        .map(|s| attach_track_id_to_sourced(s, track_id))
+    let sourced = resolve_audio_url_inner(track_id, artist, title, duration_ms).await?;
+    let sourced = refresh_sourced_proxy_urls(sourced).await;
+    Ok(attach_track_id_to_sourced(sourced, track_id))
 }
 
 async fn resolve_audio_url_inner(
@@ -6625,7 +6842,7 @@ pub async fn resolve_audio_url_retry(
     exclude_providers: &[String],
     exclude_matched_ids: &[String],
 ) -> Result<SourcedTrack, String> {
-    resolve_audio_url_retry_inner(
+    let sourced = resolve_audio_url_retry_inner(
         track_id,
         artist,
         title,
@@ -6633,8 +6850,9 @@ pub async fn resolve_audio_url_retry(
         exclude_providers,
         exclude_matched_ids,
     )
-    .await
-    .map(|s| attach_track_id_to_sourced(s, track_id))
+    .await?;
+    let sourced = refresh_sourced_proxy_urls(sourced).await;
+    Ok(attach_track_id_to_sourced(sourced, track_id))
 }
 
 async fn resolve_audio_url_retry_inner(

@@ -10,6 +10,8 @@ pub enum MediaKeyEvent {
     OsInterruptPause,
     #[allow(dead_code)]
     OsInterruptResume,
+    #[allow(dead_code)]
+    AppDidBecomeActive,
     Toggle,
     Next,
     Previous,
@@ -524,6 +526,7 @@ mod imp {
                 "pause" => Some(MediaKeyEvent::Pause),
                 "os_pause" => Some(MediaKeyEvent::OsInterruptPause),
                 "os_resume" => Some(MediaKeyEvent::OsInterruptResume),
+                "app_active" => Some(MediaKeyEvent::AppDidBecomeActive),
                 "toggle" => Some(MediaKeyEvent::Toggle),
                 "next" => Some(MediaKeyEvent::Next),
                 "prev" => Some(MediaKeyEvent::Previous),
