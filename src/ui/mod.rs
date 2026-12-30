@@ -1704,7 +1704,7 @@ impl AppState {
         let rev = (*self.reverb_pct.read()).min(100);
         let a8d = if *self.audio_8d_enabled.read() { "true" } else { "false" };
         #[cfg(target_os = "ios")]
-        media_controls::av_set_rate(rate as f64);
+        crate::ios_audio_engine::set_playback_rate(rate);
         let _ = document::eval(&format!(
             "window.__spDeck?.setNormalization({norm_on}); window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
         ));
@@ -2508,7 +2508,7 @@ impl AppState {
 
         // Останавливаем воспроизведение и полностью сбрасываем плеер + Discord RPC / SMTC
         #[cfg(target_os = "ios")]
-        media_controls::av_stop();
+        crate::ios_audio_engine::stop();
         let _ = document::eval("window.__spDeck?.stopAndReset()");
         discord_rpc::clear();
         media_controls::set_stopped();
@@ -3093,7 +3093,7 @@ impl AppState {
     pub fn pause_audio(&self) {
         #[cfg(target_os = "ios")]
         {
-            media_controls::av_pause();
+            crate::ios_audio_engine::pause();
             let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
         }
         #[cfg(not(target_os = "ios"))]
@@ -3106,7 +3106,7 @@ impl AppState {
         #[cfg(target_os = "ios")]
         {
             let _ = (gen, tid_json);
-            media_controls::av_stop();
+            crate::ios_audio_engine::stop();
             let _ = document::eval("window.__spDeck?.syncNativeProgress?.(0, 0, false)");
         }
         #[cfg(not(target_os = "ios"))]
@@ -3128,11 +3128,14 @@ impl AppState {
         #[cfg(target_os = "ios")]
         {
             let _ = (resolve_ms, tid_json);
-            media_controls::av_play(&sourced.stream_url, gen, track_id);
-            if resume_sec > 3.0 {
-                media_controls::av_seek(resume_sec);
-            }
             let dur = sourced.duration_sec as f64;
+            crate::ios_audio_engine::play_track(
+                sourced.stream_url.clone(),
+                gen,
+                track_id.to_string(),
+                dur,
+                resume_sec,
+            );
             let _ = document::eval(&format!(
                 "window.__spDeck?.syncNativeProgress?.({resume_sec:.2}, {dur:.2}, false)"
             ));
@@ -3155,7 +3158,7 @@ impl AppState {
     pub fn clear_audio_preload(&self) {
         #[cfg(target_os = "ios")]
         {
-            media_controls::av_clear_preload();
+            crate::ios_audio_engine::clear_preload();
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -3172,7 +3175,11 @@ impl AppState {
         #[cfg(target_os = "ios")]
         {
             let _ = gen;
-            media_controls::av_preload_next(&sourced.stream_url, track_id);
+            crate::ios_audio_engine::preload_next(
+                sourced.stream_url.clone(),
+                track_id.to_string(),
+                sourced.duration_sec as f64,
+            );
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -3198,7 +3205,7 @@ impl AppState {
                 .unwrap_or(0.0);
             if dur > 0.0 {
                 let target = (pct.clamp(0.0, 100.0) / 100.0) * dur;
-                media_controls::av_seek(target);
+                crate::ios_audio_engine::seek(target);
                 let playing = if *self.is_playing.read() { "true" } else { "false" };
                 let _ = document::eval(&format!(
                     "window.__spDeck?.syncNativeProgress?.({target:.3}, {dur:.2}, {playing})"
@@ -3215,7 +3222,7 @@ impl AppState {
         #[cfg(target_os = "ios")]
         {
             let target = sec.max(0.0);
-            media_controls::av_seek(target);
+            crate::ios_audio_engine::seek(target);
             let dur = self
                 .current_track
                 .read()
@@ -3393,6 +3400,9 @@ impl AppState {
         let mut l = self.is_loading_track;
         p.set(false);
         l.set(false);
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::stop();
+        #[cfg(not(target_os = "ios"))]
         media_controls::av_stop();
         media_controls::end_bg_resolve_task();
         self.sync_external_presence(0.0);
@@ -3550,11 +3560,10 @@ impl AppState {
 
         #[cfg(target_os = "ios")]
         {
-            // На iOS воспроизведением управляет нативный AVQueuePlayer:
-            // сразу останавливаем предыдущий item (0 мс) и резолвим/стартуем новый трек через FFI
-            // (если трек уже был предзагружен в memory_cache/диск, resolve вернёт его за <1 мс!).
+            // На iOS воспроизведением управляет двухдековый AVAudioEngine (+ AVQueuePlayer фолбэк):
+            // сразу останавливаем предыдущее воспроизведение (0 мс) и резолвим/стартуем новый трек.
             let _ = (&preloaded_id_match, &preloaded_badge_snap, &resolve_slot);
-            media_controls::av_stop();
+            crate::ios_audio_engine::stop();
             let dur = (track.duration_ms as f64) / 1000.0;
             let _ = document::eval(&format!(
                 "window.__spDeck?.syncNativeProgress?.(0, {dur:.2}, false)"
@@ -5262,10 +5271,12 @@ impl AppState {
             let mut playing = self.is_playing;
             if *playing.read() {
                 playing.set(false);
-                media_controls::av_pause();
+                crate::ios_audio_engine::pause();
                 let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
             } else if self.current_track.read().is_some() {
-                media_controls::av_resume();
+                playing.set(true);
+                crate::ios_audio_engine::resume();
+                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(true)");
             } else {
                 self.retry_or_play_current_track();
             }
@@ -5387,6 +5398,8 @@ impl AppState {
         let mut cf = self.crossfade_secs;
         let clamped = sec.min(12);
         cf.set(clamped);
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::set_crossfade_secs(clamped);
         let _ = document::eval(&format!("window.__spDeck?.setCrossfade({clamped})"));
         self.persist_config();
     }
@@ -5394,6 +5407,8 @@ impl AppState {
     pub fn set_gapless(&self, enabled: bool) {
         let mut gl = self.gapless_enabled;
         gl.set(enabled);
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::set_gapless_enabled(enabled);
         let js_val = if enabled { "true" } else { "false" };
         let _ = document::eval(&format!("window.__spDeck?.setGapless({js_val})"));
         self.persist_config();
@@ -5405,6 +5420,8 @@ impl AppState {
         let clamped = pct.min(100);
         v_sig.set(clamped);
         m_sig.set(clamped == 0);
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::set_volume_pct(clamped);
         let _ = document::eval(&format!("window.__spDeck?.setVolume({clamped})"));
         self.persist_config();
     }
@@ -5414,6 +5431,8 @@ impl AppState {
         let next = !*m_sig.read();
         m_sig.set(next);
         let v: u32 = if next { 0 } else { *self.volume_pct.read() };
+        #[cfg(target_os = "ios")]
+        crate::ios_audio_engine::set_volume_pct(v);
         let _ = document::eval(&format!("window.__spDeck?.setVolume({v})"));
     }
 

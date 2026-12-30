@@ -851,6 +851,53 @@ pub async fn warm_proxy_head(stream_url: &str) -> bool {
     }
 }
 
+/// Прямой источник потока для нативного декодера iOS (`symphonia`):
+/// избегает лишнего HTTP-запроса на `127.0.0.1` для локальных файлов и RAM-буферов,
+/// а HLS-манифесты сразу направляет в фолбэк `AVQueuePlayer`.
+#[derive(Clone, Debug)]
+pub enum ResolvedStreamSource {
+    LocalFile(PathBuf),
+    Buffered(Arc<Vec<u8>>),
+    Hls,
+    Http(String),
+}
+
+/// Определяет реальный источник для `stream_url` / `track_id` (локальный кэш -> RAM-буфер -> HLS -> HTTP).
+pub async fn lookup_stream_source(stream_url: &str, track_id: &str) -> ResolvedStreamSource {
+    let trimmed = stream_url.trim();
+    if trimmed.contains(".m3u8") || trimmed.contains("/stream.m3u8") {
+        return ResolvedStreamSource::Hls;
+    }
+    if let Some(key) = trimmed
+        .split("key=")
+        .nth(1)
+        .map(|s| s.split('&').next().unwrap_or(s))
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(target) = proxy_stream_map().read().await.get(key).cloned() {
+            match target {
+                ProxyStreamTarget::LocalFile { path, .. } if path.exists() => {
+                    return ResolvedStreamSource::LocalFile(path);
+                }
+                ProxyStreamTarget::Buffered { data, .. } if !data.is_empty() => {
+                    return ResolvedStreamSource::Buffered(data);
+                }
+                ProxyStreamTarget::HlsManifest { .. } => {
+                    return ResolvedStreamSource::Hls;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !track_id.is_empty() && is_track_cached(track_id) {
+        let p = cached_audio_path(track_id);
+        if p.exists() {
+            return ResolvedStreamSource::LocalFile(p);
+        }
+    }
+    ResolvedStreamSource::Http(trimmed.to_string())
+}
+
 pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
     if data.is_empty() {
         return None;

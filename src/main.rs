@@ -8,6 +8,7 @@ mod cookies;
 mod desktop_tray;
 mod discord_rpc;
 mod http_client;
+mod ios_audio_engine;
 mod ios_widget;
 mod library;
 mod local_files;
@@ -158,6 +159,13 @@ fn App() -> Element {
     let cfg_reverb = initial_cfg.reverb_pct.min(100);
     let cfg_8d = initial_cfg.audio_8d_enabled;
     let cfg_tmdb_key = initial_cfg.tmdb_api_key.clone();
+    #[cfg(target_os = "ios")]
+    {
+        ios_audio_engine::set_crossfade_secs(cfg_cf);
+        ios_audio_engine::set_gapless_enabled(cfg_gapless);
+        ios_audio_engine::set_volume_pct(cfg_vol);
+        ios_audio_engine::set_playback_rate(cfg_rate);
+    }
     let cfg_cinema_provider = initial_cfg.cinema_provider_url.clone();
     let cfg_cinema_providers_url = initial_cfg.cinema_providers_url.clone();
     let cfg_cinema_region = initial_cfg.cinema_region.clone();
@@ -5184,7 +5192,10 @@ if (!window.__spEscFsBound) {
                         media_controls::MediaKeyEvent::Play => {
                             #[cfg(target_os = "ios")]
                             {
-                                media_controls::av_resume();
+                                let mut p = state.is_playing;
+                                p.set(true);
+                                ios_audio_engine::resume();
+                                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(true)");
                             }
                             #[cfg(not(target_os = "ios"))]
                             {
@@ -5198,7 +5209,7 @@ if (!window.__spEscFsBound) {
                                 let mut l = state.is_loading_track;
                                 p.set(false);
                                 l.set(false);
-                                media_controls::av_pause();
+                                ios_audio_engine::pause();
                                 let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
                             }
                             #[cfg(not(target_os = "ios"))]
@@ -5211,6 +5222,7 @@ if (!window.__spEscFsBound) {
                             {
                                 let mut p = state.is_playing;
                                 p.set(false);
+                                ios_audio_engine::sync_external_pause_state(true);
                                 let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
                             }
                             #[cfg(not(target_os = "ios"))]
@@ -5219,6 +5231,13 @@ if (!window.__spEscFsBound) {
                             }
                         }
                         media_controls::MediaKeyEvent::OsInterruptResume => {
+                            #[cfg(target_os = "ios")]
+                            {
+                                let mut p = state.is_playing;
+                                p.set(true);
+                                ios_audio_engine::sync_external_pause_state(false);
+                                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(true)");
+                            }
                             #[cfg(not(target_os = "ios"))]
                             {
                                 let _ = document::eval("window.__spDeck?.osInterruptResume()");
@@ -5315,6 +5334,55 @@ if (!window.__spEscFsBound) {
                         }
                         media_controls::MediaKeyEvent::SeekTo(sec) => {
                             state.seek_to_sec(sec, None);
+                        }
+                    }
+                }
+
+                #[cfg(target_os = "ios")]
+                for aev in ios_audio_engine::poll_events() {
+                    match aev {
+                        ios_audio_engine::EngineEvent::Time { gen, cur_sec, dur_sec } => {
+                            let cur_gen = { *state.play_gen.read() };
+                            if gen == cur_gen {
+                                let is_pl = if *state.is_playing.read() { "true" } else { "false" };
+                                let _ = document::eval(&format!(
+                                    "window.__spDeck?.syncNativeProgress?.({cur_sec:.2}, {dur_sec:.2}, {is_pl})"
+                                ));
+                            }
+                        }
+                        ios_audio_engine::EngineEvent::Playing(ev_gen) => {
+                            let cur_gen = { *state.play_gen.read() };
+                            if ev_gen > 0 && ev_gen == cur_gen {
+                                let mut p = state.is_playing;
+                                let mut l = state.is_loading_track;
+                                p.set(true);
+                                l.set(false);
+                                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(true)");
+                            }
+                        }
+                        ios_audio_engine::EngineEvent::Paused { gen: ev_gen, user_paused } => {
+                            let cur_gen = { *state.play_gen.read() };
+                            if ev_gen > 0 && ev_gen == cur_gen {
+                                let mut p = state.is_playing;
+                                p.set(false);
+                                if user_paused {
+                                    let mut l = state.is_loading_track;
+                                    l.set(false);
+                                }
+                                let _ = document::eval("window.__spDeck?.syncNativePlayState?.(false)");
+                            }
+                        }
+                        ios_audio_engine::EngineEvent::CrossfadeAdvanced { next_gen, track_id } => {
+                            state.on_native_gapless_advance(next_gen, track_id);
+                        }
+                        ios_audio_engine::EngineEvent::TrackEnded { gen: ev_gen, track_id: _ } => {
+                            let cur_gen = { *state.play_gen.read() };
+                            if ev_gen == 0 || ev_gen == cur_gen {
+                                state.on_track_ended();
+                            }
+                        }
+                        ios_audio_engine::EngineEvent::Error { gen: ev_gen, message } => {
+                            state.on_native_av_error(ev_gen, message);
                         }
                     }
                 }

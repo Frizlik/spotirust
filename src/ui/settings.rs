@@ -262,7 +262,7 @@ pub fn SettingsView() -> Element {
                             div { class: "settings-label", "Плавный переход (Crossfade): {cf} с" }
                             div { class: "settings-desc",
                                 if cfg!(target_os = "ios") {
-                                    "На iOS используется стабильный режим одной деки (Crossfade активен на ПК / Windows)."
+                                    "Нативный двухдековый AVAudioEngine: equal-power кроссфейд и мягкий bass-swap (< 150 Гц) между деками A и B (0–12 сек)."
                                 } else {
                                     "Плавное затухание и наложение треков между деками d0 и d1 (0–12 сек)."
                                 }
@@ -276,7 +276,6 @@ pub fn SettingsView() -> Element {
                                 r#type: "range",
                                 min: "0",
                                 max: "12",
-                                disabled: cfg!(target_os = "ios"),
                                 value: "{cf}",
                                 oninput: move |e| {
                                     if let Ok(v) = e.value().parse::<u32>() {

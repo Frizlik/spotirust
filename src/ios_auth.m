@@ -327,7 +327,580 @@ void spotirust_ios_media_set_track_playback_ex(
     int force_enforce
 );
 
-// MARK: - Native Hardware Gapless Audio Engine (`AVQueuePlayer`)
+// MARK: - Native Dual-Deck Audio Engine (`AVAudioEngine` + `AVAudioUnitTimePitch` + `AVAudioUnitEQ`)
+
+@interface SpotiRustDualDeckEngine : NSObject {
+    AVAudioEngine *_engine;
+    AVAudioFormat *_canonicalFormat;
+    NSArray<AVAudioPlayerNode *> *_players;
+    NSArray<AVAudioUnitTimePitch *> *_timePitches;
+    NSArray<AVAudioUnitEQ *> *_eqs;
+    NSMutableArray<NSString *> *_deckTrackIds;
+    NSLock *_lock;
+    BOOL _graphBuilt;
+    BOOL _shouldBeRunning;
+    BOOL _userPaused;
+    BOOL _osInterrupted;
+    BOOL _wasPlayingBeforeInterruption;
+    BOOL _deckActive[2];
+    uint64_t _deckToken[2];
+    uint64_t _deckGen[2];
+    int64_t _queuedFrames[2];
+    int64_t _playedFrames[2];
+    float _deckVolume[2];
+    float _deckRate[2];
+    float _deckLowEqDb[2];
+    int _primaryDeck;
+}
++ (instancetype)shared;
+- (BOOL)hasAnyActiveDeck;
+- (BOOL)isActivelyPlaying;
+- (BOOL)isUserPaused;
+- (void)startDeck:(int)deck sampleRate:(double)sampleRate channels:(int)channels gen:(uint64_t)playGen trackId:(NSString *)trackId;
+- (int)pushPcmToDeck:(int)deck samples:(const float * _Nullable)ptr frames:(uint32_t)frames;
+- (void)setVolume:(float)vol forDeck:(int)deck;
+- (void)setRate:(float)rate forDeck:(int)deck;
+- (void)setLowEq:(float)gainDb forDeck:(int)deck;
+- (void)pauseEngineByUser:(BOOL)byUser;
+- (void)resumeEngine;
+- (void)stopDeck:(int)deck;
+- (void)stopAllDecks;
+- (int64_t)queuedFramesForDeck:(int)deck;
+- (int64_t)playedFramesForDeck:(int)deck;
+- (void)handleInterruptionBegan;
+- (BOOL)handleInterruptionEnded;
+- (void)handleRouteChange:(AVAudioSessionRouteChangeReason)reason;
+- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec promoted:(BOOL)promoted;
+@end
+
+@class SpotiRustAVEngine;
+
+@implementation SpotiRustDualDeckEngine
+
++ (instancetype)shared {
+    static SpotiRustDualDeckEngine *sDual = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sDual = [[SpotiRustDualDeckEngine alloc] init];
+    });
+    return sDual;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _deckTrackIds = [NSMutableArray arrayWithObjects:@"", @"", nil];
+        _deckVolume[0] = 1.0f;
+        _deckVolume[1] = 1.0f;
+        _deckRate[0] = 1.0f;
+        _deckRate[1] = 1.0f;
+        _deckLowEqDb[0] = 0.0f;
+        _deckLowEqDb[1] = 0.0f;
+        _primaryDeck = 0;
+    }
+    return self;
+}
+
+- (BOOL)hasAnyActiveDeckLocked {
+    return _deckActive[0] || _deckActive[1];
+}
+
+- (BOOL)hasAnyActiveDeck {
+    [_lock lock];
+    BOOL any = [self hasAnyActiveDeckLocked];
+    [_lock unlock];
+    return any;
+}
+
+- (BOOL)isActivelyPlaying {
+    [_lock lock];
+    BOOL playing = NO;
+    if (_graphBuilt && _engine.isRunning && !_userPaused && !_osInterrupted) {
+        for (int i = 0; i < 2; i++) {
+            if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
+                playing = YES;
+                break;
+            }
+        }
+    }
+    [_lock unlock];
+    return playing;
+}
+
+- (BOOL)isUserPaused {
+    [_lock lock];
+    BOOL up = _userPaused;
+    [_lock unlock];
+    return up;
+}
+
+- (void)ensureGraphBuiltLocked {
+    if (_graphBuilt) return;
+    _canonicalFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:2];
+    _engine = [[AVAudioEngine alloc] init];
+
+    NSMutableArray<AVAudioPlayerNode *> *players = [NSMutableArray arrayWithCapacity:2];
+    NSMutableArray<AVAudioUnitTimePitch *> *tps = [NSMutableArray arrayWithCapacity:2];
+    NSMutableArray<AVAudioUnitEQ *> *eqs = [NSMutableArray arrayWithCapacity:2];
+
+    AVAudioMixerNode *mixer = _engine.mainMixerNode;
+    for (int i = 0; i < 2; i++) {
+        AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];
+        AVAudioUnitTimePitch *tp = [[AVAudioUnitTimePitch alloc] init];
+        tp.rate = _deckRate[i];
+        tp.pitch = 0.0f;
+
+        AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
+        AVAudioUnitEQFilterParameters *lowBand = eq.bands[0];
+        lowBand.filterType = AVAudioUnitEQFilterTypeLowShelf;
+        lowBand.frequency = 150.0f;
+        lowBand.bandwidth = 1.0f;
+        lowBand.gain = _deckLowEqDb[i];
+        lowBand.bypass = NO;
+
+        [_engine attachNode:player];
+        [_engine attachNode:tp];
+        [_engine attachNode:eq];
+
+        [_engine connect:player to:tp format:_canonicalFormat];
+        [_engine connect:tp to:eq format:_canonicalFormat];
+        [_engine connect:eq to:mixer format:_canonicalFormat];
+
+        player.volume = _deckVolume[i];
+
+        [players addObject:player];
+        [tps addObject:tp];
+        [eqs addObject:eq];
+    }
+
+    _players = [players copy];
+    _timePitches = [tps copy];
+    _eqs = [eqs copy];
+    [_engine prepare];
+    _graphBuilt = YES;
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleEngineConfigurationChange:)
+                                                 name:AVAudioEngineConfigurationChangeNotification
+                                               object:_engine];
+}
+
+- (BOOL)ensureEngineRunningLocked {
+    [self ensureGraphBuiltLocked];
+    if (_engine.isRunning) return YES;
+    [_engine prepare];
+    NSError *err = nil;
+    BOOL ok = [_engine startAndReturnError:&err];
+    if (!ok || err != nil) {
+        NSLog(@"[AVAudioEngine] start failed: %@", err);
+    }
+    return ok;
+}
+
+- (void)handleEngineConfigurationChange:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self->_lock lock];
+        BOOL needRestart = self->_graphBuilt && self->_shouldBeRunning && !self->_userPaused && !self->_osInterrupted && [self hasAnyActiveDeckLocked];
+        if (!needRestart) {
+            [self->_lock unlock];
+            return;
+        }
+        [self->_lock unlock];
+
+        spotirust_activate_playback_session(YES);
+
+        [self->_lock lock];
+        if (self->_graphBuilt && self->_shouldBeRunning && !self->_userPaused && !self->_osInterrupted && [self hasAnyActiveDeckLocked]) {
+            if ([self ensureEngineRunningLocked]) {
+                for (int i = 0; i < 2; i++) {
+                    if (self->_deckActive[i]) {
+                        AVAudioPlayerNode *p = self->_players[(NSUInteger)i];
+                        p.volume = self->_deckVolume[i];
+                        self->_timePitches[(NSUInteger)i].rate = self->_deckRate[i];
+                        self->_timePitches[(NSUInteger)i].pitch = 0.0f;
+                        self->_eqs[(NSUInteger)i].bands[0].gain = self->_deckLowEqDb[i];
+                        if (!p.isPlaying) {
+                            [p play];
+                        }
+                    }
+                }
+                NSLog(@"[AVAudioEngine] restarted after AVAudioEngineConfigurationChangeNotification");
+            }
+        }
+        [self->_lock unlock];
+
+        spotirust_ios_enforce_remote_commands_main(NO);
+        spotirust_ios_apply_now_playing_main();
+    });
+}
+
+- (void)startDeck:(int)deck sampleRate:(double)sampleRate channels:(int)channels gen:(uint64_t)playGen trackId:(NSString *)trackId {
+    (void)sampleRate;
+    (void)channels;
+    if (deck < 0 || deck > 1) return;
+
+    spotirust_activate_playback_session(YES);
+    spotirust_drop_queued_media_events(@[@"os_pause", @"pause"]);
+
+    [_lock lock];
+    [self ensureGraphBuiltLocked];
+    AVAudioPlayerNode *player = _players[(NSUInteger)deck];
+    _deckToken[deck] += 1;
+    [player stop];
+    _queuedFrames[deck] = 0;
+    _playedFrames[deck] = 0;
+    _deckGen[deck] = playGen;
+    _deckTrackIds[(NSUInteger)deck] = trackId ?: @"";
+    _deckActive[deck] = YES;
+    _primaryDeck = deck;
+    _shouldBeRunning = YES;
+    _userPaused = NO;
+    _osInterrupted = NO;
+    _wasPlayingBeforeInterruption = NO;
+
+    player.volume = _deckVolume[deck];
+    _timePitches[(NSUInteger)deck].rate = _deckRate[deck];
+    _timePitches[(NSUInteger)deck].pitch = 0.0f;
+    _eqs[(NSUInteger)deck].bands[0].gain = _deckLowEqDb[deck];
+
+    if ([self ensureEngineRunningLocked]) {
+        [player play];
+    }
+    float activeRate = _deckRate[deck];
+    [_lock unlock];
+
+    NSString *tidCopy = [trackId ?: @"" copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (playGen > 0) {
+            gActiveMediaGen = playGen;
+            gIgnoreMediaGen = 0;
+        }
+        if (tidCopy.length > 0) {
+            gActiveTrackId = tidCopy;
+        }
+        gTrackConfirmedPlaying = YES;
+        gLastKnownPlaying = YES;
+        gSkipResolveInFlight = NO;
+        gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(activeRate);
+        spotirust_ios_enforce_remote_commands_main(NO);
+        spotirust_ios_apply_now_playing_main();
+        spotirust_ios_schedule_bg_task_grace_end_main();
+    });
+}
+
+- (int)pushPcmToDeck:(int)deck samples:(const float * _Nullable)ptr frames:(uint32_t)frames {
+    if (deck < 0 || deck > 1 || !ptr || frames == 0) return 0;
+
+    [_lock lock];
+    if (!_graphBuilt || !_deckActive[deck] || !_canonicalFormat) {
+        [_lock unlock];
+        return 0;
+    }
+    AVAudioFormat *fmt = _canonicalFormat;
+    uint64_t expectedToken = _deckToken[deck];
+    [_lock unlock];
+
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:(AVAudioFrameCount)frames];
+    if (!buf || !buf.floatChannelData) return 0;
+    float *dstL = buf.floatChannelData[0];
+    float *dstR = buf.floatChannelData[1];
+    for (uint32_t i = 0; i < frames; i++) {
+        dstL[i] = ptr[i * 2];
+        dstR[i] = ptr[i * 2 + 1];
+    }
+    buf.frameLength = (AVAudioFrameCount)frames;
+
+    [_lock lock];
+    if (!_graphBuilt || !_deckActive[deck] || _deckToken[deck] != expectedToken) {
+        [_lock unlock];
+        return 0;
+    }
+    if (!_engine.isRunning && !_userPaused && !_osInterrupted) {
+        [self ensureEngineRunningLocked];
+    }
+    AVAudioPlayerNode *player = _players[(NSUInteger)deck];
+    _queuedFrames[deck] += (int64_t)frames;
+
+    __weak typeof(self) weakSelf = self;
+    [player scheduleBuffer:buf
+    completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack
+         completionHandler:^(AVAudioPlayerNodeCompletionCallbackType callbackType) {
+        (void)callbackType;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf->_lock lock];
+        if (strongSelf->_deckToken[deck] == expectedToken) {
+            int64_t q = strongSelf->_queuedFrames[deck] - (int64_t)frames;
+            strongSelf->_queuedFrames[deck] = q > 0 ? q : 0;
+            strongSelf->_playedFrames[deck] += (int64_t)frames;
+        }
+        [strongSelf->_lock unlock];
+    }];
+
+    if (!player.isPlaying && !_userPaused && !_osInterrupted && _engine.isRunning) {
+        [player play];
+    }
+    [_lock unlock];
+    return 1;
+}
+
+- (void)setVolume:(float)vol forDeck:(int)deck {
+    if (deck < 0 || deck > 1) return;
+    float clamped = vol < 0.0f ? 0.0f : (vol > 1.0f ? 1.0f : vol);
+    [_lock lock];
+    _deckVolume[deck] = clamped;
+    if (_graphBuilt) {
+        _players[(NSUInteger)deck].volume = clamped;
+    }
+    [_lock unlock];
+}
+
+- (void)setRate:(float)rate forDeck:(int)deck {
+    float clamped = rate < 0.5f ? 0.5f : (rate > 2.0f ? 2.0f : rate);
+    [_lock lock];
+    if (deck < 0) {
+        for (int i = 0; i < 2; i++) {
+            _deckRate[i] = clamped;
+            if (_graphBuilt) {
+                _timePitches[(NSUInteger)i].rate = clamped;
+                _timePitches[(NSUInteger)i].pitch = 0.0f;
+            }
+        }
+    } else if (deck <= 1) {
+        _deckRate[deck] = clamped;
+        if (_graphBuilt) {
+            _timePitches[(NSUInteger)deck].rate = clamped;
+            _timePitches[(NSUInteger)deck].pitch = 0.0f;
+        }
+    }
+    BOOL playingNow = (_graphBuilt && _engine.isRunning && !_userPaused && [self hasAnyActiveDeckLocked]);
+    [_lock unlock];
+
+    if (playingNow) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(clamped);
+            spotirust_ios_apply_now_playing_main();
+        });
+    }
+}
+
+- (void)setLowEq:(float)gainDb forDeck:(int)deck {
+    if (deck < 0 || deck > 1) return;
+    float clamped = gainDb < -24.0f ? -24.0f : (gainDb > 12.0f ? 12.0f : gainDb);
+    [_lock lock];
+    _deckLowEqDb[deck] = clamped;
+    if (_graphBuilt) {
+        _eqs[(NSUInteger)deck].bands[0].gain = clamped;
+    }
+    [_lock unlock];
+}
+
+- (void)pauseEngineByUser:(BOOL)byUser {
+    [_lock lock];
+    if (byUser) {
+        _userPaused = YES;
+        _osInterrupted = NO;
+    }
+    BOOL hadActive = [self hasAnyActiveDeckLocked];
+    if (_graphBuilt) {
+        for (int i = 0; i < 2; i++) {
+            if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
+                [_players[(NSUInteger)i] pause];
+            }
+        }
+    }
+    [_lock unlock];
+
+    if (hadActive || byUser) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gSkipResolveInFlight = NO;
+            gTrackConfirmedPlaying = NO;
+            gLastKnownPlaying = NO;
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
+            spotirust_ios_apply_now_playing_main();
+        });
+    }
+}
+
+- (void)resumeEngine {
+    spotirust_activate_playback_session(YES);
+    [_lock lock];
+    _userPaused = NO;
+    _osInterrupted = NO;
+    BOOL resumedAny = NO;
+    float activeRate = _deckRate[_primaryDeck];
+    if (_graphBuilt && [self hasAnyActiveDeckLocked]) {
+        if ([self ensureEngineRunningLocked]) {
+            for (int i = 0; i < 2; i++) {
+                if (_deckActive[i]) {
+                    [_players[(NSUInteger)i] play];
+                    resumedAny = YES;
+                }
+            }
+        }
+    }
+    [_lock unlock];
+
+    if (resumedAny) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gTrackConfirmedPlaying = YES;
+            gLastKnownPlaying = YES;
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(activeRate);
+            spotirust_ios_enforce_remote_commands_main(NO);
+            spotirust_ios_apply_now_playing_main();
+        });
+    }
+}
+
+- (void)stopDeck:(int)deck {
+    if (deck < 0 || deck > 1) return;
+    [_lock lock];
+    _deckToken[deck] += 1;
+    _deckActive[deck] = NO;
+    _queuedFrames[deck] = 0;
+    _playedFrames[deck] = 0;
+    _deckGen[deck] = 0;
+    _deckTrackIds[(NSUInteger)deck] = @"";
+    if (_graphBuilt) {
+        [_players[(NSUInteger)deck] stop];
+    }
+    if (![self hasAnyActiveDeckLocked]) {
+        _shouldBeRunning = NO;
+    }
+    [_lock unlock];
+}
+
+- (void)stopAllDecks {
+    [_lock lock];
+    for (int i = 0; i < 2; i++) {
+        _deckToken[i] += 1;
+        _deckActive[i] = NO;
+        _queuedFrames[i] = 0;
+        _playedFrames[i] = 0;
+        _deckGen[i] = 0;
+        _deckTrackIds[(NSUInteger)i] = @"";
+        if (_graphBuilt) {
+            [_players[(NSUInteger)i] stop];
+        }
+    }
+    _shouldBeRunning = NO;
+    _wasPlayingBeforeInterruption = NO;
+    [_lock unlock];
+}
+
+- (int64_t)queuedFramesForDeck:(int)deck {
+    if (deck < 0 || deck > 1) return 0;
+    [_lock lock];
+    int64_t v = _deckActive[deck] ? _queuedFrames[deck] : 0;
+    [_lock unlock];
+    return v;
+}
+
+- (int64_t)playedFramesForDeck:(int)deck {
+    if (deck < 0 || deck > 1) return 0;
+    [_lock lock];
+    int64_t v = _deckActive[deck] ? _playedFrames[deck] : 0;
+    [_lock unlock];
+    return v;
+}
+
+- (void)handleInterruptionBegan {
+    [_lock lock];
+    BOOL active = [self hasAnyActiveDeckLocked];
+    if (active) {
+        _wasPlayingBeforeInterruption = (!_userPaused && _shouldBeRunning);
+        _osInterrupted = YES;
+        if (_graphBuilt) {
+            for (int i = 0; i < 2; i++) {
+                if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
+                    [_players[(NSUInteger)i] pause];
+                }
+            }
+        }
+    }
+    [_lock unlock];
+}
+
+- (BOOL)handleInterruptionEnded {
+    [_lock lock];
+    _osInterrupted = NO;
+    BOOL shouldResume = (!_userPaused && _wasPlayingBeforeInterruption && [self hasAnyActiveDeckLocked]);
+    _wasPlayingBeforeInterruption = NO;
+    [_lock unlock];
+    if (shouldResume) {
+        [self resumeEngine];
+    }
+    return shouldResume;
+}
+
+- (void)handleRouteChange:(AVAudioSessionRouteChangeReason)reason {
+    if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+        if ([self hasAnyActiveDeck]) {
+            [self pauseEngineByUser:YES];
+        }
+        return;
+    }
+    [_lock lock];
+    BOOL needResume = (_graphBuilt && _shouldBeRunning && !_userPaused && !_osInterrupted && [self hasAnyActiveDeckLocked] && !_engine.isRunning);
+    [_lock unlock];
+    if (needResume) {
+        [self resumeEngine];
+    }
+}
+
+- (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec promoted:(BOOL)promoted {
+    if (deck < 0 || deck > 1) return;
+    [_lock lock];
+    _primaryDeck = deck;
+    float rate = _deckRate[deck];
+    BOOL isPlayingNow = (!_userPaused && !_osInterrupted && _deckActive[deck]);
+    [_lock unlock];
+
+    NSString *tidCopy = [trackId ?: @"" copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (promoted) {
+            if (playGen > 0) {
+                gActiveMediaGen = playGen;
+                gIgnoreMediaGen = 0;
+            }
+            if (tidCopy.length > 0) {
+                gActiveTrackId = tidCopy;
+            }
+            if (gNextTrackInfo.count > 0 && [gNextTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
+                [gNowPlayingInfo addEntriesFromDictionary:gNextTrackInfo];
+                gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
+                if (gNextCoverURL.length > 8 && gNextArtworkImage) {
+                    gNowPlayingCoverURL = [gNextCoverURL copy];
+                    gNowPlayingArtworkImage = gNextArtworkImage;
+                }
+                [gNextTrackInfo removeAllObjects];
+            }
+            gTrackConfirmedPlaying = isPlayingNow;
+            gLastKnownPlaying = isPlayingNow;
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? @(rate) : @(0.0);
+            if (isfinite(durationSec) && durationSec > 0.0) {
+                gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(durationSec);
+            }
+            spotirust_ios_apply_now_playing_main();
+            return;
+        }
+        double safeEl = (isfinite(elapsedSec) && elapsedSec >= 0.0) ? elapsedSec : 0.0;
+        gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safeEl);
+        if (isfinite(durationSec) && durationSec > 0.0) {
+            NSNumber *prevDur = gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration];
+            gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(durationSec);
+            if (!prevDur || prevDur.doubleValue <= 0.1) {
+                spotirust_ios_apply_now_playing_main();
+            }
+        }
+    });
+}
+
+@end
+
+// MARK: - Native Hardware Gapless Audio Engine (`AVQueuePlayer` Fallback)
 
 static void *kSpAVTimeControlCtx = &kSpAVTimeControlCtx;
 static void *kSpAVCurrentItemCtx = &kSpAVCurrentItemCtx;
@@ -630,6 +1203,7 @@ static NSString *spotirust_sanitize_err_msg(NSString * _Nullable raw) {
 
 - (void)playUrl:(NSString *)urlStr gen:(uint64_t)playGen trackId:(NSString *)trackId {
     if (!urlStr || urlStr.length == 0) return;
+    [[SpotiRustDualDeckEngine shared] stopAllDecks];
     spotirust_activate_playback_session(YES);
     spotirust_drop_queued_media_events(@[@"os_pause", @"pause"]);
 
@@ -811,6 +1385,7 @@ void spotirust_av_seek(double seconds) {
 
 void spotirust_av_stop(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        [[SpotiRustDualDeckEngine shared] stopAllDecks];
         [[SpotiRustAVEngine shared] stopPlayback];
     });
 }
@@ -819,6 +1394,58 @@ void spotirust_av_set_rate(double rate) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[SpotiRustAVEngine shared] setPlaybackRate:(float)rate];
     });
+}
+
+void spotirust_engine_start_deck(int deck, double sample_rate, int channels, uint64_t play_gen, const char * _Nullable track_id_utf8) {
+    NSString *tidStr = track_id_utf8 ? [NSString stringWithUTF8String:track_id_utf8] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SpotiRustAVEngine *av = [SpotiRustAVEngine shared];
+        if (av.player.currentItem != nil) {
+            [av stopPlayback];
+        }
+    });
+    [[SpotiRustDualDeckEngine shared] startDeck:deck sampleRate:sample_rate channels:channels gen:play_gen trackId:tidStr];
+}
+
+int spotirust_engine_push_pcm(int deck, const float * _Nullable ptr, uint32_t frames) {
+    return [[SpotiRustDualDeckEngine shared] pushPcmToDeck:deck samples:ptr frames:frames];
+}
+
+void spotirust_engine_set_volume(int deck, float vol) {
+    [[SpotiRustDualDeckEngine shared] setVolume:vol forDeck:deck];
+}
+
+void spotirust_engine_set_rate(int deck, float rate) {
+    [[SpotiRustDualDeckEngine shared] setRate:rate forDeck:deck];
+}
+
+void spotirust_engine_set_low_eq(int deck, float gain_db) {
+    [[SpotiRustDualDeckEngine shared] setLowEq:gain_db forDeck:deck];
+}
+
+void spotirust_engine_pause(void) {
+    [[SpotiRustDualDeckEngine shared] pauseEngineByUser:YES];
+}
+
+void spotirust_engine_resume(void) {
+    [[SpotiRustDualDeckEngine shared] resumeEngine];
+}
+
+void spotirust_engine_stop_deck(int deck) {
+    [[SpotiRustDualDeckEngine shared] stopDeck:deck];
+}
+
+int64_t spotirust_engine_queued_frames(int deck) {
+    return [[SpotiRustDualDeckEngine shared] queuedFramesForDeck:deck];
+}
+
+int64_t spotirust_engine_played_frames(int deck) {
+    return [[SpotiRustDualDeckEngine shared] playedFramesForDeck:deck];
+}
+
+void spotirust_engine_set_active_deck_meta(int deck, uint64_t play_gen, const char * _Nullable track_id_utf8, double elapsed_sec, double duration_sec, int promoted) {
+    NSString *tidStr = track_id_utf8 ? [NSString stringWithUTF8String:track_id_utf8] : @"";
+    [[SpotiRustDualDeckEngine shared] updateActiveDeckMeta:deck gen:play_gen trackId:tidStr elapsed:elapsed_sec duration:duration_sec promoted:(promoted != 0)];
 }
 
 static void spotirust_ios_end_bg_resolve_task_main(void) {
@@ -1066,9 +1693,13 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.playCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[SpotiRustAVEngine shared] resumePlayback];
-            });
+            if ([[SpotiRustDualDeckEngine shared] hasAnyActiveDeck]) {
+                [[SpotiRustDualDeckEngine shared] resumeEngine];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[SpotiRustAVEngine shared] resumePlayback];
+                });
+            }
             spotirust_enqueue_media_event(@"play");
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
@@ -1077,9 +1708,13 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.pauseCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[SpotiRustAVEngine shared] pausePlayback:YES];
-            });
+            if ([[SpotiRustDualDeckEngine shared] hasAnyActiveDeck]) {
+                [[SpotiRustDualDeckEngine shared] pauseEngineByUser:YES];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[SpotiRustAVEngine shared] pausePlayback:YES];
+                });
+            }
             spotirust_enqueue_media_event(@"pause");
             return MPRemoteCommandHandlerStatusSuccess;
         }]];
@@ -1098,9 +1733,11 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
             if ([event isKindOfClass:[MPChangePlaybackPositionCommandEvent class]]) {
                 MPChangePlaybackPositionCommandEvent *posEv = (MPChangePlaybackPositionCommandEvent *)event;
                 double targetPos = posEv.positionTime;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [[SpotiRustAVEngine shared] seekToSeconds:targetPos];
-                });
+                if (![[SpotiRustDualDeckEngine shared] hasAnyActiveDeck]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[SpotiRustAVEngine shared] seekToSeconds:targetPos];
+                    });
+                }
                 spotirust_enqueue_media_event([NSString stringWithFormat:@"seek:%.2f", targetPos]);
             }
             return MPRemoteCommandHandlerStatusSuccess;
@@ -1134,7 +1771,7 @@ static void spotirust_ios_apply_now_playing_main(void) {
 
     NSNumber *rateNum = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL playingNow = (gTrackConfirmedPlaying && rateNum != nil && rateNum.doubleValue > 0.01);
-    info[MPNowPlayingInfoPropertyPlaybackRate] = playingNow ? @(1.0) : @(0.0);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = playingNow ? rateNum : @(0.0);
     center.nowPlayingInfo = [info copy];
     if (@available(iOS 13.0, *)) {
         center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
@@ -1454,6 +2091,7 @@ void spotirust_ios_media_set_stopped(void) {
         gSkipResolveInFlight = NO;
         gActiveTrackId = nil;
         gIgnoreMediaGen = gActiveMediaGen;
+        [[SpotiRustDualDeckEngine shared] stopAllDecks];
         [[SpotiRustAVEngine shared] stopPlayback];
         spotirust_ios_end_bg_resolve_task_main();
         [gNowPlayingInfo removeAllObjects];
@@ -1729,6 +2367,7 @@ void spotirust_ios_configure_audio(void) {
                                     }
                                 }
                                 // Реальное внешнее прерывание (звонок / Siri / другое приложение):
+                                [[SpotiRustDualDeckEngine shared] handleInterruptionBegan];
                                 engine.wasPlayingBeforeInterruption = (!engine.userPaused && engine.player.timeControlStatus != AVPlayerTimeControlStatusPaused);
                                 engine.osInterrupted = YES;
                                 [engine pausePlayback:NO];
@@ -1739,6 +2378,10 @@ void spotirust_ios_configure_audio(void) {
                                 spotirust_activate_playback_session(YES);
                                 spotirust_ios_enforce_remote_commands_main(NO);
                                 spotirust_ios_apply_now_playing_main();
+                                BOOL dualResumed = [[SpotiRustDualDeckEngine shared] handleInterruptionEnded];
+                                if (dualResumed) {
+                                    spotirust_enqueue_media_event(@"os_resume");
+                                }
                                 if (!engine.userPaused && engine.wasPlayingBeforeInterruption) {
                                     engine.wasPlayingBeforeInterruption = NO;
                                     [engine resumePlayback];
@@ -1756,7 +2399,8 @@ void spotirust_ios_configure_audio(void) {
                             });
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 SpotiRustAVEngine *engine = [SpotiRustAVEngine shared];
-                                BOOL alreadyActivelyPlaying = (engine.player.timeControlStatus == AVPlayerTimeControlStatusPlaying);
+                                BOOL alreadyActivelyPlaying = (engine.player.timeControlStatus == AVPlayerTimeControlStatusPlaying)
+                                    || [[SpotiRustDualDeckEngine shared] isActivelyPlaying];
                                 if (!alreadyActivelyPlaying) {
                                     if (!gAudioSessionActivatedOnce) {
                                         spotirust_activate_playback_session(YES);
@@ -1804,8 +2448,12 @@ void spotirust_ios_configure_audio(void) {
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(NSNotification * _Nonnull note) {
                             NSNumber *reasonVal = note.userInfo[AVAudioSessionRouteChangeReasonKey];
-                            if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
-                                // Наушники отключены — штатно ставим AVQueuePlayer на паузу
+                            AVAudioSessionRouteChangeReason reason = reasonVal
+                                ? (AVAudioSessionRouteChangeReason)reasonVal.unsignedIntegerValue
+                                : AVAudioSessionRouteChangeReasonUnknown;
+                            [[SpotiRustDualDeckEngine shared] handleRouteChange:reason];
+                            if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+                                // Наушники отключены — штатно ставим на паузу
                                 [[SpotiRustAVEngine shared] pausePlayback:YES];
                                 spotirust_enqueue_media_event(@"pause");
                             }
