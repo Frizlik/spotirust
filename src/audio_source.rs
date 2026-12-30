@@ -160,6 +160,7 @@ enum ProxyStreamTarget {
         ua: String,
         referer: Option<String>,
         head_cache: Arc<RwLock<Option<UpstreamHeadCache>>>,
+        head_fetch_lock: Arc<Mutex<()>>,
         created: Instant,
     },
     HlsManifest {
@@ -710,6 +711,7 @@ pub(crate) async fn register_proxy_stream_with_referer(
                 ua,
                 referer,
                 head_cache: Arc::new(RwLock::new(None)),
+                head_fetch_lock: Arc::new(Mutex::new(())),
                 created: Instant::now(),
             },
         );
@@ -787,6 +789,7 @@ pub async fn register_cinema_synthetic_m3u8(
                     ua: ua.clone(),
                     referer: referer.clone(),
                     head_cache: Arc::new(RwLock::new(None)),
+                    head_fetch_lock: Arc::new(Mutex::new(())),
                     created: Instant::now(),
                 },
             ));
@@ -823,6 +826,7 @@ pub async fn warm_proxy_head(stream_url: &str) {
         ua,
         referer,
         head_cache,
+        head_fetch_lock,
         ..
     }) = target
     else {
@@ -831,7 +835,14 @@ pub async fn warm_proxy_head(stream_url: &str) {
     if head_cache.read().await.is_some() {
         return;
     }
-    let _ = fetch_and_cache_upstream_head(&url, &ua, referer.as_deref(), &head_cache).await;
+    let _ = fetch_and_cache_upstream_head(
+        &url,
+        &ua,
+        referer.as_deref(),
+        &head_cache,
+        &head_fetch_lock,
+    )
+    .await;
 }
 
 pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
@@ -1100,9 +1111,29 @@ async fn serve_buffered_to_socket(
 
 async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
     let mut buf = [0u8; 16384];
-    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut buf)).await else {
-        return;
-    };
+    let mut n = 0usize;
+    loop {
+        if n >= buf.len() {
+            break;
+        }
+        let Ok(Ok(read_now)) =
+            tokio::time::timeout(Duration::from_secs(4), socket.read(&mut buf[n..])).await
+        else {
+            return;
+        };
+        if read_now == 0 {
+            if n == 0 {
+                return;
+            }
+            break;
+        }
+        n += read_now;
+        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n")
+            || buf[..n].windows(2).any(|w| w == b"\n\n")
+        {
+            break;
+        }
+    }
     if n == 0 {
         return;
     }
@@ -1238,12 +1269,14 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
             .await;
         } else {
             let hc = Arc::new(RwLock::new(None));
+            let hlock = Arc::new(Mutex::new(()));
             stream_upstream_to_socket(
                 socket,
                 &direct_url_param,
                 &ua_param,
                 ref_param.as_deref(),
                 &hc,
+                &hlock,
                 range_hdr,
                 head_only,
             )
@@ -1266,6 +1299,7 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
             ua,
             referer,
             head_cache,
+            head_fetch_lock,
             ..
         } => {
             stream_upstream_to_socket(
@@ -1274,6 +1308,7 @@ async fn handle_proxy_http(mut socket: TcpStream, proxy_port: u16) {
                 &ua,
                 referer.as_deref(),
                 &head_cache,
+                &head_fetch_lock,
                 range_hdr,
                 head_only,
             )
@@ -1448,6 +1483,7 @@ async fn serve_hls_manifest_to_socket(
                     ua: ua_owned.clone(),
                     referer: ref_owned.clone(),
                     head_cache: Arc::new(RwLock::new(None)),
+                    head_fetch_lock: Arc::new(Mutex::new(())),
                     created: Instant::now(),
                 },
             ));
@@ -1670,18 +1706,33 @@ fn apply_optional_referer(
     }
 }
 
+async fn wait_client_disconnect(rd: &mut tokio::net::tcp::OwnedReadHalf) {
+    let mut tmp = [0u8; 64];
+    loop {
+        match rd.read(&mut tmp).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
 async fn fetch_and_cache_upstream_head(
     audio_url: &str,
     ua: &str,
     referer: Option<&str>,
     head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
+    head_fetch_lock: &Arc<Mutex<()>>,
 ) -> Option<UpstreamHeadCache> {
+    if let Some(existing) = head_cache.read().await.clone() {
+        return Some(existing);
+    }
+    let _guard = head_fetch_lock.lock().await;
     if let Some(existing) = head_cache.read().await.clone() {
         return Some(existing);
     }
     let range_req = format!("bytes=0-{}", PROXY_HEAD_CACHE_BYTES - 1);
     let resp = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(5),
         apply_optional_referer(
             stream_client()
                 .get(audio_url)
@@ -1747,7 +1798,7 @@ async fn fetch_and_cache_upstream_head(
     let mut prefix = Vec::with_capacity(target_prefix_len);
     let mut body_stream = resp.bytes_stream();
     while prefix.len() < target_prefix_len {
-        match tokio::time::timeout(Duration::from_secs(6), body_stream.next()).await {
+        match tokio::time::timeout(Duration::from_secs(4), body_stream.next()).await {
             Ok(Some(Ok(chunk))) => {
                 let need = target_prefix_len - prefix.len();
                 let take = need.min(chunk.len());
@@ -1759,16 +1810,16 @@ async fn fetch_and_cache_upstream_head(
             _ => break,
         }
     }
-    // Если апстрим оборвал head-поток на полпути, докачиваем недостающую часть до `target_prefix_len`
+    // Если апстрим оборвал head-поток на полпути, докачиваем недостающую часть (1 быстрая попытка)
     if let Some(t_len) = total_len {
         let want = (t_len as usize).min(PROXY_HEAD_CACHE_BYTES);
         let mut retries = 0u8;
-        while prefix.len() < want && retries < 3 {
+        while prefix.len() < want && retries < 1 {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(120)).await;
             let r_hdr = format!("bytes={}-{}", prefix.len(), want - 1);
             let Ok(Ok(r2)) = tokio::time::timeout(
-                Duration::from_secs(6),
+                Duration::from_secs(4),
                 apply_optional_referer(
                     stream_client()
                         .get(audio_url)
@@ -1788,7 +1839,7 @@ async fn fetch_and_cache_upstream_head(
             }
             let mut s2 = r2.bytes_stream();
             while prefix.len() < want {
-                match tokio::time::timeout(Duration::from_secs(6), s2.next()).await {
+                match tokio::time::timeout(Duration::from_secs(4), s2.next()).await {
                     Ok(Some(Ok(chunk))) if !chunk.is_empty() => {
                         let need = want - prefix.len();
                         let take = need.min(chunk.len());
@@ -1825,14 +1876,19 @@ async fn fetch_and_cache_upstream_head(
 /// - При обрыве апстрима на середине потока автоматически переподключается с точного `Range`,
 ///   чтобы iOS не выбрасывал `HTML5 код 2` (`MEDIA_ERR_NETWORK`).
 async fn stream_upstream_to_socket(
-    mut socket: TcpStream,
+    socket: TcpStream,
     audio_url: &str,
     ua: &str,
     referer: Option<&str>,
     head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
+    head_fetch_lock: &Arc<Mutex<()>>,
     range_hdr: Option<String>,
     head_only: bool,
 ) {
+    let (mut sock_rd, mut socket) = socket.into_split();
+    let client_closed = wait_client_disconnect(&mut sock_rd);
+    tokio::pin!(client_closed);
+
     let parsed_range = range_hdr.as_deref().and_then(parse_requested_byte_range);
 
     // 1. Быстрая обработка пробного запроса iOS `Range: bytes=0-1` и любых мелких диапазонов в первых 64 KB
@@ -1843,7 +1899,11 @@ async fn stream_upstream_to_socket(
                 if existing.is_some() {
                     existing
                 } else {
-                    fetch_and_cache_upstream_head(audio_url, ua, referer, head_cache).await
+                    tokio::select! {
+                        biased;
+                        _ = &mut client_closed => return,
+                        res = fetch_and_cache_upstream_head(audio_url, ua, referer, head_cache, head_fetch_lock) => res,
+                    }
                 }
             };
             if let Some(hc) = cached_opt {
@@ -1917,37 +1977,44 @@ async fn stream_upstream_to_socket(
                         referer,
                     )
                     .send();
-                    let mut resp = match tokio::time::timeout(Duration::from_secs(12), tail_req).await {
-                        Ok(Ok(r)) => r,
-                        _ => {
-                            reconnect_attempts += 1;
-                            if reconnect_attempts > 3 {
-                                eprintln!(
-                                    "[PROXY][err] tail connect failed after 3 retries at {offset}/{total}"
-                                );
-                                return;
+                    let mut resp = tokio::select! {
+                        biased;
+                        _ = &mut client_closed => return,
+                        res = tokio::time::timeout(Duration::from_secs(10), tail_req) => match res {
+                            Ok(Ok(r)) => r,
+                            _ => {
+                                reconnect_attempts += 1;
+                                if reconnect_attempts > 2 {
+                                    eprintln!(
+                                        "[PROXY][err] tail connect failed after retries at {offset}/{total}"
+                                    );
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                continue;
                             }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            continue;
                         }
                     };
                     if resp.status().as_u16() == 403 {
                         let bounded =
                             format!("bytes={offset}-{}", (offset + 1_048_575).min(total - 1));
-                        match tokio::time::timeout(
-                            Duration::from_secs(12),
-                            apply_optional_referer(
-                                stream_client()
-                                    .get(audio_url)
-                                    .header(USER_AGENT, ua)
-                                    .header(ACCEPT_ENCODING, "identity")
-                                    .header(RANGE, &bounded),
-                                referer,
-                            )
-                            .send(),
-                        )
-                        .await
-                        {
+                        let b_res = tokio::select! {
+                            biased;
+                            _ = &mut client_closed => return,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                apply_optional_referer(
+                                    stream_client()
+                                        .get(audio_url)
+                                        .header(USER_AGENT, ua)
+                                        .header(ACCEPT_ENCODING, "identity")
+                                        .header(RANGE, &bounded),
+                                    referer,
+                                )
+                                .send(),
+                            ) => res,
+                        };
+                        match b_res {
                             Ok(Ok(r2))
                                 if r2.status().is_success() || r2.status().as_u16() == 206 =>
                             {
@@ -1985,8 +2052,21 @@ async fn stream_upstream_to_socket(
                     let mut stream = resp.bytes_stream();
                     let mut progressed = false;
                     let mut stream_err = false;
-                    while let Some(item) = stream.next().await {
-                        let Ok(chunk) = item else {
+                    loop {
+                        let next_item = tokio::select! {
+                            biased;
+                            _ = &mut client_closed => return,
+                            res = tokio::time::timeout(Duration::from_secs(6), stream.next()) => match res {
+                                Ok(Some(item)) => item,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    eprintln!("[PROXY][timeout] tail chunk stalled 6s at {offset}/{total}");
+                                    stream_err = true;
+                                    break;
+                                }
+                            }
+                        };
+                        let Ok(chunk) = next_item else {
                             stream_err = true;
                             break;
                         };
@@ -2024,14 +2104,14 @@ async fn stream_upstream_to_socket(
                     }
                     if stream_err || !progressed {
                         reconnect_attempts += 1;
-                        if reconnect_attempts > 3 {
+                        if reconnect_attempts > 2 {
                             eprintln!(
-                                "[PROXY][err] tail stream dropped at {offset}/{total} after 3 reconnects"
+                                "[PROXY][err] tail stream dropped at {offset}/{total} after retries"
                             );
                             break;
                         }
                         eprintln!(
-                            "[PROXY][reconnect] tail retry={reconnect_attempts}/3 bytes={offset}-{}",
+                            "[PROXY][reconnect] tail retry={reconnect_attempts}/2 bytes={offset}-{}",
                             total - 1
                         );
                         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2187,8 +2267,13 @@ async fn stream_upstream_to_socket(
                 let mut skipped: u64 = 0;
                 let mut leftover: Vec<u8> = Vec::new();
                 while skipped < req_start {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
+                    let c_res = tokio::select! {
+                        biased;
+                        _ = &mut client_closed => return,
+                        res = tokio::time::timeout(Duration::from_secs(6), resp.chunk()) => res,
+                    };
+                    match c_res {
+                        Ok(Ok(Some(chunk))) => {
                             let need_skip = (req_start - skipped) as usize;
                             if chunk.len() <= need_skip {
                                 skipped += chunk.len() as u64;
@@ -2250,8 +2335,13 @@ async fn stream_upstream_to_socket(
                     sent += take as u64;
                 }
                 while max_bytes_opt.map(|m| sent < m).unwrap_or(true) {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
+                    let c_res = tokio::select! {
+                        biased;
+                        _ = &mut client_closed => return,
+                        res = tokio::time::timeout(Duration::from_secs(6), resp.chunk()) => res,
+                    };
+                    match c_res {
+                        Ok(Ok(Some(chunk))) => {
                             let take = max_bytes_opt
                                 .map(|m| ((m - sent) as usize).min(chunk.len()))
                                 .unwrap_or(chunk.len());
@@ -2400,8 +2490,13 @@ async fn stream_upstream_to_socket(
     // Потоковая отдача через `bytes_stream()` сразу без накопления буфера + попутное заполнение 64 KB head-кэша!
     // Проверяем первый чанк на HTML/JSON-ошибку до отправки HTTP-заголовков клиенту.
     let mut body_stream = resp.bytes_stream();
-    let Some(Ok(first_chunk)) = body_stream.next().await else {
-        eprintln!("[PROXY][err] empty/failed first chunk");
+    let first_item = tokio::select! {
+        biased;
+        _ = &mut client_closed => return,
+        res = tokio::time::timeout(Duration::from_secs(6), body_stream.next()) => res,
+    };
+    let Ok(Some(Ok(first_chunk))) = first_item else {
+        eprintln!("[PROXY][err] empty/failed/timeout first chunk");
         let _ = socket
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -2437,7 +2532,12 @@ async fn stream_upstream_to_socket(
     };
 
     while expected_total_bytes.map(|tot| sent_bytes < tot).unwrap_or(true) {
-        let Some(item) = body_stream.next().await else {
+        let next_res = tokio::select! {
+            biased;
+            _ = &mut client_closed => return,
+            res = tokio::time::timeout(Duration::from_secs(6), body_stream.next()) => res,
+        };
+        let Ok(Some(item)) = next_res else {
             break;
         };
         let Ok(chunk) = item else {
@@ -2526,7 +2626,12 @@ async fn stream_upstream_to_socket(
             };
             let mut s2 = r2.bytes_stream();
             while sent_bytes < tot {
-                let Some(item) = s2.next().await else {
+                let next_res = tokio::select! {
+                    biased;
+                    _ = &mut client_closed => return,
+                    res = tokio::time::timeout(Duration::from_secs(6), s2.next()) => res,
+                };
+                let Ok(Some(item)) = next_res else {
                     break;
                 };
                 let Ok(chunk) = item else {
@@ -9304,5 +9409,113 @@ mod tests {
         let full = super::resolve_audio_url("", "Брутто", "Ирландец (Freestyle)", 165_000).await;
         println!("LIVE_FULL={:?}", full.as_ref().map(|s| (&s.provider, &s.matched_id, &s.matched_title, &s.stream_url)));
         assert!(full.is_ok(), "resolve_audio_url failed: {:?}", full.err());
+    }
+
+    #[tokio::test]
+    async fn proxy_range_probe_and_tail_reconnect_works() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let total_len: usize = 81_920; // 80 KB (> 64 KB head cache)
+        let payload: Arc<Vec<u8>> = Arc::new((0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect());
+        let tail_hits = Arc::new(AtomicUsize::new(0));
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let payload_srv = payload.clone();
+        let tail_hits_srv = tail_hits.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let data = payload_srv.clone();
+                let hits = tail_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return; };
+                    if n == 0 { return; }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("range") { Some(v.trim().to_string()) } else { None }
+                    });
+                    let (start, end) = if let Some(rh) = range_hdr.as_deref() {
+                        if let Some((s, e_opt)) = super::parse_requested_byte_range(rh) {
+                            let s_u = (s as usize).min(data.len().saturating_sub(1));
+                            let e_u = e_opt.map(|e| (e as usize).min(data.len() - 1)).unwrap_or(data.len() - 1);
+                            (s_u, e_u)
+                        } else {
+                            (0, data.len() - 1)
+                        }
+                    } else {
+                        (0, data.len() - 1)
+                    };
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Simulate mid-stream drop on the first tail request right after 64 KB head
+                    if start == super::PROXY_HEAD_CACHE_BYTES && hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let partial = slice.len().min(4096);
+                        let _ = sock.write_all(&slice[..partial]).await;
+                        let _ = sock.flush().await;
+                        return;
+                    }
+                    let _ = sock.write_all(slice).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let upstream_url = format!("http://127.0.0.1:{mock_port}/audio.m4a");
+        let proxy_url = super::register_proxy_stream(upstream_url, "SpotiRustTest/1.0".into())
+            .await
+            .expect("proxy registered");
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
+            .build()
+            .unwrap();
+
+        // 1. iOS probe `Range: bytes=0-1`
+        let r1 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 206);
+        assert_eq!(
+            r1.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1/81920")
+        );
+        let b1 = r1.bytes().await.unwrap();
+        assert_eq!(&b1[..], &payload[0..2]);
+
+        // 2. Open range `Range: bytes=0-` must survive the mid-stream tail drop via Range reconnect
+        let r2 = client
+            .get(&proxy_url)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 206);
+        let b2 = r2.bytes().await.unwrap();
+        assert_eq!(b2.len(), total_len);
+        assert_eq!(&b2[..], &payload[..]);
+
+        srv_handle.abort();
     }
 }

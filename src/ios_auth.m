@@ -290,7 +290,10 @@ static NSMutableArray *gRemoteCommandTokens = nil;
 static BOOL gRemoteCommandsBound = NO;
 static BOOL gAudioSessionActivatedOnce = NO;
 static BOOL gLastKnownPlaying = NO;
-static double gNowPlayingUpdatedAt = 0.0;
+static uint64_t gActiveMediaGen = 0;
+static uint64_t gIgnoreMediaGen = 0;
+static NSString *gActiveTrackId = nil;
+static BOOL gTrackConfirmedPlaying = NO;
 static __weak WKWebView *gMainWebView = nil;
 static UIBackgroundTaskIdentifier gBgResolveTaskId = 0;
 static BOOL gBgResolveTaskActive = NO;
@@ -303,6 +306,23 @@ static uint64_t gNativeKeepAliveGen = 0;
 
 static void spotirust_activate_playback_session(BOOL forceReactivate);
 static void spotirust_ios_apply_now_playing_main(void);
+void spotirust_ios_media_set_track_metadata(
+    uint64_t gen,
+    const char * _Nullable track_id_utf8,
+    const char * _Nullable title_utf8,
+    const char * _Nullable artist_utf8,
+    const char * _Nullable album_utf8,
+    const char * _Nullable cover_url_utf8,
+    double duration_sec
+);
+void spotirust_ios_media_set_track_playback_ex(
+    uint64_t gen,
+    const char * _Nullable track_id_utf8,
+    int is_playing,
+    double position_sec,
+    double duration_sec,
+    int force_enforce
+);
 
 // Генерируем 1.8с 16-bit mono 8000 Hz PCM WAV (нулевые сэмплы = полная тишина при volume=1.0).
 // Нативный AVAudioPlayer работает в host-процессе независимо от WKWebView d0,
@@ -340,13 +360,21 @@ static NSData *spotirust_silent_wav_data(void) {
 }
 
 static void spotirust_ios_start_native_keep_alive_main(NSString * _Nullable reason) {
-    spotirust_activate_playback_session(YES);
+    // Тихий AVAudioPlayer-якорь нужен ТОЛЬКО в фоне во время сетевого resolve до старта d0.load().
+    // В foreground (UIApplicationStateActive) не запускаем конкурирующий AVAudioPlayer в host-процессе,
+    // чтобы не мешать выводу звука WKWebView (отдельный GPU/Media XPC-процесс).
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+        return;
+    }
+    if (!gAudioSessionActivatedOnce) {
+        spotirust_activate_playback_session(YES);
+    }
     if (!gSilentKeepAlivePlayer) {
         NSError *err = nil;
         AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:spotirust_silent_wav_data() error:&err];
         if (p && !err) {
             p.numberOfLoops = -1;
-            p.volume = 1.0;
+            p.volume = 0.01;
             [p prepareToPlay];
             gSilentKeepAlivePlayer = p;
         } else {
@@ -355,16 +383,16 @@ static void spotirust_ios_start_native_keep_alive_main(NSString * _Nullable reas
     }
     if (gSilentKeepAlivePlayer) {
         gSilentKeepAlivePlayer.numberOfLoops = -1;
-        gSilentKeepAlivePlayer.volume = 1.0;
+        gSilentKeepAlivePlayer.volume = 0.01;
         if (!gSilentKeepAlivePlayer.isPlaying) {
             [gSilentKeepAlivePlayer play];
         }
     }
     gNativeKeepAliveActive = YES;
     uint64_t myGen = ++gNativeKeepAliveGen;
-    NSLog(@"[KeepAlive] native AVAudioPlayer anchor active (reason=%@)", reason ?: @"switch");
-    // Страховочное автоотключение через 25с, чтобы якорь не работал бесконечно при фатальном сбое
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    NSLog(@"[KeepAlive] background AVAudioPlayer anchor active (reason=%@)", reason ?: @"switch");
+    // Страховочное автоотключение через 20с, чтобы якорь не работал бесконечно при фатальном сбое
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gNativeKeepAliveGen == myGen && gNativeKeepAliveActive) {
             gNativeKeepAliveActive = NO;
             if (gSilentKeepAlivePlayer && gSilentKeepAlivePlayer.isPlaying) {
@@ -547,31 +575,28 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         rcc.previousTrackCommand.enabled = YES;
         [gRemoteCommandTokens addObject:[rcc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
-            // Держим AVAudioSession, нативный Silent Keep-Alive (AVAudioPlayer), MPNowPlayingInfoCenter (rate=1.0)
-            // и SpotiRustBgResolve активными с t=0ms, чтобы iOS не ронял экран блокировки в «Нет аудио»!
+            // Сразу отсекаем запоздалые события старого трека (gIgnoreMediaGen), держим SpotiRustBgResolve
+            // и обновляем метаданные нового трека с rate=0.0 (до реального старта и роста currentTime на d0).
             void (^onMain)(void) = ^{
+                gIgnoreMediaGen = gActiveMediaGen;
+                gTrackConfirmedPlaying = NO;
+                gLastKnownPlaying = NO;
                 gSkipResolveInFlight = YES;
-                gLastKnownPlaying = YES;
                 spotirust_ios_begin_bg_resolve_task_main();
                 spotirust_activate_playback_session(YES);
                 spotirust_ios_start_native_keep_alive_main(@"lock_prev");
                 if (gPrevTrackInfo.count > 0 && [gPrevTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
                     [gNowPlayingInfo addEntriesFromDictionary:gPrevTrackInfo];
                     gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
-                    gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
                     if (gPrevCoverURL.length > 8 && gPrevArtworkImage) {
                         gNowPlayingCoverURL = [gPrevCoverURL copy];
                         gNowPlayingArtworkImage = gPrevArtworkImage;
                     }
                     [gPrevTrackInfo removeAllObjects];
                 }
-                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
                 spotirust_ios_apply_now_playing_main();
-                WKWebView *wv = gMainWebView;
-                if (wv) {
-                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.('prev')" completionHandler:nil];
-                }
             };
             if ([NSThread isMainThread]) {
                 onMain();
@@ -587,28 +612,25 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
         [gRemoteCommandTokens addObject:[rcc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent * _Nonnull event) {
             (void)event;
             void (^onMain)(void) = ^{
+                gIgnoreMediaGen = gActiveMediaGen;
+                gTrackConfirmedPlaying = NO;
+                gLastKnownPlaying = NO;
                 gSkipResolveInFlight = YES;
-                gLastKnownPlaying = YES;
                 spotirust_ios_begin_bg_resolve_task_main();
                 spotirust_activate_playback_session(YES);
                 spotirust_ios_start_native_keep_alive_main(@"lock_next");
                 if (gNextTrackInfo.count > 0 && [gNextTrackInfo[MPMediaItemPropertyTitle] length] > 0) {
                     [gNowPlayingInfo addEntriesFromDictionary:gNextTrackInfo];
                     gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
-                    gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
                     if (gNextCoverURL.length > 8 && gNextArtworkImage) {
                         gNowPlayingCoverURL = [gNextCoverURL copy];
                         gNowPlayingArtworkImage = gNextArtworkImage;
                     }
                     [gNextTrackInfo removeAllObjects];
                 }
-                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
                 spotirust_ios_apply_now_playing_main();
-                WKWebView *wv = gMainWebView;
-                if (wv) {
-                    [wv evaluateJavaScript:@"window.__spDeck?.prepareSwitch?.('next')" completionHandler:nil];
-                }
             };
             if ([NSThread isMainThread]) {
                 onMain();
@@ -634,6 +656,8 @@ static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
             (void)event;
             dispatch_async(dispatch_get_main_queue(), ^{
                 gSkipResolveInFlight = NO;
+                gTrackConfirmedPlaying = NO;
+                gLastKnownPlaying = NO;
                 spotirust_ios_stop_native_keep_alive_main(NO);
             });
             spotirust_enqueue_media_event(@"pause");
@@ -685,29 +709,11 @@ static void spotirust_ios_apply_now_playing_main(void) {
     info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
 
     NSNumber *rateNum = info[MPNowPlayingInfoPropertyPlaybackRate];
-    if (rateNum != nil) {
-        BOOL playingNow = (rateNum.doubleValue > 0.01);
-        info[MPNowPlayingInfoPropertyPlaybackRate] = playingNow ? @(1.0) : @(0.0);
-        if (playingNow && gNowPlayingUpdatedAt > 0.0) {
-            NSNumber *elNum = gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime];
-            if (elNum != nil) {
-                double dt = CFAbsoluteTimeGetCurrent() - gNowPlayingUpdatedAt;
-                if (dt > 0.0 && dt < 5.0) {
-                    double adjusted = elNum.doubleValue + dt;
-                    NSNumber *durNum = info[MPMediaItemPropertyPlaybackDuration];
-                    if (durNum != nil && durNum.doubleValue > 0.0 && adjusted > durNum.doubleValue) {
-                        adjusted = durNum.doubleValue;
-                    }
-                    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(adjusted);
-                }
-            }
-        }
-        center.nowPlayingInfo = [info copy];
-        if (@available(iOS 13.0, *)) {
-            center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
-        }
-    } else {
-        center.nowPlayingInfo = [info copy];
+    BOOL playingNow = (gTrackConfirmedPlaying && rateNum != nil && rateNum.doubleValue > 0.01);
+    info[MPNowPlayingInfoPropertyPlaybackRate] = playingNow ? @(1.0) : @(0.0);
+    center.nowPlayingInfo = [info copy];
+    if (@available(iOS 13.0, *)) {
+        center.playbackState = playingNow ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
     }
 }
 
@@ -804,7 +810,9 @@ void spotirust_ios_media_set_upcoming_metadata(
     });
 }
 
-void spotirust_ios_media_set_metadata(
+void spotirust_ios_media_set_track_metadata(
+    uint64_t gen,
+    const char * _Nullable track_id_utf8,
     const char * _Nullable title_utf8,
     const char * _Nullable artist_utf8,
     const char * _Nullable album_utf8,
@@ -812,12 +820,36 @@ void spotirust_ios_media_set_metadata(
     double duration_sec
 ) {
     spotirust_media_init_globals();
+    NSString *trackId = track_id_utf8 ? [NSString stringWithUTF8String:track_id_utf8] : @"";
     NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"";
     NSString *artist = artist_utf8 ? [NSString stringWithUTF8String:artist_utf8] : @"";
     NSString *album = album_utf8 ? [NSString stringWithUTF8String:album_utf8] : @"";
     NSString *coverUrl = cover_url_utf8 ? [NSString stringWithUTF8String:cover_url_utf8] : @"";
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (gen > 0) {
+            if (gen < gActiveMediaGen || (gIgnoreMediaGen > 0 && gen <= gIgnoreMediaGen)) {
+                return;
+            }
+            if (gen > gActiveMediaGen) {
+                gActiveMediaGen = gen;
+                gIgnoreMediaGen = 0;
+                gTrackConfirmedPlaying = NO;
+                gLastKnownPlaying = NO;
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
+                gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
+            }
+        } else if (gActiveMediaGen > 0 && trackId.length > 0 && gActiveTrackId.length > 0 && ![gActiveTrackId isEqualToString:trackId]) {
+            return;
+        }
+
+        if (trackId.length > 0) {
+            if (gen == 0 && gActiveTrackId.length > 0 && ![gActiveTrackId isEqualToString:trackId]) {
+                return;
+            }
+            gActiveTrackId = [trackId copy];
+        }
+
         BOOL titleChanged = (title.length > 0 && ![title isEqualToString:gNowPlayingInfo[MPMediaItemPropertyTitle]]);
         if (title.length > 0) gNowPlayingInfo[MPMediaItemPropertyTitle] = title;
         if (artist.length > 0) gNowPlayingInfo[MPMediaItemPropertyArtist] = artist;
@@ -827,16 +859,15 @@ void spotirust_ios_media_set_metadata(
         if (duration_sec > 0.0) gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
         if (titleChanged) {
             gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
-            gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
+            if (!gTrackConfirmedPlaying) {
+                gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
+            }
         }
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeAudio);
         gNowPlayingInfo[MPNowPlayingInfoPropertyIsLiveStream] = @(NO);
-        // При смене трека во время воспроизведения или скипа с экрана блокировки сохраняем playbackRate = 1.0,
-        // чтобы Dynamic Island и экран блокировки никогда не сбрасывались в «Нет аудио» или паузу во время буферизации.
-        if (gLastKnownPlaying || gSkipResolveInFlight || gNativeKeepAliveActive) {
-            gLastKnownPlaying = YES;
-            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(1.0);
+        if (!gTrackConfirmedPlaying) {
+            gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
         }
 
         if (coverUrl.length > 8 && [coverUrl isEqualToString:gNowPlayingCoverURL] && gNowPlayingArtworkImage) {
@@ -849,20 +880,14 @@ void spotirust_ios_media_set_metadata(
                     }];
         }
 
+        uint64_t expectedGen = gActiveMediaGen;
         spotirust_ios_enforce_remote_commands_main(NO);
         spotirust_ios_apply_now_playing_main();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (gActiveMediaGen != expectedGen) return;
             spotirust_ios_enforce_remote_commands_main(NO);
             spotirust_ios_apply_now_playing_main();
         });
-        if (gSkipResolveInFlight) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (gSkipResolveInFlight) {
-                    spotirust_ios_enforce_remote_commands_main(NO);
-                    spotirust_ios_apply_now_playing_main();
-                }
-            });
-        }
 
         if (coverUrl.length > 8 && ([coverUrl hasPrefix:@"https://"] || [coverUrl hasPrefix:@"http://"]) &&
             ![coverUrl isEqualToString:gNowPlayingCoverURL]) {
@@ -875,6 +900,7 @@ void spotirust_ios_media_set_metadata(
                     UIImage *img = [UIImage imageWithData:data];
                     if (!img) return;
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (gActiveMediaGen != expectedGen) return;
                         if (![gNowPlayingCoverURL isEqualToString:coverUrl]) return;
                         gNowPlayingArtworkImage = img;
                         gNowPlayingInfo[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc]
@@ -891,43 +917,87 @@ void spotirust_ios_media_set_metadata(
     });
 }
 
-void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
+void spotirust_ios_media_set_metadata(
+    const char * _Nullable title_utf8,
+    const char * _Nullable artist_utf8,
+    const char * _Nullable album_utf8,
+    const char * _Nullable cover_url_utf8,
+    double duration_sec
+) {
+    spotirust_ios_media_set_track_metadata(0, "", title_utf8, artist_utf8, album_utf8, cover_url_utf8, duration_sec);
+}
+
+void spotirust_ios_media_set_track_playback_ex(
+    uint64_t gen,
+    const char * _Nullable track_id_utf8,
+    int is_playing,
+    double position_sec,
+    double duration_sec,
+    int force_enforce
+) {
     spotirust_media_init_globals();
+    NSString *trackId = track_id_utf8 ? [NSString stringWithUTF8String:track_id_utf8] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (gen > 0) {
+            if (gen < gActiveMediaGen || (gIgnoreMediaGen > 0 && gen <= gIgnoreMediaGen)) {
+                return;
+            }
+            if (gen > gActiveMediaGen) {
+                gActiveMediaGen = gen;
+                gIgnoreMediaGen = 0;
+                gTrackConfirmedPlaying = NO;
+                if (trackId.length > 0) {
+                    gActiveTrackId = [trackId copy];
+                }
+            }
+        }
+        if (gen == gActiveMediaGen && gActiveTrackId.length > 0 && trackId.length > 0 && ![gActiveTrackId isEqualToString:trackId]) {
+            return;
+        }
+
         // IMPORTANT: NEVER call AVAudioSession setCategory repeatedly during active playback or
         // foreground transitions! Only initialize once if not yet activated.
         if (!gAudioSessionActivatedOnce) {
             spotirust_activate_playback_session(YES);
         }
 
-        int effectivePlaying = (is_playing != 0 || gSkipResolveInFlight || gNativeKeepAliveActive) ? 1 : 0;
+        if (is_playing == 0) {
+            gTrackConfirmedPlaying = NO;
+        }
+        int effectivePlaying = (is_playing != 0 && gTrackConfirmedPlaying) ? 1 : 0;
         gLastKnownPlaying = (effectivePlaying != 0);
         double safePos = (isfinite(position_sec) && position_sec >= 0.0) ? position_sec : 0.0;
         gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(safePos);
-        gNowPlayingUpdatedAt = CFAbsoluteTimeGetCurrent();
         gNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = effectivePlaying ? @(1.0) : @(0.0);
         if (isfinite(duration_sec) && duration_sec > 0.0) {
             gNowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = @(duration_sec);
         }
+        uint64_t expectedGen = gActiveMediaGen;
         spotirust_ios_enforce_remote_commands_main(NO);
         spotirust_ios_apply_now_playing_main();
 
         if (force_enforce) {
             // Re-apply MPRemoteCommandCenter (strictly |< and >|, zero skip/seek) + MPNowPlayingInfoCenter
-            // after WKWebView settles (300ms and 900ms) so Control Center, Lock Screen, and Dynamic Island stay synced!
+            // after WKWebView settles (300ms and 900ms), guarded by expectedGen!
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (gActiveMediaGen != expectedGen) return;
                 spotirust_ios_enforce_remote_commands_main(NO);
                 spotirust_ios_apply_now_playing_main();
             });
-            if (is_playing) {
+            if (effectivePlaying) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (gActiveMediaGen != expectedGen) return;
                     spotirust_ios_enforce_remote_commands_main(NO);
                     spotirust_ios_apply_now_playing_main();
                 });
             }
         }
     });
+}
+
+void spotirust_ios_media_set_playback_ex(int is_playing, double position_sec, double duration_sec, int force_enforce) {
+    spotirust_ios_media_set_track_playback_ex(0, "", is_playing, position_sec, duration_sec, force_enforce);
 }
 
 void spotirust_ios_haptic(int style) {
@@ -955,7 +1025,10 @@ void spotirust_ios_media_set_stopped(void) {
     spotirust_media_init_globals();
     dispatch_async(dispatch_get_main_queue(), ^{
         gLastKnownPlaying = NO;
+        gTrackConfirmedPlaying = NO;
         gSkipResolveInFlight = NO;
+        gActiveTrackId = nil;
+        gIgnoreMediaGen = gActiveMediaGen;
         spotirust_ios_stop_native_keep_alive_main(NO);
         spotirust_ios_end_bg_resolve_task_main();
         [gNowPlayingInfo removeAllObjects];
@@ -967,7 +1040,6 @@ void spotirust_ios_media_set_stopped(void) {
         gNextArtworkImage = nil;
         gPrevCoverURL = nil;
         gPrevArtworkImage = nil;
-        gNowPlayingUpdatedAt = 0.0;
         MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
         center.nowPlayingInfo = nil;
         if (@available(iOS 13.0, *)) {
@@ -1053,20 +1125,69 @@ void spotirust_ios_configure_audio(void) {
     NSString *type = [dict[@"type"] isKindOfClass:[NSString class]] ? dict[@"type"] : nil;
     if (!type) return;
 
+    uint64_t msgGen = [dict[@"gen"] respondsToSelector:@selector(unsignedLongLongValue)] ? [dict[@"gen"] unsignedLongLongValue] : 0;
+    NSString *msgTid = [dict[@"trackId"] isKindOfClass:[NSString class]] ? dict[@"trackId"] : @"";
+
     if ([type isEqualToString:@"mediaSync"]) {
+        if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
+            return;
+        }
+        if (msgGen == 0 && gActiveMediaGen > 0) {
+            return;
+        }
+        if (msgGen > gActiveMediaGen) {
+            gActiveMediaGen = msgGen;
+            gIgnoreMediaGen = 0;
+            gActiveTrackId = msgTid.length > 0 ? [msgTid copy] : nil;
+            gTrackConfirmedPlaying = NO;
+        } else if (gActiveTrackId.length > 0 && msgTid.length > 0 && ![gActiveTrackId isEqualToString:msgTid]) {
+            return;
+        }
+
         int playing = [dict[@"playing"] respondsToSelector:@selector(intValue)] ? [dict[@"playing"] intValue] : 0;
         double pos = [dict[@"pos"] respondsToSelector:@selector(doubleValue)] ? [dict[@"pos"] doubleValue] : 0.0;
         double dur = [dict[@"dur"] respondsToSelector:@selector(doubleValue)] ? [dict[@"dur"] doubleValue] : 0.0;
         int force = [dict[@"force"] respondsToSelector:@selector(intValue)] ? [dict[@"force"] intValue] : 0;
         int keepAlive = [dict[@"keepAlive"] respondsToSelector:@selector(intValue)] ? [dict[@"keepAlive"] intValue] : 0;
         int started = [dict[@"started"] respondsToSelector:@selector(intValue)] ? [dict[@"started"] intValue] : 0;
+        int notifyRustPause = [dict[@"notifyRustPause"] respondsToSelector:@selector(intValue)] ? [dict[@"notifyRustPause"] intValue] : 0;
+
+        BOOL hasPendingEvents = NO;
+        spotirust_media_init_globals();
+        [gMediaLock lock];
+        hasPendingEvents = (gMediaEventQueue.count > 0);
+        [gMediaLock unlock];
+
+        if (started && playing) {
+            gTrackConfirmedPlaying = YES;
+            gSkipResolveInFlight = NO;
+            spotirust_ios_stop_native_keep_alive_main(NO);
+            if (msgGen > 0) {
+                spotirust_enqueue_media_event([NSString stringWithFormat:@"deck_playing:%llu", msgGen]);
+            }
+            if (!hasPendingEvents) {
+                spotirust_ios_schedule_bg_task_grace_end_main();
+            }
+        } else if (!playing) {
+            gTrackConfirmedPlaying = NO;
+            if (!keepAlive) {
+                gSkipResolveInFlight = NO;
+                spotirust_ios_stop_native_keep_alive_main(NO);
+            }
+            if (notifyRustPause && msgGen > 0) {
+                spotirust_enqueue_media_event([NSString stringWithFormat:@"deck_paused:%llu", msgGen]);
+            }
+        }
+
         if (force) {
             NSString *title = [dict[@"title"] isKindOfClass:[NSString class]] ? dict[@"title"] : nil;
             if (title.length > 0) {
                 NSString *artist = [dict[@"artist"] isKindOfClass:[NSString class]] ? dict[@"artist"] : @"";
                 NSString *album = [dict[@"album"] isKindOfClass:[NSString class]] ? dict[@"album"] : @"";
                 NSString *cover = [dict[@"cover"] isKindOfClass:[NSString class]] ? dict[@"cover"] : @"";
-                spotirust_ios_media_set_metadata(
+                spotirust_ios_media_set_track_metadata(
+                    msgGen,
+                    msgTid.UTF8String,
                     title.UTF8String,
                     artist.UTF8String,
                     album.UTF8String,
@@ -1075,45 +1196,35 @@ void spotirust_ios_configure_audio(void) {
                 );
             }
         }
-        // Во время keep-alive переключения держим rate=1.0; явная пауза пользователя (playing=0 && !keepAlive)
-        // сбрасывает gSkipResolveInFlight и останавливает нативный keep-alive якорь немедленно.
-        if (!playing && !keepAlive) {
-            gSkipResolveInFlight = NO;
-            spotirust_ios_stop_native_keep_alive_main(NO);
-        } else if (keepAlive) {
-            spotirust_ios_start_native_keep_alive_main(@"mediaSync_ka");
-        }
-        int effectivePlaying = keepAlive ? 1 : playing;
-        spotirust_ios_media_set_playback_ex(effectivePlaying, pos, dur, force);
 
-        BOOL hasPendingEvents = NO;
-        spotirust_media_init_globals();
-        [gMediaLock lock];
-        hasPendingEvents = (gMediaEventQueue.count > 0);
-        [gMediaLock unlock];
-
-        // Закрываем SpotiRustBgResolve и нативный Silent Keep-Alive (с 200ms перекрытием)
-        // ТОЛЬКО после реального старта нового трека (started=1, keepAlive=0, очередь событий пуста)!
-        if (started && playing && !keepAlive && !hasPendingEvents) {
-            gSkipResolveInFlight = NO;
-            spotirust_ios_stop_native_keep_alive_main(YES);
-            spotirust_ios_schedule_bg_task_grace_end_main();
-        }
+        int effectivePlaying = (playing && gTrackConfirmedPlaying) ? 1 : 0;
+        spotirust_ios_media_set_track_playback_ex(msgGen, msgTid.UTF8String, effectivePlaying, pos, dur, force);
     } else if ([type isEqualToString:@"keepAliveStart"]) {
+        if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
+            return;
+        }
         NSString *reason = [dict[@"reason"] isKindOfClass:[NSString class]] ? dict[@"reason"] : @"js";
         gSkipResolveInFlight = YES;
-        gLastKnownPlaying = YES;
         spotirust_ios_begin_bg_resolve_task_main();
         spotirust_ios_start_native_keep_alive_main(reason);
     } else if ([type isEqualToString:@"keepAliveStop"]) {
+        if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
+            return;
+        }
         gSkipResolveInFlight = NO;
         spotirust_ios_stop_native_keep_alive_main(NO);
     } else if ([type isEqualToString:@"activateSession"]) {
         spotirust_activate_playback_session(YES);
     } else if ([type isEqualToString:@"beginBgTask"]) {
+        if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
+            return;
+        }
         gSkipResolveInFlight = YES;
         spotirust_ios_begin_bg_resolve_task_main();
     } else if ([type isEqualToString:@"endBgTask"]) {
+        if (msgGen > 0 && (msgGen < gActiveMediaGen || (gIgnoreMediaGen > 0 && msgGen <= gIgnoreMediaGen))) {
+            return;
+        }
         BOOL hasPendingEvents = NO;
         spotirust_media_init_globals();
         [gMediaLock lock];
@@ -1248,7 +1359,7 @@ void spotirust_ios_configure_audio(void) {
                             // Отложенно (после завершения UIKit-перехода в Default RunLoop Mode):
                             // НЕ трогаем TaoUIView0, НЕ вызываем layoutIfNeeded/setNeedsDisplay/reload!
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                if (gLastKnownPlaying || gSkipResolveInFlight || gNativeKeepAliveActive) {
+                                if (!gAudioSessionActivatedOnce) {
                                     spotirust_activate_playback_session(YES);
                                 }
                                 spotirust_ios_enforce_remote_commands_main(NO);

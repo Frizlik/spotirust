@@ -12,6 +12,10 @@ pub enum MediaKeyEvent {
     OsInterruptResume,
     #[allow(dead_code)]
     AppDidBecomeActive,
+    #[allow(dead_code)]
+    DeckPlaying(u64),
+    #[allow(dead_code)]
+    DeckPaused(u64),
     Toggle,
     Next,
     Previous,
@@ -30,6 +34,7 @@ pub fn poll_events() -> Vec<MediaKeyEvent> {
 }
 
 /// Updates the OS media overlay metadata (title, artist, album, cover art, duration).
+#[allow(dead_code)]
 pub fn set_metadata(
     title: &str,
     artist: &str,
@@ -37,7 +42,20 @@ pub fn set_metadata(
     cover_url: &str,
     duration_sec: u64,
 ) {
-    imp::set_metadata(title, artist, album, cover_url, duration_sec);
+    imp::set_track_metadata(0, "", title, artist, album, cover_url, duration_sec);
+}
+
+/// Generation-guarded metadata update so stale track metadata can never overwrite a newer track.
+pub fn set_track_metadata(
+    gen: u64,
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    cover_url: &str,
+    duration_sec: u64,
+) {
+    imp::set_track_metadata(gen, track_id, title, artist, album, cover_url, duration_sec);
 }
 
 /// Pre-caches next (`is_next = true`) or previous (`is_next = false`) track metadata & cover art
@@ -55,14 +73,35 @@ pub fn set_upcoming_metadata(
 }
 
 /// Updates the OS media playback state and timeline position (in seconds).
+#[allow(dead_code)]
 pub fn set_playback(is_playing: bool, position_sec: f64) {
     imp::set_playback(is_playing, position_sec);
 }
 
 /// Updates playback state, position, optional duration, and (on iOS) optionally re-asserts
 /// MPRemoteCommandCenter + MPNowPlayingInfoCenter priority over WKWebView after short delays.
+#[allow(dead_code)]
 pub fn set_playback_ex(is_playing: bool, position_sec: f64, duration_sec: f64, force_enforce: bool) {
-    imp::set_playback_ex(is_playing, position_sec, duration_sec, force_enforce);
+    imp::set_track_playback(0, "", is_playing, position_sec, duration_sec, force_enforce);
+}
+
+/// Generation-guarded playback state update (strictly tied to active `gen` and `track_id`).
+pub fn set_track_playback(
+    gen: u64,
+    track_id: &str,
+    is_playing: bool,
+    position_sec: f64,
+    duration_sec: f64,
+    force_enforce: bool,
+) {
+    imp::set_track_playback(
+        gen,
+        track_id,
+        is_playing,
+        position_sec,
+        duration_sec,
+        force_enforce,
+    );
 }
 
 /// Marks media playback as stopped in the OS media overlay.
@@ -166,7 +205,9 @@ mod imp {
         }
     }
 
-    pub fn set_metadata(
+    pub fn set_track_metadata(
+        _gen: u64,
+        _track_id: &str,
         title: &str,
         artist: &str,
         album: &str,
@@ -201,7 +242,9 @@ mod imp {
         });
     }
 
-    pub fn set_playback_ex(
+    pub fn set_track_playback(
+        _gen: u64,
+        _track_id: &str,
         is_playing: bool,
         position_sec: f64,
         _duration_sec: f64,
@@ -473,7 +516,9 @@ mod imp {
 
     extern "C" {
         fn spotirust_ios_media_init();
-        fn spotirust_ios_media_set_metadata(
+        fn spotirust_ios_media_set_track_metadata(
+            gen: u64,
+            track_id_utf8: *const c_char,
             title_utf8: *const c_char,
             artist_utf8: *const c_char,
             album_utf8: *const c_char,
@@ -489,7 +534,9 @@ mod imp {
             duration_sec: f64,
         );
         fn spotirust_ios_media_set_playback(is_playing: c_int, position_sec: f64);
-        fn spotirust_ios_media_set_playback_ex(
+        fn spotirust_ios_media_set_track_playback_ex(
+            gen: u64,
+            track_id_utf8: *const c_char,
             is_playing: c_int,
             position_sec: f64,
             duration_sec: f64,
@@ -531,11 +578,25 @@ mod imp {
                 "next" => Some(MediaKeyEvent::Next),
                 "prev" => Some(MediaKeyEvent::Previous),
                 "stop" => Some(MediaKeyEvent::Stop),
-                other => other
-                    .strip_prefix("seek:")
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(MediaKeyEvent::SeekTo),
+                other => {
+                    if let Some(g) = other
+                        .strip_prefix("deck_playing:")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(MediaKeyEvent::DeckPlaying(g))
+                    } else if let Some(g) = other
+                        .strip_prefix("deck_paused:")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(MediaKeyEvent::DeckPaused(g))
+                    } else {
+                        other
+                            .strip_prefix("seek:")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .map(MediaKeyEvent::SeekTo)
+                    }
+                }
             };
             if let Some(ev) = mapped {
                 out.push(ev);
@@ -544,13 +605,18 @@ mod imp {
         out
     }
 
-    pub fn set_metadata(
+    pub fn set_track_metadata(
+        gen: u64,
+        track_id: &str,
         title: &str,
         artist: &str,
         album: &str,
         cover_url: &str,
         duration_sec: u64,
     ) {
+        let Ok(c_tid) = CString::new(track_id) else {
+            return;
+        };
         let Ok(c_title) = CString::new(title) else {
             return;
         };
@@ -564,7 +630,9 @@ mod imp {
             return;
         };
         unsafe {
-            spotirust_ios_media_set_metadata(
+            spotirust_ios_media_set_track_metadata(
+                gen,
+                c_tid.as_ptr(),
                 c_title.as_ptr(),
                 c_artist.as_ptr(),
                 c_album.as_ptr(),
@@ -612,14 +680,21 @@ mod imp {
         }
     }
 
-    pub fn set_playback_ex(
+    pub fn set_track_playback(
+        gen: u64,
+        track_id: &str,
         is_playing: bool,
         position_sec: f64,
         duration_sec: f64,
         force_enforce: bool,
     ) {
+        let Ok(c_tid) = CString::new(track_id) else {
+            return;
+        };
         unsafe {
-            spotirust_ios_media_set_playback_ex(
+            spotirust_ios_media_set_track_playback_ex(
+                gen,
+                c_tid.as_ptr(),
                 if is_playing { 1 } else { 0 },
                 position_sec,
                 duration_sec,
@@ -784,7 +859,9 @@ mod imp {
         }
     }
 
-    pub fn set_metadata(
+    pub fn set_track_metadata(
+        _gen: u64,
+        _track_id: &str,
         title: &str,
         artist: &str,
         album: &str,
@@ -831,7 +908,9 @@ mod imp {
         s.seq = s.seq.wrapping_add(1);
     }
 
-    pub fn set_playback_ex(
+    pub fn set_track_playback(
+        _gen: u64,
+        _track_id: &str,
         is_playing: bool,
         position_sec: f64,
         duration_sec: f64,
@@ -874,7 +953,9 @@ mod imp {
         Vec::new()
     }
 
-    pub fn set_metadata(
+    pub fn set_track_metadata(
+        _gen: u64,
+        _track_id: &str,
         _title: &str,
         _artist: &str,
         _album: &str,
@@ -895,7 +976,9 @@ mod imp {
 
     pub fn set_playback(_is_playing: bool, _position_sec: f64) {}
 
-    pub fn set_playback_ex(
+    pub fn set_track_playback(
+        _gen: u64,
+        _track_id: &str,
         _is_playing: bool,
         _position_sec: f64,
         _duration_sec: f64,

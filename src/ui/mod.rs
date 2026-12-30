@@ -982,126 +982,131 @@ impl AppState {
         preloaded_prev_id_sig.set(String::new());
         let _ = document::eval("window.__spDeck?.clearPreload()");
 
-        // Параллельно предзагружаем предыдущий трек (`idx - 1`) для мгновенного скипа назад с экрана блокировки
-        if let Some(ptr) = prev_tr {
-            let play_gen_prev = play_gen;
-            spawn_forever(async move {
-                if let Some(prev_sourced) = audio_source::pre_resolve_track(
-                    &ptr.id,
-                    &ptr.artist,
-                    &ptr.title,
-                    ptr.duration_ms,
-                )
-                .await
-                {
-                    if { *play_gen_prev.read() } != gen {
-                        return;
-                    }
-                    let badge =
-                        audio_source::AudioProvider::badge_label_from_str(&prev_sourced.provider);
-                    prev_badge_sig.set(badge.to_string());
-                    preloaded_prev_id_sig.set(ptr.id.clone());
-                    eprintln!(
-                        "[Preload] ready track=\"{} - {}\" id={} dir=prev provider={}",
-                        ptr.artist, ptr.title, ptr.id, prev_sourced.provider
-                    );
-                    if let (Ok(pjson), Ok(ptid_json)) = (
-                        serde_json::to_string(&prev_sourced),
-                        serde_json::to_string(&ptr.id),
-                    ) {
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.preloadPrev({pjson}, {gen}, {ptid_json})"
-                        ));
-                    }
-                }
-            });
-        }
+        // Объединяем предзагрузку `prev` и `next` в единый отменяемый `preload_task`,
+        // чтобы при переключении трека `cancel_playback_tasks()` мгновенно отменял обе задачи.
+        let need_autoplay_tail = next_tr.is_some() && next_tr_2.is_none() && *self.autoplay_wave.read();
+        let cur_for_tail = if need_autoplay_tail {
+            next_tr.clone()
+        } else {
+            None
+        };
+        let tok_for_tail = { self.token.read().clone() };
+        let is_wave_tail = { self.active_playlist_id.read().as_str() == "wave" };
+        let provider_gen_tail = self.provider_gen;
+        let pgen_tail = { *provider_gen_tail.read() };
+        let mut queue_sig_tail = self.queue;
 
-        if let Some(tr) = next_tr {
-            let need_autoplay_tail = next_tr_2.is_none() && *self.autoplay_wave.read();
-            let cur_for_tail = if need_autoplay_tail {
-                Some(tr.clone())
-            } else {
-                None
-            };
-            let tok_for_tail = { self.token.read().clone() };
-            let is_wave_tail = { self.active_playlist_id.read().as_str() == "wave" };
-            let provider_gen_tail = self.provider_gen;
-            let pgen_tail = { *provider_gen_tail.read() };
-            let mut queue_sig_tail = self.queue;
-
+        if prev_tr.is_some() || next_tr.is_some() {
             let task = spawn_forever(async move {
-                // Параллельно в фоне сразу прогреваем трек `idx + 2` в кэше (45 мин TTL)
-                if let Some(tr2) = next_tr_2 {
-                    tokio::spawn(async move {
-                        if let Some(s2) = audio_source::pre_resolve_track(
-                            &tr2.id,
-                            &tr2.artist,
-                            &tr2.title,
-                            tr2.duration_ms,
+                let prev_fut = async move {
+                    if let Some(ptr) = prev_tr {
+                        if let Some(prev_sourced) = audio_source::pre_resolve_track(
+                            &ptr.id,
+                            &ptr.artist,
+                            &ptr.title,
+                            ptr.duration_ms,
                         )
                         .await
                         {
-                            eprintln!(
-                                "[Preload] ready track=\"{} - {}\" id={} dir=next2 provider={}",
-                                tr2.artist, tr2.title, tr2.id, s2.provider
+                            if { *play_gen.read() } != gen {
+                                return;
+                            }
+                            let badge = audio_source::AudioProvider::badge_label_from_str(
+                                &prev_sourced.provider,
                             );
-                        }
-                    });
-                }
-
-                if let Some(next_sourced) = audio_source::pre_resolve_track(
-                    &tr.id,
-                    &tr.artist,
-                    &tr.title,
-                    tr.duration_ms,
-                )
-                .await
-                {
-                    if { *play_gen.read() } != gen {
-                        return;
-                    }
-                    let badge =
-                        audio_source::AudioProvider::badge_label_from_str(&next_sourced.provider);
-                    next_badge_sig.set(badge.to_string());
-                    preloaded_id_sig.set(tr.id.clone());
-                    eprintln!(
-                        "[Preload] ready track=\"{} - {}\" id={} dir=next provider={}",
-                        tr.artist, tr.title, tr.id, next_sourced.provider
-                    );
-                    if let (Ok(njson), Ok(tid_json)) = (
-                        serde_json::to_string(&next_sourced),
-                        serde_json::to_string(&tr.id),
-                    ) {
-                        let _ = document::eval(&format!(
-                            "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
-                        ));
-                    }
-                }
-
-                // Когда очередь подходит к последнему треку и включено «Радио по треку» (Autoplay),
-                // заранее подтягиваем похожие треки (провайдер или Deezer related tracks) в хвост очереди.
-                if let Some(seed_tr) = cur_for_tail {
-                    let existing_snap = { queue_sig_tail.read().clone() };
-                    let more = library::get_autoplay_recommendations(
-                        &seed_tr,
-                        tok_for_tail.as_ref(),
-                        is_wave_tail,
-                        &existing_snap,
-                    )
-                    .await;
-                    if { *play_gen.read() } == gen
-                        && { *provider_gen_tail.read() } == pgen_tail
-                        && !more.is_empty()
-                    {
-                        let mut q = { queue_sig_tail.read().clone() };
-                        let unique_more = yandex::dedup_tracks_against(more, &q);
-                        if !unique_more.is_empty() {
-                            q.extend(unique_more);
-                            queue_sig_tail.set(q);
+                            prev_badge_sig.set(badge.to_string());
+                            preloaded_prev_id_sig.set(ptr.id.clone());
+                            eprintln!(
+                                "[Preload] ready track=\"{} - {}\" id={} dir=prev provider={}",
+                                ptr.artist, ptr.title, ptr.id, prev_sourced.provider
+                            );
+                            if let (Ok(pjson), Ok(ptid_json)) = (
+                                serde_json::to_string(&prev_sourced),
+                                serde_json::to_string(&ptr.id),
+                            ) {
+                                let _ = document::eval(&format!(
+                                    "window.__spDeck?.preloadPrev({pjson}, {gen}, {ptid_json})"
+                                ));
+                            }
                         }
                     }
-                }
+                };
+
+                let next_fut = async move {
+                    if let Some(tr) = next_tr {
+                        if let Some(tr2) = next_tr_2 {
+                            tokio::spawn(async move {
+                                if let Some(s2) = audio_source::pre_resolve_track(
+                                    &tr2.id,
+                                    &tr2.artist,
+                                    &tr2.title,
+                                    tr2.duration_ms,
+                                )
+                                .await
+                                {
+                                    eprintln!(
+                                        "[Preload] ready track=\"{} - {}\" id={} dir=next2 provider={}",
+                                        tr2.artist, tr2.title, tr2.id, s2.provider
+                                    );
+                                }
+                            });
+                        }
+
+                        if let Some(next_sourced) = audio_source::pre_resolve_track(
+                            &tr.id,
+                            &tr.artist,
+                            &tr.title,
+                            tr.duration_ms,
+                        )
+                        .await
+                        {
+                            if { *play_gen.read() } != gen {
+                                return;
+                            }
+                            let badge = audio_source::AudioProvider::badge_label_from_str(
+                                &next_sourced.provider,
+                            );
+                            next_badge_sig.set(badge.to_string());
+                            preloaded_id_sig.set(tr.id.clone());
+                            eprintln!(
+                                "[Preload] ready track=\"{} - {}\" id={} dir=next provider={}",
+                                tr.artist, tr.title, tr.id, next_sourced.provider
+                            );
+                            if let (Ok(njson), Ok(tid_json)) = (
+                                serde_json::to_string(&next_sourced),
+                                serde_json::to_string(&tr.id),
+                            ) {
+                                let _ = document::eval(&format!(
+                                    "window.__spDeck?.preloadNext({njson}, {gen}, {tid_json})"
+                                ));
+                            }
+                        }
+
+                        if let Some(seed_tr) = cur_for_tail {
+                            let existing_snap = { queue_sig_tail.read().clone() };
+                            let more = library::get_autoplay_recommendations(
+                                &seed_tr,
+                                tok_for_tail.as_ref(),
+                                is_wave_tail,
+                                &existing_snap,
+                            )
+                            .await;
+                            if { *play_gen.read() } == gen
+                                && { *provider_gen_tail.read() } == pgen_tail
+                                && !more.is_empty()
+                            {
+                                let mut q = { queue_sig_tail.read().clone() };
+                                let unique_more = yandex::dedup_tracks_against(more, &q);
+                                if !unique_more.is_empty() {
+                                    q.extend(unique_more);
+                                    queue_sig_tail.set(q);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                tokio::join!(prev_fut, next_fut);
             });
             preload_slot.set(task);
         } else if *self.autoplay_wave.read() {
@@ -1501,6 +1506,7 @@ impl AppState {
 
     pub fn sync_external_presence(&self, elapsed_sec: f64) {
         let playing = { *self.is_playing.read() };
+        let gen = { *self.play_gen.read() };
         let cur_tr_opt = { self.current_track.read().clone() };
         let rpc_on = { *self.discord_rpc_enabled.read() };
         if let Some(tr) = cur_tr_opt {
@@ -1509,18 +1515,28 @@ impl AppState {
             let artist_js = serde_json::to_string(&tr.artist).unwrap_or_else(|_| "\"\"".into());
             let album_js = serde_json::to_string(&tr.album_name).unwrap_or_else(|_| "\"\"".into());
             let cover_js = serde_json::to_string(&tr.cover_url).unwrap_or_else(|_| "\"\"".into());
+            let tid_js = serde_json::to_string(&tr.id).unwrap_or_else(|_| "\"\"".into());
             let playing_js = if playing { "true" } else { "false" };
             let _ = document::eval(&format!(
-                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, {playing_js})"
+                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, {playing_js}, {gen}, {tid_js})"
             ));
-            media_controls::set_metadata(
+            media_controls::set_track_metadata(
+                gen,
+                &tr.id,
                 &tr.title,
                 &tr.artist,
                 &tr.album_name,
                 &tr.cover_url,
                 dur_sec,
             );
-            media_controls::set_playback(playing, elapsed_sec);
+            media_controls::set_track_playback(
+                gen,
+                &tr.id,
+                playing,
+                elapsed_sec,
+                dur_sec as f64,
+                playing,
+            );
             let widget_recent = self.build_widget_recents();
             let widget_accent = match self.ui_theme.read().as_str() {
                 "ocean" => "#38BDF8",
@@ -2193,6 +2209,7 @@ impl AppState {
         let mut current_audio_source = self.current_audio_source;
         let mut current_audio_badge = self.current_audio_badge;
         let mut is_playing = self.is_playing;
+        let mut is_loading_track = self.is_loading_track;
         let mut play_gen = self.play_gen;
         let mut resolve_slot = self.resolve_task;
         let state = *self;
@@ -2200,18 +2217,27 @@ impl AppState {
         modal.set(false);
         let gen = { play_gen.read().wrapping_add(1) };
         play_gen.set(gen);
+        is_loading_track.set(true);
+        is_playing.set(false);
+        media_controls::begin_bg_resolve_task();
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
         let _ = document::eval(&format!(
             "window.__spDeck?.stopAll({gen}, {tid_json})"
         ));
+        self.sync_external_presence(0.0);
         self.show_toast(format!("Переключаю на: {}...", cand.title), false);
 
         let task = spawn_forever(async move {
-            match audio_source::resolve_override_candidate(&track.id, &cand).await {
-                Ok(sourced) => {
-                    if { *play_gen.read() } != gen {
-                        return;
-                    }
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                audio_source::resolve_override_candidate(&track.id, &cand),
+            )
+            .await;
+            if { *play_gen.read() } != gen {
+                return;
+            }
+            match res {
+                Ok(Ok(sourced)) => {
                     state.refresh_cached_ids();
                     if let Ok(sjson) = serde_json::to_string(&sourced) {
                         let badge = audio_source::AudioProvider::badge_label_from_str(&sourced.provider);
@@ -2220,7 +2246,6 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json})"
                         ));
-                        is_playing.set(true);
                         state.show_toast(format!("Источник сохранён: {badge}"), false);
                         if { *state.auto_cache_audio.read() } && badge != "Офлайн" {
                             let lim = { *state.audio_cache_limit_mb.read() };
@@ -2230,11 +2255,54 @@ impl AppState {
                                 lim,
                             );
                         }
+                    } else {
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
+                        state.sync_external_presence(0.0);
+                        return;
                     }
                     state.preload_upcoming_track();
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    if { *play_gen.read() } == gen && { *is_loading_track.read() } {
+                        let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
+                            is_loading_track.set(false);
+                            is_playing.set(true);
+                            return;
+                        };
+                        if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
+                            return;
+                        }
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
+                        let _ = document::eval(&format!(
+                            "window.__spDeck?.stopAll({gen}, '')"
+                        ));
+                        state.sync_external_presence(0.0);
+                        let msg = if diag.is_empty() {
+                            "Таймаут запуска выбранной версии (15с, этап: audio.play).".to_string()
+                        } else {
+                            format!("Таймаут запуска выбранной версии (15с, этап: audio.play, {diag}).")
+                        };
+                        state.show_toast(msg, true);
+                    }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
+                    is_loading_track.set(false);
+                    is_playing.set(false);
+                    media_controls::end_bg_resolve_task();
+                    let _ = document::eval(&format!("window.__spDeck?.stopAll({gen}, '')"));
+                    state.sync_external_presence(0.0);
                     state.show_toast(format!("Не удалось загрузить версию: {e}"), true);
+                }
+                Err(_) => {
+                    is_loading_track.set(false);
+                    is_playing.set(false);
+                    media_controls::end_bg_resolve_task();
+                    let _ = document::eval(&format!("window.__spDeck?.stopAll({gen}, '')"));
+                    state.sync_external_presence(0.0);
+                    state.show_toast("Таймаут загрузки выбранной версии (15с).", true);
                 }
             }
         });
@@ -3111,10 +3179,12 @@ impl AppState {
         play_gen.set(gen);
         self.clear_loop_ab();
 
-        // Оптимистичный UI (0 мс): мгновенно обновляем обложку, название, артиста, активную строку и индикатор загрузки
+        // Оптимистичный UI (0 мс): мгновенно обновляем обложку, название, артиста, активную строку и спиннер загрузки.
+        // Статус `is_playing` ставим в `false` до реального события `playing` и роста `currentTime` на `d0`!
         current_idx.set(Some(actual_idx));
         current_track.set(Some(track.clone()));
         is_loading_track.set(true);
+        is_playing.set(false);
         current_lyrics.set(None);
         lyrics_loading.set(true);
         translated_lyrics.set(None);
@@ -3159,26 +3229,34 @@ impl AppState {
         let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
         self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
         // При старте нового трека сразу заполняем и нативный MPNowPlayingInfoCenter, и WKWebView
-        // navigator.mediaSession (metadata + |< / >| без ±15с), чтобы никогда не мигал «Dioxus app».
+        // navigator.mediaSession (metadata + |< / >| без ±15с) с актуальным gen/track_id и playbackRate = 0.0
+        // до реального старта d0 и роста currentTime — без ложного статуса «играет» и без сброса в «Нет аудио».
         {
             let title_js = serde_json::to_string(&track.title).unwrap_or_else(|_| "\"\"".into());
             let artist_js = serde_json::to_string(&track.artist).unwrap_or_else(|_| "\"\"".into());
             let album_js = serde_json::to_string(&track.album_name).unwrap_or_else(|_| "\"\"".into());
             let cover_js = serde_json::to_string(&track.cover_url).unwrap_or_else(|_| "\"\"".into());
             let _ = document::eval(&format!(
-                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, true)"
+                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, false, {gen}, {tid_json})"
             ));
         }
-        media_controls::set_metadata(
+        media_controls::set_track_metadata(
+            gen,
+            &track.id,
             &track.title,
             &track.artist,
             &track.album_name,
             &track.cover_url,
             track.duration_ms / 1000,
         );
-        // Сразу закрепляем MPNowPlayingInfoCenter в состоянии Playing (rate=1.0, elapsed=0.0, duration)
-        // даже при кэш-миссе — чтобы экран блокировки никогда не сбрасывался в «Нет аудио» или `--:--`!
-        media_controls::set_playback_ex(true, 0.0, (track.duration_ms as f64) / 1000.0, true);
+        media_controls::set_track_playback(
+            gen,
+            &track.id,
+            false,
+            0.0,
+            (track.duration_ms as f64) / 1000.0,
+            true,
+        );
 
         let bg_clip_ui_on = { *self.bg_clip_ui_enabled.read() };
         if bg_clip_ui_on
@@ -3240,8 +3318,6 @@ impl AppState {
                     preloaded_badge_snap.as_str()
                 }
             ));
-            is_playing.set(true);
-            state.sync_external_presence(0.0);
             state.preload_upcoming_track();
             state.schedule_post_play_preload_check(gen);
 
@@ -3300,6 +3376,7 @@ impl AppState {
                             let _ = document::eval(&format!(
                                 "window.__spDeck?.stopAll({gen}, '')"
                             ));
+                            state.sync_external_presence(0.0);
                             let msg = if diag.is_empty() {
                                 "Таймаут запуска аудио (15с, этап: audio.play).".to_string()
                             } else {
@@ -3318,6 +3395,7 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
+                        state.sync_external_presence(0.0);
                         state.show_toast(e, true);
                     }
                     Err(_) => {
@@ -3330,6 +3408,7 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
+                        state.sync_external_presence(0.0);
                         state.show_toast("Таймаут поиска аудиопотока (15с, этап: resolve).", true);
                     }
                 }
@@ -3350,8 +3429,9 @@ impl AppState {
         };
         let gen = { *self.play_gen.read() };
         let mut is_loading_track = self.is_loading_track;
-        // НЕ сбрасываем `is_playing` в false — на iOS тихий keep-alive держит сессию живой до старта URL!
+        let mut is_playing = self.is_playing;
         is_loading_track.set(true);
+        is_playing.set(false);
         Self::cancel_task_slot(self.resolve_task);
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
         self.spawn_resolve_for_track(track, gen, tid_json);
@@ -3400,8 +3480,6 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.playNow({sourced_json}, {gen}, 0, {resolve_ms}, {tid_json})"
                         ));
-                        is_playing.set(true);
-                        state.sync_external_presence(0.0);
 
                         let auto_cache = { *state.auto_cache_audio.read() };
                         if auto_cache && badge != "Офлайн" {
@@ -3422,6 +3500,7 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
+                        state.sync_external_presence(0.0);
                         state.show_toast("Ошибка сериализации аудиопотока.", true);
                         return;
                     }
@@ -3430,7 +3509,7 @@ impl AppState {
                     state.preload_upcoming_track();
                     state.schedule_post_play_preload_check(gen);
 
-                    // Гарантированный сторожевой таймер 15с на этап audio.play (покрывает медленный LTE + 5.5с reload)
+                    // Гарантированный сторожевой таймер 15с на этап audio.play (покрывает медленный LTE + 3с silent-hang reload)
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
@@ -3447,6 +3526,7 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
+                        state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
                             "Таймаут запуска аудио (15с, этап: audio.play). Попробуй ещё раз."
                                 .to_string()
@@ -3465,6 +3545,7 @@ impl AppState {
                     let _ = document::eval(&format!(
                         "window.__spDeck?.stopAll({gen}, '')"
                     ));
+                    state.sync_external_presence(0.0);
                     state.show_toast(e, true);
                 }
                 Err(_) => {
@@ -3474,6 +3555,7 @@ impl AppState {
                     let _ = document::eval(&format!(
                         "window.__spDeck?.stopAll({gen}, '')"
                     ));
+                    state.sync_external_presence(0.0);
                     state.show_toast(
                         "Таймаут загрузки трека (15с, этап: resolve). Источники не ответили.",
                         true,
@@ -3576,6 +3658,8 @@ impl AppState {
         let tdur = track.duration_ms;
         let mut loading_sig = state.is_loading_track;
         loading_sig.set(true);
+        is_playing.set(false);
+        state.sync_external_presence(resume_sec);
 
         let task = spawn_forever(async move {
             let retry_res = tokio::time::timeout(
@@ -3604,8 +3688,12 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.playNow({sourced_json}, {cur_gen}, {resume_sec:.1}, 0, {tid_json_retry})"
                         ));
-                        is_playing.set(true);
-                        state.sync_external_presence(resume_sec);
+                    } else {
+                        loading_sig.set(false);
+                        is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
+                        state.sync_external_presence(0.0);
+                        return;
                     }
                     state.preload_upcoming_track();
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -3624,6 +3712,7 @@ impl AppState {
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({cur_gen}, '')"
                         ));
+                        state.sync_external_presence(0.0);
                         let msg = if diag.is_empty() {
                             "Таймаут запуска аудио после смены источника (15с, этап: audio.play)."
                                 .to_string()
@@ -4807,7 +4896,33 @@ impl AppState {
 
     pub fn toggle_play(&self) {
         media_controls::trigger_haptic(0);
+        if *self.is_loading_track.read() {
+            self.cancel_playback_tasks();
+            let mut play_gen = self.play_gen;
+            let next_gen = play_gen.read().wrapping_add(1);
+            play_gen.set(next_gen);
+            let mut loading = self.is_loading_track;
+            let mut playing = self.is_playing;
+            loading.set(false);
+            playing.set(false);
+            media_controls::end_bg_resolve_task();
+            let _ = document::eval("window.__spDeck?.pause()");
+            self.sync_external_presence(0.0);
+            return;
+        }
         let _ = document::eval("window.__spDeck?.toggle()");
+    }
+
+    pub fn retry_or_play_current_track(&self) {
+        if *self.is_loading_track.read() {
+            return;
+        }
+        let idx_opt = { *self.current_idx.read() };
+        if let Some(idx) = idx_opt {
+            self.play_from_queue(idx);
+        } else if !self.queue.read().is_empty() {
+            self.play_from_queue(0);
+        }
     }
 
     pub fn load_current_clip(&self) {
