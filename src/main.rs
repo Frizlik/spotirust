@@ -638,8 +638,11 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function stopIosKeepAlive(el) {
+        const wasActive = iosKeepAliveActive;
         iosKeepAliveActive = false;
-        postIosBridge({ type: 'keepAliveStop', gen: currentReqId, trackId: activeTrackId });
+        if (wasActive) {
+            postIosBridge({ type: 'keepAliveStop', gen: currentReqId, trackId: activeTrackId });
+        }
         if (el) {
             try { el.loop = false; } catch (_) {}
         }
@@ -1739,15 +1742,70 @@ window.__spDeck = window.__spDeck || (function() {
                         : (rawSrc.startsWith('data:audio/wav')
                             ? 'SILENT_WAV'
                             : (rawSrc.indexOf('/stream') >= 0 ? '/stream' : rawSrc.slice(0, 32)));
-                    const diagStr = 'step=' + tag + ' rs=' + el.readyState + ' ns=' + el.networkState + ' src=' + srcKind + ' paused=' + el.paused;
+                    const diagStr = 'step=' + tag + ' rs=' + el.readyState + ' ns=' + el.networkState + ' src=' + srcKind + ' paused=' + el.paused + ' sbp=' + (shouldBePlaying ? 1 : 0) + ' up=' + (userPaused ? 1 : 0) + ' osi=' + (osInterrupted ? 1 : 0);
                     logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + ' (' + diagStr + ')');
-                    // Если abort пришёл по SILENT_WAV или уже сменился src на другой трек — тихо игнорируем
+                    // Если воспроизведение уже остановлено пользователем или прервано ОС — никогда не показываем ложный AbortError-тост!
+                    if (!shouldBePlaying || userPaused || osInterrupted) {
+                        return;
+                    }
+                    // Если abort пришёл по SILENT_WAV или пустому src — тихо игнорируем
                     if (name === 'AbortError' && (!rawSrc || rawSrc.startsWith('data:audio/wav'))) {
                         return;
                     }
                     if (name === 'AbortError' || name === 'NotAllowedError') {
-                        const maxAttempts = name === 'AbortError' ? 4 : 2;
-                        if (shouldBePlaying && !userPaused && !osInterrupted && attempt < maxAttempts) {
+                        // КРИТИЧНО: если cur.play() получил AbortError пока поток ещё грузится (rs < 2, ns === 2),
+                        // НЕ сжигаем ретраи каждые 250мс и НЕ считаем это фатальной ошибкой!
+                        // Один раз подписываемся на loadedmetadata/loadeddata/canplay с предохранителем 7с.
+                        if (name === 'AbortError' && el.readyState < 2 && el.networkState === 2) {
+                            let fired = false;
+                            const onReadyOrTimeout = (triggerWhy, isTimeout) => {
+                                if (fired) return;
+                                fired = true;
+                                clearPlayRetry();
+                                if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || !shouldBePlaying || userPaused || osInterrupted || el !== getAudio(activeDeck)) return;
+                                const liveSrc = el.getAttribute('src') || '';
+                                if (!liveSrc || liveSrc.startsWith('data:audio/wav')) return;
+                                if (!el.paused && !el.ended) {
+                                    markTrackStarted(el, expectedReq);
+                                    return;
+                                }
+                                if (!isTimeout) {
+                                    if (!playInFlight) {
+                                        ensurePlay(el, expectedReq, attempt, 'AbortError_' + triggerWhy);
+                                    }
+                                    return;
+                                }
+                                // Таймаут ожидания 7с истёк: если метаданные всё же пришли (rs >= 1) — пробуем один финальный play()
+                                if (el.readyState >= 1 && !el.ended && !playInFlight && attempt < 2) {
+                                    ensurePlay(el, expectedReq, attempt + 1, 'AbortError_wait7s_rs' + el.readyState);
+                                    return;
+                                }
+                                // Поток реально завис на rs=0 за 7с — пробуем fallback-источник или показываем тост
+                                if ((deckFallbacks[activeDeck] || []).length > 0) {
+                                    fallbackOrRetryActiveDeck(el, expectedReq, 'abort_wait_7s_rs0');
+                                    return;
+                                }
+                                isLoadingTrack = false;
+                                startingNewTrack = false;
+                                clearStallWatchdog();
+                                const timeoutDiag = 'step=wait7s rs=' + el.readyState + ' ns=' + el.networkState + ' src=' + srcKind + ' paused=' + el.paused;
+                                triggerError('Не удалось запустить аудио (AbortError: ' + timeoutDiag + '). Попробуй ещё раз.');
+                            };
+                            const onReady = (ev) => onReadyOrTimeout(ev && ev.type ? ev.type : 'ready', false);
+                            el.addEventListener('loadedmetadata', onReady, { once: true });
+                            el.addEventListener('loadeddata', onReady, { once: true });
+                            el.addEventListener('canplay', onReady, { once: true });
+                            playRetryCleanup = () => {
+                                try { el.removeEventListener('loadedmetadata', onReady); } catch (_) {}
+                                try { el.removeEventListener('loadeddata', onReady); } catch (_) {}
+                                try { el.removeEventListener('canplay', onReady); } catch (_) {}
+                            };
+                            playRetryTimer = setTimeout(() => onReadyOrTimeout('wait7s', true), 7000);
+                            return;
+                        }
+
+                        const maxAttempts = name === 'AbortError' ? 3 : 2;
+                        if (attempt < maxAttempts) {
                             let fired = false;
                             const retryOnce = (triggerWhy) => {
                                 if (fired) return;
@@ -1760,23 +1818,10 @@ window.__spDeck = window.__spDeck || (function() {
                                     ensurePlay(el, expectedReq, attempt + 1, name + '_' + triggerWhy);
                                 }
                             };
-                            if (name === 'AbortError' && el.readyState < 2) {
-                                // Ждём реальной готовности буфера (loadeddata / canplay) либо паузы 250мс+
-                                // вместо слепого спама play() подряд!
-                                const onReady = (ev) => retryOnce(ev && ev.type ? ev.type : 'ready');
-                                el.addEventListener('loadeddata', onReady, { once: true });
-                                el.addEventListener('canplay', onReady, { once: true });
-                                playRetryCleanup = () => {
-                                    try { el.removeEventListener('loadeddata', onReady); } catch (_) {}
-                                    try { el.removeEventListener('canplay', onReady); } catch (_) {}
-                                };
-                                playRetryTimer = setTimeout(() => retryOnce('t' + ([250, 500, 900, 1400][attempt] || 600)), [250, 500, 900, 1400][attempt] || 600);
-                            } else {
-                                const waitMs = name === 'AbortError'
-                                    ? ([200, 350, 650, 1100][attempt] || 400)
-                                    : ([200, 500][attempt] || 350);
-                                playRetryTimer = setTimeout(() => retryOnce('t' + waitMs), waitMs);
-                            }
+                            const waitMs = name === 'AbortError'
+                                ? ([200, 450, 900][attempt] || 450)
+                                : ([200, 500][attempt] || 350);
+                            playRetryTimer = setTimeout(() => retryOnce('t' + waitMs), waitMs);
                             return;
                         }
                         isLoadingTrack = false;
@@ -3637,6 +3682,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            switchEpoch++;
             clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
@@ -3728,6 +3774,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            switchEpoch++;
             clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
@@ -3810,6 +3857,7 @@ window.__spDeck = window.__spDeck || (function() {
             playingEventSeen = false;
             trackConfirmedPlaying = false;
             fgReloadGen = -1;
+            switchEpoch++;
             clearPlayRetry();
             clearConfirmPoll();
             stopProgressWatchdog();
@@ -3890,6 +3938,8 @@ window.__spDeck = window.__spDeck || (function() {
                 playingEventSeen = false;
                 trackConfirmedPlaying = false;
                 fgReloadGen = -1;
+                switchEpoch++;
+                clearPlayRetry();
                 clearConfirmPoll();
                 stopProgressWatchdog();
                 clearFgVerifyTimer();

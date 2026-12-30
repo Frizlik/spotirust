@@ -1798,7 +1798,14 @@ async fn fetch_and_cache_upstream_head(
     let mut prefix = Vec::with_capacity(target_prefix_len);
     let mut body_stream = resp.bytes_stream();
     while prefix.len() < target_prefix_len {
-        match tokio::time::timeout(Duration::from_secs(4), body_stream.next()).await {
+        // Первые байты ждём до 4с, но как только первые байты уже пришли — не задерживаем
+        // пробный ответ iOS `Range: bytes=0-1` больше чем на 600мс на медленном LTE!
+        let chunk_timeout = if prefix.is_empty() {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(600)
+        };
+        match tokio::time::timeout(chunk_timeout, body_stream.next()).await {
             Ok(Some(Ok(chunk))) => {
                 let need = target_prefix_len - prefix.len();
                 let take = need.min(chunk.len());
@@ -1810,16 +1817,17 @@ async fn fetch_and_cache_upstream_head(
             _ => break,
         }
     }
-    // Если апстрим оборвал head-поток на полпути, докачиваем недостающую часть (1 быстрая попытка)
+    // Если апстрим оборвал head-поток совсем пустым или меньше 2 байт — делаем 1 быструю попытку;
+    // если хотя бы 2 байта уже получены, сразу отдаём 206 Partial Content без лишней задержки!
     if let Some(t_len) = total_len {
         let want = (t_len as usize).min(PROXY_HEAD_CACHE_BYTES);
         let mut retries = 0u8;
-        while prefix.len() < want && retries < 1 {
+        while prefix.len() < want.min(2) && retries < 1 {
             retries += 1;
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
             let r_hdr = format!("bytes={}-{}", prefix.len(), want - 1);
             let Ok(Ok(r2)) = tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(3),
                 apply_optional_referer(
                     stream_client()
                         .get(audio_url)
@@ -1839,7 +1847,12 @@ async fn fetch_and_cache_upstream_head(
             }
             let mut s2 = r2.bytes_stream();
             while prefix.len() < want {
-                match tokio::time::timeout(Duration::from_secs(4), s2.next()).await {
+                let ct = if prefix.is_empty() {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_millis(600)
+                };
+                match tokio::time::timeout(ct, s2.next()).await {
                     Ok(Some(Ok(chunk))) if !chunk.is_empty() => {
                         let need = want - prefix.len();
                         let take = need.min(chunk.len());

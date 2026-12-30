@@ -547,6 +547,20 @@ static void spotirust_enqueue_media_event(NSString *ev) {
     [gMediaLock unlock];
 }
 
+static void spotirust_drop_queued_media_events(NSArray<NSString *> *types) {
+    if (!types || types.count == 0) return;
+    spotirust_media_init_globals();
+    [gMediaLock lock];
+    if (gMediaEventQueue.count > 0) {
+        NSPredicate *keepPred = [NSPredicate predicateWithBlock:^BOOL(NSString *ev, NSDictionary *bindings) {
+            (void)bindings;
+            return ![types containsObject:ev];
+        }];
+        [gMediaEventQueue filterUsingPredicate:keepPred];
+    }
+    [gMediaLock unlock];
+}
+
 static void spotirust_ios_enforce_remote_commands_main(BOOL forceRebind) {
     spotirust_media_init_globals();
     MPRemoteCommandCenter *rcc = [MPRemoteCommandCenter sharedCommandCenter];
@@ -836,6 +850,9 @@ void spotirust_ios_media_set_track_metadata(
                 gIgnoreMediaGen = 0;
                 gTrackConfirmedPlaying = NO;
                 gLastKnownPlaying = NO;
+                // Очищаем устаревшие отложенные события os_pause/pause из очереди до старта нового трека,
+                // чтобы они не прервали cur.play() с AbortError уже после переключения!
+                spotirust_drop_queued_media_events(@[@"os_pause", @"pause"]);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(0.0);
                 gNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(0.0);
             }
@@ -1306,25 +1323,38 @@ void spotirust_ios_configure_audio(void) {
                                 // при возврате приложения из фона — Apple явно предписывает ИГНОРИРОВАТЬ его,
                                 // иначе трек самопроизвольно ставится на паузу при сворачивании/разворачивании!
                                 NSNumber *wasSusp = note.userInfo[@"AVAudioSessionInterruptionWasSuspendedKey"];
+                                NSNumber *reasonVal = nil;
+                                if (@available(iOS 14.5, *)) {
+                                    reasonVal = note.userInfo[AVAudioSessionInterruptionReasonKey];
+                                }
+                                NSLog(@"[AudioSession] InterruptionBegan reason=%@ wasSusp=%@ appState=%ld",
+                                      reasonVal ?: @"none", wasSusp ?: @"none", (long)[UIApplication sharedApplication].applicationState);
                                 if (wasSusp && wasSusp.boolValue) {
                                     return;
                                 }
                                 if (@available(iOS 14.5, *)) {
-                                    NSNumber *reasonVal = note.userInfo[AVAudioSessionInterruptionReasonKey];
                                     if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonAppWasSuspended) {
                                         return;
                                     }
+                                    if (@available(iOS 17.0, *)) {
+                                        if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonBuiltInMicMuted) {
+                                            return;
+                                        }
+                                    }
                                 }
                                 // Реальное внешнее прерывание (звонок / Siri / другое приложение):
-                                // НЕ выставляем userPaused = true — используем os_pause, чтобы после окончания
-                                // прерывания или возврата в приложение воспроизведение могло восстановиться.
+                                // НЕ выставляем userPaused = true — используем osInterruptPause.
+                                // НЕ дублируем доставку в gMediaEventQueue, если WKWebView доступен напрямую,
+                                // иначе отложенный os_pause из Rust может прилететь уже ПОСЛЕ старта нового трека!
                                 spotirust_ios_stop_native_keep_alive_main(NO);
-                                spotirust_enqueue_media_event(@"os_pause");
                                 WKWebView *wvBegan = gMainWebView;
                                 if (wvBegan) {
                                     [wvBegan evaluateJavaScript:@"window.__spDeck?.osInterruptPause?.()" completionHandler:nil];
+                                } else {
+                                    spotirust_enqueue_media_event(@"os_pause");
                                 }
                             } else if (itype == AVAudioSessionInterruptionTypeEnded) {
+                                spotirust_drop_queued_media_events(@[@"os_pause"]);
                                 spotirust_activate_playback_session(YES);
                                 spotirust_ios_enforce_remote_commands_main(NO);
                                 spotirust_ios_apply_now_playing_main();
