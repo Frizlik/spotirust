@@ -8,6 +8,8 @@ pub enum MediaKeyEvent {
     Pause,
     #[allow(dead_code)]
     OsInterruptPause,
+    #[allow(dead_code)]
+    OsInterruptResume,
     Toggle,
     Next,
     Previous,
@@ -69,6 +71,16 @@ pub fn set_stopped() {
 /// Triggers native tactile haptic feedback on iOS (`0` = light, `1` = medium, `2` = selection).
 pub fn trigger_haptic(style: u8) {
     imp::trigger_haptic(style);
+}
+
+/// Acquires/renews the iOS background resolve task (`SpotiRustBgResolve`) across track transitions.
+pub fn begin_bg_resolve_task() {
+    imp::begin_bg_resolve_task();
+}
+
+/// Releases the iOS background resolve task (`SpotiRustBgResolve`) when playback stops or fails.
+pub fn end_bg_resolve_task() {
+    imp::end_bg_resolve_task();
 }
 
 #[cfg(target_os = "windows")]
@@ -202,6 +214,10 @@ mod imp {
     }
 
     pub fn trigger_haptic(_style: u8) {}
+
+    pub fn begin_bg_resolve_task() {}
+
+    pub fn end_bg_resolve_task() {}
 
     fn enqueue_cmd(cmd: SmtcCmd) {
         let hwnd_raw = {
@@ -481,6 +497,8 @@ mod imp {
         fn spotirust_ios_media_pop_event() -> *mut c_char;
         fn spotirust_ios_free_str(ptr: *mut c_char);
         fn spotirust_ios_haptic(style: c_int);
+        fn spotirust_ios_begin_bg_resolve_task();
+        fn spotirust_ios_end_bg_resolve_task();
     }
 
     pub fn init() {
@@ -505,6 +523,7 @@ mod imp {
                 "play" => Some(MediaKeyEvent::Play),
                 "pause" => Some(MediaKeyEvent::Pause),
                 "os_pause" => Some(MediaKeyEvent::OsInterruptPause),
+                "os_resume" => Some(MediaKeyEvent::OsInterruptResume),
                 "toggle" => Some(MediaKeyEvent::Toggle),
                 "next" => Some(MediaKeyEvent::Next),
                 "prev" => Some(MediaKeyEvent::Previous),
@@ -615,6 +634,18 @@ mod imp {
     pub fn trigger_haptic(style: u8) {
         unsafe {
             spotirust_ios_haptic(style as c_int);
+        }
+    }
+
+    pub fn begin_bg_resolve_task() {
+        unsafe {
+            spotirust_ios_begin_bg_resolve_task();
+        }
+    }
+
+    pub fn end_bg_resolve_task() {
+        unsafe {
+            spotirust_ios_end_bg_resolve_task();
         }
     }
 }
@@ -824,6 +855,10 @@ mod imp {
     }
 
     pub fn trigger_haptic(_style: u8) {}
+
+    pub fn begin_bg_resolve_task() {}
+
+    pub fn end_bg_resolve_task() {}
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
@@ -868,4 +903,8 @@ mod imp {
     pub fn set_stopped() {}
 
     pub fn trigger_haptic(_style: u8) {}
+
+    pub fn begin_bg_resolve_task() {}
+
+    pub fn end_bg_resolve_task() {}
 }

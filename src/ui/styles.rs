@@ -1052,6 +1052,7 @@ body.dynamic-theme .home-grad,
   .top-result-title { font-size: 24px; word-break: break-word; }
   .pl-hero { flex-direction: column; align-items: flex-start; padding: calc(56px + env(safe-area-inset-top)) 16px 18px; width: 100%; max-width: 100%; overflow: hidden; }
   .pl-hero-cover, .pl-hero-liked { width: 164px; height: 164px; margin: 0 auto; }
+  .pl-hero-meta { width: 100%; box-sizing: border-box; padding-left: calc(52px + env(safe-area-inset-left)); }
   .pl-hero-title { font-size: 26px; max-width: 100%; }
   .action-bar { padding: 14px 16px 12px; max-width: 100%; }
   .pl-filter-input { width: 100%; margin-left: 0; font-size: 16px; }

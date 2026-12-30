@@ -3824,11 +3824,11 @@ async fn resolve_stream_from_visionos(vid: &str) -> Option<(String, String, Audi
             .header("X-Youtube-Client-Version", "1.02")
             .header("X-Goog-Visitor-Id", &visitor)
             .header(ORIGIN, "https://www.youtube.com")
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_millis(3500))
             .json(&body)
             .send();
 
-        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req).await else {
+        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(3500), req).await else {
             return None;
         };
         if !resp.status().is_success() {
@@ -4517,15 +4517,20 @@ async fn race_youtube_visionos_fast(
             normalize_text(&stripped_title)
         );
         eprintln!("[AUDIO][YT] pass 1 miss, trying cleaned query \"{clean_q}\"");
-        let (fb_ytm, fb_yt) = tokio::join!(
-            search_ytm_songs(&clean_q),
-            search_youtube_candidates(&clean_q),
-        );
-        let mut fb_all = fb_ytm;
-        fb_all.extend(fb_yt);
-        let (fb_ranked, _) =
-            evaluate_and_rank(fb_all, expected_duration_sec, &artist, &title, -150);
-        ranked = fb_ranked;
+        if let Ok((fb_ytm, fb_yt)) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                search_ytm_songs(&clean_q),
+                search_youtube_candidates(&clean_q),
+            )
+        })
+        .await
+        {
+            let mut fb_all = fb_ytm;
+            fb_all.extend(fb_yt);
+            let (fb_ranked, _) =
+                evaluate_and_rank(fb_all, expected_duration_sec, &artist, &title, -150);
+            ranked = fb_ranked;
+        }
     }
 
     let search_ms = t_search.elapsed().as_millis();
@@ -4557,39 +4562,56 @@ async fn race_youtube_visionos_fast(
 
     // Берём первый рабочий поток через кроссплатформенный InnerTube (`VISIONOS` -> `IOS` / `ANDROID_VR` / `TVHTML5_SIMPLY_EMBEDDED_PLAYER`)
     let t_player = Instant::now();
-    let mut last_err = "403".to_string();
-    for (cand, sc) in ranked.iter().take(2) {
-        match extract_yt_innertube_direct(&cand.id).await {
-            Ok((raw_url, ua, prov)) => {
-                if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await {
-                    let player_ms = t_player.elapsed().as_millis();
-                    let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
-                    eprintln!(
-                        "[AUDIO][stage] yt_search={search_ms}ms, innertube={player_ms}ms (HIT id={}, score={sc})",
-                        cand.id
-                    );
-                    return ParallelRaceOutcome::Ready(FastResolved {
-                        sourced: SourcedTrack {
-                            track_id: String::new(),
-                            stream_url: proxy_url,
-                            fallback_urls: Vec::new(),
-                            provider: prov.as_str().to_string(),
-                            matched_id: cand.id.clone(),
-                            matched_title: cand.title.clone(),
-                            matched_artist: cand.artist_or_channel.clone(),
-                            duration_sec: dur,
-                            score: *sc,
-                        },
-                        raw_url,
-                        ua,
-                        provider_enum: prov,
-                    });
+    let last_err: String;
+    let player_res = tokio::time::timeout(PER_SOURCE_RESOLVE_TIMEOUT, async {
+        let mut inner_err = "403".to_string();
+        for (cand, sc) in ranked.iter().take(2) {
+            match extract_yt_innertube_direct(&cand.id).await {
+                Ok((raw_url, ua, prov)) => {
+                    if let Some(proxy_url) = register_proxy_stream(raw_url.clone(), ua.clone()).await
+                    {
+                        return Ok((cand.clone(), *sc, raw_url, ua, prov, proxy_url));
+                    }
+                    inner_err = "proxy".to_string();
                 }
-                last_err = "proxy".to_string();
+                Err(e) => {
+                    inner_err = e;
+                }
             }
-            Err(e) => {
-                last_err = e;
-            }
+        }
+        Err(inner_err)
+    })
+    .await;
+    match player_res {
+        Ok(Ok((cand, sc, raw_url, ua, prov, proxy_url))) => {
+            let player_ms = t_player.elapsed().as_millis();
+            let dur = cand.duration_sec.unwrap_or(expected_duration_sec);
+            eprintln!(
+                "[AUDIO][stage] yt_search={search_ms}ms, innertube={player_ms}ms (HIT id={}, score={sc})",
+                cand.id
+            );
+            return ParallelRaceOutcome::Ready(FastResolved {
+                sourced: SourcedTrack {
+                    track_id: String::new(),
+                    stream_url: proxy_url,
+                    fallback_urls: Vec::new(),
+                    provider: prov.as_str().to_string(),
+                    matched_id: cand.id.clone(),
+                    matched_title: cand.title.clone(),
+                    matched_artist: cand.artist_or_channel.clone(),
+                    duration_sec: dur,
+                    score: sc,
+                },
+                raw_url,
+                ua,
+                provider_enum: prov,
+            });
+        }
+        Ok(Err(e)) => {
+            last_err = e;
+        }
+        Err(_) => {
+            last_err = "timeout".to_string();
         }
     }
 
@@ -5965,6 +5987,8 @@ pub async fn resolve_override_candidate(
 // ГЛАВНЫЙ РЕЗОЛВЕР `SourcedTrack::resolve` (ПАРАЛЛЕЛЬНАЯ ГОНКА < 1–1.5 СЕК)
 // ============================================================================
 
+const PER_SOURCE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub async fn resolve_audio_url(
     track_id: &str,
     artist: &str,
@@ -6115,8 +6139,13 @@ async fn resolve_audio_url_inner(
                     }
                 }
             }
-            if let Some(sourced) =
-                resolve_pinned_override(&ovr, artist, title, expected_duration_sec).await
+            if let Some(sourced) = tokio::time::timeout(
+                PER_SOURCE_RESOLVE_TIMEOUT,
+                resolve_pinned_override(&ovr, artist, title, expected_duration_sec),
+            )
+            .await
+            .ok()
+            .flatten()
             {
                 eprintln!(
                     "[AUDIO] resolved in {} ms via {} (pinned_override) | \"{artist} - {title}\" -> id={}",
@@ -6221,12 +6250,16 @@ async fn resolve_audio_url_inner(
                 )
                 && entry.matched_id.len() == 11
             {
-                // URL истёк, но video_id известен -> быстрое обновление через VISIONOS (~250 мс) без поиска!
+                // URL истёк, но video_id известен -> быстрое обновление через VISIONOS (<=3.5с);
+                // при таймауте/сбое на LTE сразу идём в параллельную гонку SoundCloud + JioSaavn + YT.
                 let t_ref = Instant::now();
-                let refreshed = match resolve_stream_from_visionos(&entry.matched_id).await {
-                    Some(v) => Some(v),
-                    None => extract_yt_audio_stream_fallback(&entry.matched_id).await,
-                };
+                let refreshed = tokio::time::timeout(
+                    Duration::from_millis(3500),
+                    resolve_stream_from_visionos(&entry.matched_id),
+                )
+                .await
+                .ok()
+                .flatten();
                 if let Some((fresh_url, ua, prov)) = refreshed {
                     if let Some(proxy_url) = register_proxy_stream(fresh_url.clone(), ua.clone()).await {
                         let sourced = SourcedTrack {
@@ -6281,9 +6314,9 @@ async fn resolve_audio_url_inner(
     );
 
     // 2.5. В режиме ActiveProvider::Yandex для треков `ym:` сначала быстро пробуем прямой аудиопоток Яндекса
-    // (жёсткий таймаут 2.5с + обязательный pre-flight `audio/mpeg` / `audio/mp4`, кэш не дольше 6 мин).
+    // (жёсткий таймаут 3.5с + обязательный pre-flight `audio/mpeg` / `audio/mp4`, кэш не дольше 6 мин).
     if clean_id.starts_with("ym:") {
-        let ym_try = tokio::time::timeout(Duration::from_millis(2500), async {
+        let ym_try = tokio::time::timeout(Duration::from_millis(3500), async {
             let Some((ym_direct_url, _mime)) =
                 crate::yandex::resolve_direct_audio_url(clean_id).await
             else {
@@ -6344,7 +6377,8 @@ async fn resolve_audio_url_inner(
 
     // ------------------------------------------------------------------------
     // 3-СТОРОННЯЯ ПАРАЛЛЕЛЬНАЯ ГОНКА: JioSaavn vs SoundCloud vs YouTube InnerTube
-    // Жёсткий таймаут 4с на каждый источник + общий дедлайн 4.5с -> JoinSet никогда не зависает!
+    // Per-source таймауты 3.5–4с (YT: поиск до 3.2с + плеер до 4с -> внешний потолок 8с)
+    // и общий дедлайн гонки 8.2с, чтобы недоступный источник на LTE не сжигал весь 15с бюджет.
     // ------------------------------------------------------------------------
     let mut race = JoinSet::new();
     {
@@ -6352,7 +6386,7 @@ async fn resolve_audio_url_inner(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(4),
+                PER_SOURCE_RESOLVE_TIMEOUT,
                 race_jiosaavn_fast(a, t, expected_duration_sec),
             )
             .await
@@ -6364,7 +6398,7 @@ async fn resolve_audio_url_inner(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(4),
+                PER_SOURCE_RESOLVE_TIMEOUT,
                 race_soundcloud_fast(a, t, expected_duration_sec),
             )
             .await
@@ -6376,7 +6410,7 @@ async fn resolve_audio_url_inner(
         let t = title.to_string();
         race.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(8),
                 race_youtube_visionos_fast(a, t, expected_duration_sec),
             )
             .await
@@ -6389,7 +6423,7 @@ async fn resolve_audio_url_inner(
     let mut yt_diag = "0".to_string();
     let mut js_diag = "0".to_string();
 
-    let race_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
+    let race_deadline = tokio::time::Instant::now() + Duration::from_millis(8200);
     while tokio::time::Instant::now() < race_deadline {
         let rem = race_deadline.saturating_duration_since(tokio::time::Instant::now());
         let joined = match tokio::time::timeout(rem, race.join_next()).await {
@@ -6619,20 +6653,22 @@ async fn resolve_audio_url_retry_inner(
         "[AUDIO][retry] track_id=\"{clean_id}\" exclude_prov={exclude_providers:?} exclude_ids={exclude_matched_ids:?}"
     );
 
-    let is_excluded_id = |id: &str| {
-        !id.is_empty() && exclude_matched_ids.iter().any(|x| x == id)
-    };
     let is_excluded_prov = |p: &str| {
         exclude_providers
             .iter()
             .any(|x| x.eq_ignore_ascii_case(p))
     };
 
-    // Для прямых анрелиз-треков пробуем альтернативный способ извлечения
+    // Для прямых анрелиз-треков пробуем альтернативный способ извлечения (per-source 4с)
     if let Some(sc_id) = clean_id.strip_prefix("sc:") {
         if !is_excluded_prov("SoundCloud") {
-            if let Some((proxy_url, mt, ma, mdur)) =
-                crate::soundcloud::resolve_by_id(sc_id, artist, title).await
+            if let Some((proxy_url, mt, ma, mdur)) = tokio::time::timeout(
+                PER_SOURCE_RESOLVE_TIMEOUT,
+                crate::soundcloud::resolve_by_id(sc_id, artist, title),
+            )
+            .await
+            .ok()
+            .flatten()
             {
                 return Ok(SourcedTrack {
                     track_id: clean_id.to_string(),
@@ -6647,8 +6683,13 @@ async fn resolve_audio_url_retry_inner(
                 });
             }
         }
-        if let Some(proxy_url) =
-            crate::soundcloud::resolve_via_ytdlp_scsearch(artist, title).await
+        if let Some(proxy_url) = tokio::time::timeout(
+            PER_SOURCE_RESOLVE_TIMEOUT,
+            crate::soundcloud::resolve_via_ytdlp_scsearch(artist, title),
+        )
+        .await
+        .ok()
+        .flatten()
         {
             return Ok(SourcedTrack {
                 track_id: clean_id.to_string(),
@@ -6664,7 +6705,14 @@ async fn resolve_audio_url_retry_inner(
         }
     }
     if let Some(vid) = clean_id.strip_prefix("yt_unrel:") {
-        if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(vid).await {
+        if let Some((raw_url, ua, prov)) = tokio::time::timeout(
+            PER_SOURCE_RESOLVE_TIMEOUT,
+            extract_yt_audio_stream_fallback(vid),
+        )
+        .await
+        .ok()
+        .flatten()
+        {
             if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
                 return Ok(SourcedTrack {
                     track_id: clean_id.to_string(),
@@ -6681,137 +6729,250 @@ async fn resolve_audio_url_retry_inner(
         }
     }
 
-    let mut diag_parts: Vec<String> = Vec::new();
-
-    // Шаг 1: JioSaavn (следующий неисключённый кандидат с pre-flight проверкой)
-    if !is_excluded_prov("JioSaavn") {
-        let mut js_err = "0".to_string();
-        if let Some(jio_ranked) = resolve_from_jiosaavn(artist, title, expected_duration_sec).await {
-            for (cand, sc) in jio_ranked.into_iter().take(4) {
-                if is_excluded_id(&cand.id) {
-                    continue;
-                }
-                if let Some(raw_url) = cand.direct_url {
-                    match preflight_audio_url(&raw_url, &cand.user_agent).await {
-                        Ok(_ct) => {
-                            let proxy_opt =
-                                register_proxy_stream(raw_url.clone(), cand.user_agent).await;
-                            let (primary_url, fallbacks) = select_direct_or_proxy(raw_url, proxy_opt);
-                            let sourced = SourcedTrack {
-                                track_id: clean_id.to_string(),
-                                stream_url: primary_url,
-                                fallback_urls: fallbacks,
-                                provider: AudioProvider::JioSaavn.as_str().to_string(),
-                                matched_id: cand.id,
-                                matched_title: cand.title,
-                                matched_artist: cand.artist_or_channel,
-                                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                                score: sc,
-                            };
-                            if !clean_id.is_empty() {
-                                memory_cache().write().await.insert(
-                                    format!("track_id:{}", provider_track_key(clean_id)),
-                                    (sourced.clone(), Instant::now()),
-                                );
-                            }
-                            return Ok(sourced);
-                        }
-                        Err(e) => {
-                            js_err = e;
-                        }
-                    }
-                }
-            }
-        }
-        diag_parts.push(format!("JS {js_err}"));
+    enum RetryRaceOutcome {
+        Ready(SourcedTrack),
+        YtCandidatesOnly(Vec<(MatchCandidate, i32)>, String),
+        Miss(&'static str, String),
     }
 
-    // Шаг 2: YouTube InnerTube (VISIONOS / IOS / ANDROID_VR / TVHTML5_SIMPLY_EMBEDDED_PLAYER) по следующим кандидатам
-    let primary_artist = crate::artist::primary_artist_name(artist);
-    let clean_title = crate::lyrics::clean_track_title(title);
-    let stripped_title = strip_query_noise(title);
-    let q_ytm = format!("{primary_artist} {clean_title}");
-    let q_yt = format!("{primary_artist} - {clean_title}");
-    let (ytm_list, yt_list) = tokio::join!(
-        search_ytm_songs(&q_ytm),
-        search_youtube_candidates(&q_yt),
-    );
-    let mut all_yt = ytm_list;
-    all_yt.extend(yt_list);
-    let (mut yt_ranked, _) = evaluate_and_rank(all_yt, expected_duration_sec, artist, title, -180);
-    if yt_ranked.is_empty() && normalize_text(&stripped_title) != normalize_text(&clean_title) {
-        let clean_q = format!("{primary_artist} {stripped_title}");
-        let (fb_ytm, fb_yt) = tokio::join!(
-            search_ytm_songs(&clean_q),
-            search_youtube_candidates(&clean_q),
-        );
-        let mut fb_all = fb_ytm;
-        fb_all.extend(fb_yt);
-        let (fb_ranked, _) = evaluate_and_rank(fb_all, expected_duration_sec, artist, title, -180);
-        yt_ranked = fb_ranked;
-    }
+    let mut race = JoinSet::new();
+    let excl_ids_owned: Vec<String> = exclude_matched_ids.to_vec();
 
-    if !is_excluded_prov("InnerTube") {
-        let mut yt_err = if yt_ranked.is_empty() {
-            "0".to_string()
-        } else {
-            "403".to_string()
-        };
-        for (cand, sc) in yt_ranked.iter().take(4) {
-            if is_excluded_id(&cand.id) {
-                continue;
-            }
-            match extract_yt_innertube_direct(&cand.id).await {
-                Ok((raw_url, ua, prov)) => match preflight_audio_url(&raw_url, &ua).await {
-                    Ok(_ct) => {
-                        if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
-                            let sourced = SourcedTrack {
-                                track_id: clean_id.to_string(),
-                                stream_url: proxy_url,
-                                fallback_urls: Vec::new(),
-                                provider: prov.as_str().to_string(),
-                                matched_id: cand.id.clone(),
-                                matched_title: cand.title.clone(),
-                                matched_artist: cand.artist_or_channel.clone(),
-                                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                                score: *sc,
-                            };
-                            if !clean_id.is_empty() {
-                                memory_cache().write().await.insert(
-                                    format!("track_id:{}", provider_track_key(clean_id)),
-                                    (sourced.clone(), Instant::now()),
-                                );
-                            }
-                            return Ok(sourced);
-                        }
-                    }
-                    Err(e) => {
-                        yt_err = e;
-                    }
-                },
-                Err(e) => {
-                    yt_err = e;
-                }
-            }
-        }
-        diag_parts.push(format!("YT {yt_err}"));
-    }
-
-    // Шаг 3: SoundCloud (progressive / HLS / yt-dlp scsearch)
-    if !is_excluded_prov("SoundCloud") {
-        match resolve_from_soundcloud_diag(artist, title, expected_duration_sec).await {
-            Ok(sc) if !is_excluded_id(&sc.id) => {
-                let sourced = SourcedTrack {
-                    track_id: clean_id.to_string(),
-                    stream_url: sc.proxy_url,
-                    fallback_urls: sc.fallback_urls,
-                    provider: AudioProvider::SoundCloud.as_str().to_string(),
-                    matched_id: sc.id,
-                    matched_title: sc.title,
-                    matched_artist: sc.artist,
-                    duration_sec: sc.duration_sec,
-                    score: sc.score,
+    // Параллельно опрашиваем все неисключённые источники с per-source таймаутами 3.5–4с,
+    // чтобы один мёртвый источник на LTE не сжигал весь бюджет ретрая!
+    if clean_id.starts_with("ym:") && !is_excluded_prov("Yandex") {
+        let cid = clean_id.to_string();
+        let tart = artist.to_string();
+        let ttitle = title.to_string();
+        race.spawn(async move {
+            let res = tokio::time::timeout(Duration::from_millis(3500), async {
+                let Some((ym_direct_url, _mime)) =
+                    crate::yandex::resolve_direct_audio_url(&cid).await
+                else {
+                    return Err("unavail".to_string());
                 };
+                match preflight_audio_url(&ym_direct_url, WEB_UA).await {
+                    Ok(_ct) => {
+                        let proxy_opt =
+                            register_proxy_stream(ym_direct_url.clone(), WEB_UA.to_string()).await;
+                        let (primary_url, fallbacks) =
+                            select_direct_or_proxy(ym_direct_url, proxy_opt);
+                        Ok(SourcedTrack {
+                            track_id: cid.clone(),
+                            stream_url: primary_url,
+                            fallback_urls: fallbacks,
+                            provider: AudioProvider::Yandex.as_str().to_string(),
+                            matched_id: cid,
+                            matched_title: ttitle,
+                            matched_artist: tart,
+                            duration_sec: expected_duration_sec,
+                            score: 1000,
+                        })
+                    }
+                    Err(e) => Err(if e == "403" || e == "410" {
+                        "expired".to_string()
+                    } else {
+                        e
+                    }),
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(s)) => RetryRaceOutcome::Ready(s),
+                Ok(Err(e)) => RetryRaceOutcome::Miss("YM", e),
+                Err(_) => RetryRaceOutcome::Miss("YM", "timeout".to_string()),
+            }
+        });
+    }
+
+    if !is_excluded_prov("JioSaavn") {
+        let cid = clean_id.to_string();
+        let tart = artist.to_string();
+        let ttitle = title.to_string();
+        let excl = excl_ids_owned.clone();
+        race.spawn(async move {
+            let res = tokio::time::timeout(PER_SOURCE_RESOLVE_TIMEOUT, async {
+                let mut js_err = "0".to_string();
+                if let Some(jio_ranked) =
+                    resolve_from_jiosaavn(&tart, &ttitle, expected_duration_sec).await
+                {
+                    for (cand, sc) in jio_ranked.into_iter().take(4) {
+                        if !cand.id.is_empty() && excl.iter().any(|x| x == &cand.id) {
+                            continue;
+                        }
+                        if let Some(raw_url) = cand.direct_url {
+                            match preflight_audio_url(&raw_url, &cand.user_agent).await {
+                                Ok(_ct) => {
+                                    let proxy_opt =
+                                        register_proxy_stream(raw_url.clone(), cand.user_agent)
+                                            .await;
+                                    let (primary_url, fallbacks) =
+                                        select_direct_or_proxy(raw_url, proxy_opt);
+                                    return Ok(SourcedTrack {
+                                        track_id: cid,
+                                        stream_url: primary_url,
+                                        fallback_urls: fallbacks,
+                                        provider: AudioProvider::JioSaavn.as_str().to_string(),
+                                        matched_id: cand.id,
+                                        matched_title: cand.title,
+                                        matched_artist: cand.artist_or_channel,
+                                        duration_sec: cand
+                                            .duration_sec
+                                            .unwrap_or(expected_duration_sec),
+                                        score: sc,
+                                    });
+                                }
+                                Err(e) => {
+                                    js_err = e;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(js_err)
+            })
+            .await;
+            match res {
+                Ok(Ok(s)) => RetryRaceOutcome::Ready(s),
+                Ok(Err(e)) => RetryRaceOutcome::Miss("JS", e),
+                Err(_) => RetryRaceOutcome::Miss("JS", "timeout".to_string()),
+            }
+        });
+    }
+
+    if !is_excluded_prov("SoundCloud") {
+        let cid = clean_id.to_string();
+        let tart = artist.to_string();
+        let ttitle = title.to_string();
+        let excl = excl_ids_owned.clone();
+        race.spawn(async move {
+            let res = tokio::time::timeout(
+                PER_SOURCE_RESOLVE_TIMEOUT,
+                resolve_from_soundcloud_diag(&tart, &ttitle, expected_duration_sec),
+            )
+            .await;
+            match res {
+                Ok(Ok(sc)) if !(!sc.id.is_empty() && excl.iter().any(|x| x == &sc.id)) => {
+                    RetryRaceOutcome::Ready(SourcedTrack {
+                        track_id: cid,
+                        stream_url: sc.proxy_url,
+                        fallback_urls: sc.fallback_urls,
+                        provider: AudioProvider::SoundCloud.as_str().to_string(),
+                        matched_id: sc.id,
+                        matched_title: sc.title,
+                        matched_artist: sc.artist,
+                        duration_sec: sc.duration_sec,
+                        score: sc.score,
+                    })
+                }
+                Ok(Ok(_)) => RetryRaceOutcome::Miss("SC", "skip".to_string()),
+                Ok(Err(e)) => RetryRaceOutcome::Miss("SC", e),
+                Err(_) => RetryRaceOutcome::Miss("SC", "timeout".to_string()),
+            }
+        });
+    }
+
+    {
+        let cid = clean_id.to_string();
+        let tart = artist.to_string();
+        let ttitle = title.to_string();
+        let excl = excl_ids_owned.clone();
+        let skip_innertube = is_excluded_prov("InnerTube");
+        race.spawn(async move {
+            let primary_artist = crate::artist::primary_artist_name(&tart);
+            let clean_title = crate::lyrics::clean_track_title(&ttitle);
+            let stripped_title = strip_query_noise(&ttitle);
+            let q_ytm = format!("{primary_artist} {clean_title}");
+            let q_yt = format!("{primary_artist} - {clean_title}");
+
+            let mut yt_ranked = Vec::new();
+            if let Ok((ytm_list, yt_list)) = tokio::time::timeout(Duration::from_millis(3500), async {
+                tokio::join!(
+                    search_ytm_songs(&q_ytm),
+                    search_youtube_candidates(&q_yt),
+                )
+            })
+            .await
+            {
+                let mut all_yt = ytm_list;
+                all_yt.extend(yt_list);
+                let (r, _) = evaluate_and_rank(all_yt, expected_duration_sec, &tart, &ttitle, -180);
+                yt_ranked = r;
+            }
+            if yt_ranked.is_empty() && normalize_text(&stripped_title) != normalize_text(&clean_title)
+            {
+                let clean_q = format!("{primary_artist} {stripped_title}");
+                if let Ok((fb_ytm, fb_yt)) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(
+                        search_ytm_songs(&clean_q),
+                        search_youtube_candidates(&clean_q),
+                    )
+                })
+                .await
+                {
+                    let mut fb_all = fb_ytm;
+                    fb_all.extend(fb_yt);
+                    let (fb_ranked, _) =
+                        evaluate_and_rank(fb_all, expected_duration_sec, &tart, &ttitle, -180);
+                    yt_ranked = fb_ranked;
+                }
+            }
+
+            if skip_innertube || yt_ranked.is_empty() {
+                let reason = if yt_ranked.is_empty() { "0" } else { "skip" };
+                return RetryRaceOutcome::YtCandidatesOnly(yt_ranked, reason.to_string());
+            }
+
+            let player_res = tokio::time::timeout(PER_SOURCE_RESOLVE_TIMEOUT, async {
+                let mut yt_err = "403".to_string();
+                for (cand, sc) in yt_ranked.iter().take(4) {
+                    if !cand.id.is_empty() && excl.iter().any(|x| x == &cand.id) {
+                        continue;
+                    }
+                    match extract_yt_innertube_direct(&cand.id).await {
+                        Ok((raw_url, ua, prov)) => match preflight_audio_url(&raw_url, &ua).await {
+                            Ok(_ct) => {
+                                if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                                    return Ok(SourcedTrack {
+                                        track_id: cid.clone(),
+                                        stream_url: proxy_url,
+                                        fallback_urls: Vec::new(),
+                                        provider: prov.as_str().to_string(),
+                                        matched_id: cand.id.clone(),
+                                        matched_title: cand.title.clone(),
+                                        matched_artist: cand.artist_or_channel.clone(),
+                                        duration_sec: cand
+                                            .duration_sec
+                                            .unwrap_or(expected_duration_sec),
+                                        score: *sc,
+                                    });
+                                }
+                            }
+                            Err(e) => yt_err = e,
+                        },
+                        Err(e) => yt_err = e,
+                    }
+                }
+                Err(yt_err)
+            })
+            .await;
+
+            match player_res {
+                Ok(Ok(s)) => RetryRaceOutcome::Ready(s),
+                Ok(Err(e)) => RetryRaceOutcome::YtCandidatesOnly(yt_ranked, e),
+                Err(_) => RetryRaceOutcome::YtCandidatesOnly(yt_ranked, "timeout".to_string()),
+            }
+        });
+    }
+
+    let mut diag_parts: Vec<String> = Vec::new();
+    let mut yt_ranked_fb: Vec<(MatchCandidate, i32)> = Vec::new();
+    let race_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < race_deadline {
+        let rem = race_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, race.join_next()).await {
+            Ok(Some(Ok(RetryRaceOutcome::Ready(sourced)))) => {
+                race.abort_all();
                 if !clean_id.is_empty() {
                     memory_cache().write().await.insert(
                         format!("track_id:{}", provider_track_key(clean_id)),
@@ -6820,36 +6981,64 @@ async fn resolve_audio_url_retry_inner(
                 }
                 return Ok(sourced);
             }
-            Ok(_) => diag_parts.push("SC skip".to_string()),
-            Err(e) => diag_parts.push(format!("SC {e}")),
+            Ok(Some(Ok(RetryRaceOutcome::YtCandidatesOnly(cands, reason)))) => {
+                yt_ranked_fb = cands;
+                diag_parts.push(format!("YT {reason}"));
+            }
+            Ok(Some(Ok(RetryRaceOutcome::Miss(tag, reason)))) => {
+                diag_parts.push(format!("{tag} {reason}"));
+            }
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                race.abort_all();
+                break;
+            }
         }
     }
+    race.abort_all();
 
-    // Шаг 4: yt-dlp / Piped / Invidious по лучшим YouTube-кандидатам
-    for (cand, sc) in yt_ranked.into_iter().take(3) {
-        if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(&cand.id).await {
-            if preflight_audio_url(&raw_url, &ua).await.is_ok() {
-                if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
-                    let sourced = SourcedTrack {
-                        track_id: clean_id.to_string(),
-                        stream_url: proxy_url,
-                        fallback_urls: Vec::new(),
-                        provider: prov.as_str().to_string(),
-                        matched_id: cand.id,
-                        matched_title: cand.title,
-                        matched_artist: cand.artist_or_channel,
-                        duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
-                        score: sc,
-                    };
-                    if !clean_id.is_empty() {
-                        memory_cache().write().await.insert(
-                            format!("track_id:{}", provider_track_key(clean_id)),
-                            (sourced.clone(), Instant::now()),
-                        );
+    // Крайний резерв: yt-dlp / Piped / Invidious по лучшим неисключённым YouTube-кандидатам (4с)
+    if !yt_ranked_fb.is_empty() {
+        let cid = clean_id.to_string();
+        let excl = excl_ids_owned;
+        if let Some(sourced) = tokio::time::timeout(PER_SOURCE_RESOLVE_TIMEOUT, async move {
+            for (cand, sc) in yt_ranked_fb.into_iter().take(2) {
+                if !cand.id.is_empty() && excl.iter().any(|x| x == &cand.id) {
+                    continue;
+                }
+                if let Some((raw_url, ua, prov)) = extract_yt_audio_stream_fallback(&cand.id).await
+                {
+                    if preflight_audio_url(&raw_url, &ua).await.is_ok() {
+                        if let Some(proxy_url) = register_proxy_stream(raw_url, ua).await {
+                            return Some(SourcedTrack {
+                                track_id: cid,
+                                stream_url: proxy_url,
+                                fallback_urls: Vec::new(),
+                                provider: prov.as_str().to_string(),
+                                matched_id: cand.id,
+                                matched_title: cand.title,
+                                matched_artist: cand.artist_or_channel,
+                                duration_sec: cand.duration_sec.unwrap_or(expected_duration_sec),
+                                score: sc,
+                            });
+                        }
                     }
-                    return Ok(sourced);
                 }
             }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        {
+            if !clean_id.is_empty() {
+                memory_cache().write().await.insert(
+                    format!("track_id:{}", provider_track_key(clean_id)),
+                    (sourced.clone(), Instant::now()),
+                );
+            }
+            return Ok(sourced);
         }
     }
 

@@ -321,7 +321,7 @@ static void spotirust_ios_schedule_bg_task_grace_end_main(void) {
 }
 
 static void spotirust_ios_begin_bg_resolve_task_main(void) {
-    spotirust_ios_end_bg_resolve_task_main();
+    UIBackgroundTaskIdentifier prevTid = gBgResolveTaskActive ? gBgResolveTaskId : UIBackgroundTaskInvalid;
     uint64_t myGen = ++gBgResolveTaskGen;
     UIApplication *app = [UIApplication sharedApplication];
     UIBackgroundTaskIdentifier tid = [app beginBackgroundTaskWithName:@"SpotiRustBgResolve"
@@ -335,13 +335,22 @@ static void spotirust_ios_begin_bg_resolve_task_main(void) {
     if (tid != UIBackgroundTaskInvalid) {
         gBgResolveTaskId = tid;
         gBgResolveTaskActive = YES;
-        // Автоматически закрываем фоновую задачу по страховочному таймауту 20с, чтобы iOS не ругался
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Закрываем предыдущую задачу ТОЛЬКО после открытия новой, чтобы активный счётчик не падал в 0.
+        if (prevTid != UIBackgroundTaskInvalid && prevTid != tid) {
+            [app endBackgroundTask:prevTid];
+        }
+        // Автоматически закрываем фоновую задачу по страховочному таймауту 25с, чтобы iOS не ругался
+        // и успевал завершиться 15с resolve + буферизация + 2с preload.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (gBgResolveTaskGen == myGen) {
                 gSkipResolveInFlight = NO;
                 spotirust_ios_end_bg_resolve_task_main();
             }
         });
+    } else if (prevTid != UIBackgroundTaskInvalid) {
+        gBgResolveTaskActive = NO;
+        gBgResolveTaskId = UIBackgroundTaskInvalid;
+        [app endBackgroundTask:prevTid];
     }
 }
 
@@ -902,7 +911,17 @@ static void spotirust_activate_playback_session(BOOL forceReactivate) {
                          options:0
                            error:&err];
         }
-        [session setActive:YES error:&err];
+        BOOL ok = [session setActive:YES error:&err];
+        if (!ok || err != nil) {
+            NSLog(@"[AudioSession] setActive retry after error: %@", err);
+            err = nil;
+            [session setCategory:AVAudioSessionCategoryPlayback
+                            mode:AVAudioSessionModeDefault
+                         options:0
+                           error:&err];
+            err = nil;
+            [session setActive:YES error:&err];
+        }
     }
 }
 
@@ -1066,14 +1085,35 @@ void spotirust_ios_configure_audio(void) {
                                 // НЕ выставляем userPaused = true — используем os_pause, чтобы после окончания
                                 // прерывания или возврата в приложение воспроизведение могло восстановиться.
                                 spotirust_enqueue_media_event(@"os_pause");
+                                WKWebView *wvBegan = gMainWebView;
+                                if (wvBegan) {
+                                    [wvBegan evaluateJavaScript:@"window.__spDeck?.osInterruptPause?.()" completionHandler:nil];
+                                }
                             } else if (itype == AVAudioSessionInterruptionTypeEnded) {
                                 spotirust_activate_playback_session(YES);
                                 spotirust_ios_enforce_remote_commands_main(NO);
                                 spotirust_ios_apply_now_playing_main();
-                                NSNumber *optVal = note.userInfo[AVAudioSessionInterruptionOptionKey];
-                                if (optVal && (optVal.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume) != 0) {
-                                    spotirust_enqueue_media_event(@"play");
+                                if (gLastKnownPlaying) {
+                                    spotirust_ios_begin_bg_resolve_task_main();
                                 }
+                                WKWebView *wvEnded = gMainWebView;
+                                if (wvEnded) {
+                                    [wvEnded evaluateJavaScript:@"window.__spDeck?.osInterruptResume?.()" completionHandler:nil];
+                                }
+                                // НЕ требуем AVAudioSessionInterruptionOptionShouldResume: JS osInterruptResume()
+                                // строго проверяет userPaused === false && shouldBePlaying === true.
+                                spotirust_enqueue_media_event(@"os_resume");
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                    spotirust_activate_playback_session(YES);
+                                    spotirust_ios_enforce_remote_commands_main(NO);
+                                    spotirust_ios_apply_now_playing_main();
+                                    if (gLastKnownPlaying) {
+                                        WKWebView *wvRetry = gMainWebView;
+                                        if (wvRetry) {
+                                            [wvRetry evaluateJavaScript:@"window.__spDeck?.osInterruptResume?.()" completionHandler:nil];
+                                        }
+                                    }
+                                });
                             }
                         }];
             [nc addObserverForName:UIApplicationDidBecomeActiveNotification

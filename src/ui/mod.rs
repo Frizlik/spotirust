@@ -3073,6 +3073,8 @@ impl AppState {
             return;
         };
 
+        media_controls::begin_bg_resolve_task();
+
         // Проверяем: если именно этот track.id уже предзагружен (как next ИЛИ как prev) — мгновенный старт за 0 мс!
         let (preloaded_id_match, preloaded_badge_snap) = {
             let npid = preloaded_next_track_id.read().clone();
@@ -3237,13 +3239,13 @@ impl AppState {
                 if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
                     return;
                 }
-                // Предзагруженная дека не стартанула за 4с -> подстраховываемся полноценным резолвом (таймаут 8с)
+                // Предзагруженная дека не стартанула за 4с -> подстраховываемся полноценным резолвом (таймаут 15с)
                 eprintln!("[AUDIO][watchdog] preloaded deck stalled 4s, re-resolving \"{track_artist_fb} - {track_title_fb}\"");
                 let _ = document::eval(&format!(
                     "window.__spDeck?.stopAll({gen}, {tid_json_wd})"
                 ));
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
+                    std::time::Duration::from_secs(15),
                     audio_source::resolve_audio_url(
                         &track_id_fb,
                         &track_artist_fb,
@@ -3266,14 +3268,15 @@ impl AppState {
                                 "window.__spDeck?.playNow({sjson}, {gen}, 0, 0, {tid_json_wd})"
                             ));
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                         if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                             is_loading_track.set(false);
                             is_playing.set(false);
+                            media_controls::end_bg_resolve_task();
                             let _ = document::eval(&format!(
                                 "window.__spDeck?.stopAll({gen}, '')"
                             ));
-                            state.show_toast("Таймаут запуска аудио (этап: audio.play).", true);
+                            state.show_toast("Таймаут запуска аудио (15с, этап: audio.play).", true);
                         }
                     }
                     Ok(Err(e)) => {
@@ -3282,6 +3285,7 @@ impl AppState {
                         }
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
@@ -3293,10 +3297,11 @@ impl AppState {
                         }
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
-                        state.show_toast("Таймаут поиска аудиопотока (8с, этап: resolve).", true);
+                        state.show_toast("Таймаут поиска аудиопотока (15с, этап: resolve).", true);
                     }
                 }
             });
@@ -3304,7 +3309,7 @@ impl AppState {
             return;
         }
 
-        // Мгновенный запуск резолва с жёстким таймаутом 8с + сторожевым таймером 8с на audio.play
+        // Мгновенный запуск резолва с общим таймаутом 15с + сторожевым таймером 15с на audio.play
         self.spawn_resolve_for_track(track, gen, tid_json);
     }
 
@@ -3340,7 +3345,7 @@ impl AppState {
         let t_click = std::time::Instant::now();
         let res_task = spawn_forever(async move {
             let resolve_outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(15),
                 audio_source::resolve_audio_url(
                     &track_id_for_src,
                     &track_artist_src,
@@ -3384,6 +3389,7 @@ impl AppState {
                     } else {
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
@@ -3395,16 +3401,17 @@ impl AppState {
                     state.preload_upcoming_track();
                     state.schedule_post_play_preload_check(gen);
 
-                    // Гарантированный сторожевой таймер 8с на этап audio.play: спиннер никогда не зависнет вечно!
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    // Гарантированный сторожевой таймер 15с на этап audio.play (покрывает медленный LTE + 5.5с reload)
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
                         is_loading_track.set(false);
                         is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
                         state.show_toast(
-                            "Таймаут запуска аудио (8с, этап: audio.play). Попробуй ещё раз.",
+                            "Таймаут запуска аудио (15с, этап: audio.play). Попробуй ещё раз.",
                             true,
                         );
                     }
@@ -3412,6 +3419,7 @@ impl AppState {
                 Ok(Err(e)) => {
                     is_playing.set(false);
                     is_loading_track.set(false);
+                    media_controls::end_bg_resolve_task();
                     let _ = document::eval(&format!(
                         "window.__spDeck?.stopAll({gen}, '')"
                     ));
@@ -3420,11 +3428,12 @@ impl AppState {
                 Err(_) => {
                     is_playing.set(false);
                     is_loading_track.set(false);
+                    media_controls::end_bg_resolve_task();
                     let _ = document::eval(&format!(
                         "window.__spDeck?.stopAll({gen}, '')"
                     ));
                     state.show_toast(
-                        "Таймаут загрузки трека (8с, этап: resolve). Источники не ответили.",
+                        "Таймаут загрузки трека (15с, этап: resolve). Источники не ответили.",
                         true,
                     );
                 }
@@ -3483,6 +3492,7 @@ impl AppState {
             is_playing.set(false);
             let mut loading_sig = self.is_loading_track;
             loading_sig.set(false);
+            media_controls::end_bg_resolve_task();
             let _ = document::eval(&format!(
                 "window.__spDeck?.stopAll({cur_gen}, '')"
             ));
@@ -3508,6 +3518,7 @@ impl AppState {
         }
 
         retry_sig.set(attempt + 1);
+        media_controls::begin_bg_resolve_task();
         Self::cancel_task_slot(resolve_slot);
         eprintln!(
             "[AUDIO][auto-retry] attempt={}/3 err_code={err_code} track=\"{} - {}\" resume={resume_sec:.1}s",
@@ -3526,7 +3537,7 @@ impl AppState {
 
         let task = spawn_forever(async move {
             let retry_res = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(15),
                 audio_source::resolve_audio_url_retry(
                     &tid,
                     &tart,
@@ -3555,19 +3566,21 @@ impl AppState {
                         state.sync_external_presence(resume_sec);
                     }
                     state.preload_upcoming_track();
-                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     if { *play_gen.read() } == cur_gen && { *loading_sig.read() } {
                         loading_sig.set(false);
                         is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({cur_gen}, '')"
                         ));
-                        state.show_toast("Таймаут запуска аудио после смены источника (этап: audio.play).", true);
+                        state.show_toast("Таймаут запуска аудио после смены источника (15с, этап: audio.play).", true);
                     }
                 }
                 Ok(Err(e)) => {
                     is_playing.set(false);
                     loading_sig.set(false);
+                    media_controls::end_bg_resolve_task();
                     let _ = document::eval(&format!(
                         "window.__spDeck?.stopAll({cur_gen}, '')"
                     ));
@@ -3577,8 +3590,12 @@ impl AppState {
                 Err(_) => {
                     is_playing.set(false);
                     loading_sig.set(false);
+                    media_controls::end_bg_resolve_task();
+                    let _ = document::eval(&format!(
+                        "window.__spDeck?.stopAll({cur_gen}, '')"
+                    ));
                     state.sync_external_presence(0.0);
-                    state.show_toast("Таймаут подбора запасного источника (8с, этап: resolve).", true);
+                    state.show_toast("Таймаут подбора запасного источника (15с, этап: resolve).", true);
                 }
             }
         });
@@ -4654,6 +4671,7 @@ impl AppState {
         let rep = { *self.repeat_mode.read() };
 
         if let Some(idx) = cur {
+            media_controls::begin_bg_resolve_task();
             if rep == RepeatMode::One && idx < len {
                 self.play_from_queue(idx);
                 return;
@@ -4679,6 +4697,7 @@ impl AppState {
                 let pgen = { *provider_gen.read() };
                 let existing_snap = { queue.read().clone() };
                 if let Some(last) = last_opt {
+                    let mut playing_sig = self.is_playing;
                     spawn_forever(async move {
                         let more = library::get_autoplay_recommendations(
                             &last,
@@ -4687,7 +4706,14 @@ impl AppState {
                             &existing_snap,
                         )
                         .await;
-                        if { *provider_gen.read() } != pgen || more.is_empty() {
+                        if { *provider_gen.read() } != pgen {
+                            return;
+                        }
+                        if more.is_empty() {
+                            playing_sig.set(false);
+                            media_controls::end_bg_resolve_task();
+                            let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                            state.sync_external_presence(0.0);
                             return;
                         }
                         let mut q = { queue.read().clone() };
@@ -4697,12 +4723,24 @@ impl AppState {
                             q.extend(unique_more);
                             queue.set(q);
                             state.play_from_queue(next_start);
+                        } else {
+                            playing_sig.set(false);
+                            media_controls::end_bg_resolve_task();
+                            let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                            state.sync_external_presence(0.0);
                         }
                     });
+                } else {
+                    let mut playing = self.is_playing;
+                    playing.set(false);
+                    media_controls::end_bg_resolve_task();
+                    let _ = document::eval("window.__spDeck?.stopAll(null, '')");
+                    self.sync_external_presence(0.0);
                 }
             } else {
                 let mut playing = self.is_playing;
                 playing.set(false);
+                media_controls::end_bg_resolve_task();
                 let _ = document::eval("window.__spDeck?.stopAll(null, '')");
                 self.sync_external_presence(0.0);
             }
