@@ -3014,6 +3014,22 @@ impl AppState {
         sync_slot.set(task);
     }
 
+    async fn read_audio_play_timeout_diag(gen: u64) -> Option<String> {
+        let js = format!("return window.__spDeck?.getAudioTimeoutDiag?.({gen}) || '';");
+        match tokio::time::timeout(std::time::Duration::from_millis(600), document::eval(&js)).await
+        {
+            Ok(Ok(val)) => {
+                let s = val.as_str().unwrap_or("").trim().to_string();
+                if s == "PLAYING" {
+                    None
+                } else {
+                    Some(s)
+                }
+            }
+            _ => Some(String::new()),
+        }
+    }
+
     pub fn play_from_queue(&self, idx: usize) {
         self.play_from_queue_verified(idx, None);
     }
@@ -3270,13 +3286,26 @@ impl AppState {
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                         if { *play_gen.read() } == gen && { *is_loading_track.read() } {
+                            let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
+                                is_loading_track.set(false);
+                                is_playing.set(true);
+                                return;
+                            };
+                            if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
+                                return;
+                            }
                             is_loading_track.set(false);
                             is_playing.set(false);
                             media_controls::end_bg_resolve_task();
                             let _ = document::eval(&format!(
                                 "window.__spDeck?.stopAll({gen}, '')"
                             ));
-                            state.show_toast("Таймаут запуска аудио (15с, этап: audio.play).", true);
+                            let msg = if diag.is_empty() {
+                                "Таймаут запуска аудио (15с, этап: audio.play).".to_string()
+                            } else {
+                                format!("Таймаут запуска аудио (15с, этап: audio.play, {diag}).")
+                            };
+                            state.show_toast(msg, true);
                         }
                     }
                     Ok(Err(e)) => {
@@ -3404,16 +3433,29 @@ impl AppState {
                     // Гарантированный сторожевой таймер 15с на этап audio.play (покрывает медленный LTE + 5.5с reload)
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     if { *play_gen.read() } == gen && { *is_loading_track.read() } {
+                        let Some(diag) = Self::read_audio_play_timeout_diag(gen).await else {
+                            is_loading_track.set(false);
+                            is_playing.set(true);
+                            return;
+                        };
+                        if { *play_gen.read() } != gen || !{ *is_loading_track.read() } {
+                            return;
+                        }
                         is_loading_track.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({gen}, '')"
                         ));
-                        state.show_toast(
-                            "Таймаут запуска аудио (15с, этап: audio.play). Попробуй ещё раз.",
-                            true,
-                        );
+                        let msg = if diag.is_empty() {
+                            "Таймаут запуска аудио (15с, этап: audio.play). Попробуй ещё раз."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Таймаут запуска аудио (15с, этап: audio.play, {diag}). Попробуй ещё раз."
+                            )
+                        };
+                        state.show_toast(msg, true);
                     }
                 }
                 Ok(Err(e)) => {
@@ -3568,13 +3610,29 @@ impl AppState {
                     state.preload_upcoming_track();
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     if { *play_gen.read() } == cur_gen && { *loading_sig.read() } {
+                        let Some(diag) = Self::read_audio_play_timeout_diag(cur_gen).await else {
+                            loading_sig.set(false);
+                            is_playing.set(true);
+                            return;
+                        };
+                        if { *play_gen.read() } != cur_gen || !{ *loading_sig.read() } {
+                            return;
+                        }
                         loading_sig.set(false);
                         is_playing.set(false);
                         media_controls::end_bg_resolve_task();
                         let _ = document::eval(&format!(
                             "window.__spDeck?.stopAll({cur_gen}, '')"
                         ));
-                        state.show_toast("Таймаут запуска аудио после смены источника (15с, этап: audio.play).", true);
+                        let msg = if diag.is_empty() {
+                            "Таймаут запуска аудио после смены источника (15с, этап: audio.play)."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Таймаут запуска аудио после смены источника (15с, этап: audio.play, {diag})."
+                            )
+                        };
+                        state.show_toast(msg, true);
                     }
                 }
                 Ok(Err(e)) => {

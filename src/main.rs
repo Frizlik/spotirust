@@ -387,6 +387,8 @@ window.__spDeck = window.__spDeck || (function() {
     let userPaused = false;
     let osInterrupted = false;
     let startingNewTrack = false;
+    let isLoadingTrack = false;
+    let playInFlight = false;
     let currentTab = 'Home';
     let lastTabSwitchMs = 0;
     let lastMediaPosSyncMs = 0;
@@ -987,7 +989,7 @@ window.__spDeck = window.__spDeck || (function() {
         const el = getAudio(activeDeck);
         const src = (el && el.getAttribute('src')) || '';
         const hasRealSrc = !!(el && src && !src.startsWith('data:audio/wav'));
-        const keepAliveBridging = !!(IS_IOS && (iosKeepAliveActive || ((switchingTrack || startingNewTrack) && shouldBePlaying && !userPaused && !osInterrupted)));
+        const keepAliveBridging = !!(IS_IOS && (iosKeepAliveActive || ((switchingTrack || startingNewTrack || isLoadingTrack) && shouldBePlaying && !userPaused && !osInterrupted)));
         const realPlaying = (typeof overridePlaying === 'boolean')
             ? overridePlaying
             : (keepAliveBridging ? true : !!(hasRealSrc && !el.paused && !el.ended));
@@ -1303,7 +1305,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (pr && typeof pr.then === 'function') {
                     pr.then(() => {
                         try {
-                            if ((el.getAttribute('src') || '').startsWith('data:audio/wav')) {
+                            if (!iosKeepAliveActive && !isLoadingTrack && (el.getAttribute('src') || '') === SILENT_WAV) {
                                 el.pause();
                             }
                         } catch (_) {}
@@ -1311,7 +1313,7 @@ window.__spDeck = window.__spDeck || (function() {
                     }).catch(() => {});
                 } else {
                     try {
-                        if ((el.getAttribute('src') || '').startsWith('data:audio/wav')) {
+                        if (!iosKeepAliveActive && !isLoadingTrack && (el.getAttribute('src') || '') === SILENT_WAV) {
                             el.pause();
                         }
                     } catch (_) {}
@@ -1319,6 +1321,23 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             } catch (_) {}
         });
+    }
+
+    function markTrackStarted(el, reqId) {
+        if (!el || el !== getAudio(activeDeck)) return false;
+        if (reqId != null && reqId !== currentReqId) return false;
+        const src = el.getAttribute('src') || '';
+        if (!src || src.startsWith('data:audio/wav')) return false;
+        if (el.paused || el.ended) return false;
+        isLoadingTrack = false;
+        startingNewTrack = false;
+        playInFlight = false;
+        deckUnlocked[activeDeck] = true;
+        if (loadingNotifiedReqId !== currentReqId) {
+            loadingNotifiedReqId = currentReqId;
+            triggerState(true, true);
+        }
+        return true;
     }
 
     function clearStallWatchdog() {
@@ -1336,13 +1355,23 @@ window.__spDeck = window.__spDeck || (function() {
         const nextFallback = (deckFallbacks[idx] || []).shift();
         if (nextFallback) {
             try { console.warn('[Audio] switching to fallback after ' + reason + ': ' + nextFallback); } catch (_) {}
+            isLoadingTrack = true;
+            playInFlight = false;
+            clearStallWatchdog();
+            clearUnexpectedPauseRetries();
+            suppressPauseNotify = true;
+            suppressPauseUntilMs = Date.now() + 250;
+            notePauseReason('playNow_replace');
+            try { if (!el.paused) el.pause(); } catch (_) {}
+            finally { suppressPauseNotify = false; }
             el.src = nextFallback;
-            el.load();
+            try { el.load(); } catch (_) {}
             applyRateToElement(el);
-            armStallWatchdog(el, currentReqId, false);
             safePlay(el, currentReqId);
             return;
         }
+        isLoadingTrack = false;
+        playInFlight = false;
         const curPos = (isFinite(el.currentTime) && el.currentTime > 1) ? el.currentTime : 0;
         const pendPos = (pendingSeekSec != null && isFinite(pendingSeekSec) && pendingSeekSec > 1) ? pendingSeekSec : 0;
         const ovrPos = (overrideResumeSec != null && isFinite(overrideResumeSec) && overrideResumeSec > 1) ? overrideResumeSec : 0;
@@ -1362,13 +1391,13 @@ window.__spDeck = window.__spDeck || (function() {
 
     function armStallWatchdog(el, reqId, isMidPlaybackStall) {
         clearStallWatchdog();
-        if (!el) return;
+        if (!el || isLoadingTrack) return;
         const startCur = Number(el.currentTime) || 0;
         stallStartCur = startCur;
         const delayMs = isMidPlaybackStall ? 5500 : 6000;
         stallTimer = setTimeout(() => {
             stallTimer = null;
-            if (reqId !== currentReqId || !shouldBePlaying || userPaused || osInterrupted || switchingTrack) return;
+            if (isLoadingTrack || reqId !== currentReqId || !shouldBePlaying || userPaused || osInterrupted || switchingTrack) return;
             if (el !== getAudio(activeDeck)) return;
             const src = el.getAttribute('src') || '';
             if (!src || src.startsWith('data:audio/wav')) return;
@@ -1397,10 +1426,13 @@ window.__spDeck = window.__spDeck || (function() {
                 if (IS_IOS) {
                     postIosBridge({ type: 'beginBgTask' });
                 }
+                isLoadingTrack = true;
+                playInFlight = false;
                 suppressPauseNotify = true;
-                suppressPauseUntilMs = Date.now() + 200;
+                suppressPauseUntilMs = Date.now() + 250;
                 notePauseReason('stall_reload');
                 try {
+                    if (!el.paused) el.pause();
                     el.src = src;
                     el.load();
                 } catch (_) {
@@ -1408,7 +1440,6 @@ window.__spDeck = window.__spDeck || (function() {
                     suppressPauseNotify = false;
                 }
                 applyRateToElement(el);
-                armStallWatchdog(el, reqId, true);
                 ensurePlay(el, reqId, 0);
                 return;
             }
@@ -1427,22 +1458,25 @@ window.__spDeck = window.__spDeck || (function() {
         const expectedSwitch = switchEpoch;
         const attempt = retryCount || 0;
         if (userPaused || osInterrupted || !shouldBePlaying || expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
+        if (playInFlight && attempt > 0) return;
         try {
+            playInFlight = true;
             const pr = el.play();
             if (pr && typeof pr.then === 'function') {
                 pr.then(() => {
-                    if (expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
+                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
+                    playInFlight = false;
                     const src = el.getAttribute('src') || '';
                     if (!src || src.startsWith('data:audio/wav')) return;
                     if (!el.paused && !el.ended) {
                         if (el.readyState >= 3 && (stallStartCur === null || (el.currentTime || 0) > stallStartCur + 0.05)) {
                             clearStallWatchdog();
                         }
-                        loadingNotifiedReqId = currentReqId;
-                        triggerState(true);
+                        markTrackStarted(el, expectedReq);
                     }
                 }).catch((err) => {
-                    if (expectedReq !== currentReqId || el !== getAudio(activeDeck)) return;
+                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
+                    playInFlight = false;
                     if (!err) return;
                     const name = String(err.name || 'PlayError');
                     const msg = String(err.message || err);
@@ -1450,30 +1484,29 @@ window.__spDeck = window.__spDeck || (function() {
                     const shortSrc = src.length > 72 ? (src.slice(0, 72) + '...') : src;
                     logDeckLine('[Deck] play() rejected: ' + name + ' ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
                     if (name === 'AbortError' || name === 'NotAllowedError') {
-                        // При AbortError / NotAllowedError после смены src или пробуждения WebKit
-                        // повторяем play() на loadeddata и canplay + резервно по таймеру (пока !userPaused).
-                        if (shouldBePlaying && !userPaused && !osInterrupted && attempt < 4) {
+                        if (shouldBePlaying && !userPaused && !osInterrupted && attempt < 3) {
                             let fired = false;
                             const retryOnce = () => {
                                 if (fired) return;
                                 fired = true;
                                 if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || !shouldBePlaying || userPaused || osInterrupted || el !== getAudio(activeDeck)) return;
-                                if (el.paused && !el.ended) {
+                                if (el.paused && !el.ended && !playInFlight) {
                                     ensurePlay(el, expectedReq, attempt + 1);
                                 }
                             };
                             if (el.readyState >= 3) {
-                                setTimeout(retryOnce, [140, 260, 500, 800][attempt] || 400);
+                                setTimeout(retryOnce, [200, 500, 1000][attempt] || 500);
                             } else {
-                                el.addEventListener('loadeddata', retryOnce, { once: true });
                                 el.addEventListener('canplay', retryOnce, { once: true });
-                                setTimeout(retryOnce, [200, 450, 750, 1100][attempt] || 600);
+                                setTimeout(retryOnce, [300, 700, 1300][attempt] || 700);
                             }
                             return;
                         }
+                        isLoadingTrack = false;
                         clearStallWatchdog();
                         return;
                     }
+                    isLoadingTrack = false;
                     clearStallWatchdog();
                     if (name === 'NotSupportedError') {
                         fallbackOrRetryActiveDeck(el, expectedReq, 'NotSupportedError');
@@ -1481,23 +1514,34 @@ window.__spDeck = window.__spDeck || (function() {
                     }
                     triggerError('Audio ' + name + ' (этап: audio.play): ' + msg + (shortSrc ? ' [' + shortSrc + ']' : ''));
                 });
+            } else {
+                playInFlight = false;
+                if (!el.paused && !el.ended) {
+                    markTrackStarted(el, expectedReq);
+                }
             }
         } catch (err) {
+            playInFlight = false;
+            isLoadingTrack = false;
             clearStallWatchdog();
             if (err) {
                 triggerError('Audio play() error (этап: audio.play): ' + String(err.message || err));
             }
         }
-        // На первом вызове (attempt === 0) ставим страховочные проверки до 3с:
-        // если !userPaused && d0.paused (включая поздний приход метаданных на LTE), повторно стартуем воспроизведение.
+        // Страховка автостарта после resolve: если play() не в полёте, метаданные уже пришли,
+        // а d0 остался на паузе при userPaused === false — аккуратно запускаем play().
         if (attempt === 0) {
-            [200, 700, 1600, 3000].forEach((delayMs) => {
+            [400, 1300, 2800].forEach((delayMs) => {
                 setTimeout(() => {
-                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || userPaused || osInterrupted || !shouldBePlaying || switchingTrack) return;
+                    if (expectedReq !== currentReqId || expectedSwitch !== switchEpoch || userPaused || osInterrupted || !shouldBePlaying || switchingTrack || playInFlight) return;
                     if (el !== getAudio(activeDeck)) return;
                     const src = el.getAttribute('src') || '';
                     if (!src || src.startsWith('data:audio/wav')) return;
-                    if (el.paused && !el.ended) {
+                    if (!el.paused && !el.ended && (el.readyState >= 2 || el.currentTime > 0.05)) {
+                        markTrackStarted(el, expectedReq);
+                        return;
+                    }
+                    if (el.paused && !el.ended && el.readyState >= 1) {
                         logDeckLine('[Deck] ensurePlay guard (' + delayMs + 'ms, rs=' + el.readyState + ')');
                         ensurePlay(el, expectedReq, 1);
                     }
@@ -1862,15 +1906,16 @@ window.__spDeck = window.__spDeck || (function() {
         }
     }
 
-    function triggerState(playing) {
+    function triggerState(playing, forceNotifyLoad) {
         const next = !!playing;
         lastPlaying = next;
         syncClipVideo(lastCurSec, lastPlaying);
         if (window.__spViz && window.__spViz.onPlayState) {
             window.__spViz.onPlayState(next);
         }
-        // На iOS в фоне не дёргаем синхронный XHR в Dioxus DOM — откладываем обновление кнопки UI до возврата на экран.
-        if (IS_IOS && document.hidden) {
+        // На iOS в фоне не дёргаем синхронный XHR в Dioxus DOM — КРОМЕ первичного подтверждения старта трека
+        // (`forceNotifyLoad`), чтобы Rust гарантированно снял `is_loading_track = false` и не уронил 15с watchdog!
+        if (IS_IOS && document.hidden && !forceNotifyLoad) {
             pendingUiStateSync = next;
             return;
         }
@@ -1996,23 +2041,28 @@ window.__spDeck = window.__spDeck || (function() {
             if (!cur) return false;
             switchingTrack = false;
             startingNewTrack = true;
+            isLoadingTrack = true;
+            playInFlight = false;
             osInterrupted = false;
             stallReloadAttempts = 0;
             stallPausedKickDone = false;
             unexpectedPauseRetryCount = 0;
             pendingSeekSec = null;
+            clearStallWatchdog();
             clearUnexpectedPauseRetries();
             switchEpoch++;
             activeTrackId = swappedTid;
             deckTrackIds[activeDeck] = swappedTid;
             deckFallbacks[activeDeck] = Array.isArray(nextSrcObj.fallbackUrls) ? nextSrcObj.fallbackUrls.slice() : [];
             stopIosKeepAlive(cur);
+            suppressPauseNotify = true;
+            suppressPauseUntilMs = Date.now() + 250;
+            notePauseReason('playNow_replace');
+            try { if (!cur.paused) cur.pause(); } catch (_) {}
+            finally { suppressPauseNotify = false; }
             cur.muted = false;
-            if (cur.getAttribute('src') === nextSrcObj.streamUrl) {
-                try { cur.currentTime = 0; } catch (_) {}
-            } else {
-                cur.src = nextSrcObj.streamUrl;
-            }
+            cur.src = nextSrcObj.streamUrl;
+            try { cur.load(); } catch (_) {}
             applyRateToElement(cur);
             lastActiveLyricIdx = -1;
             listenAccumSec = 0;
@@ -2021,7 +2071,6 @@ window.__spDeck = window.__spDeck || (function() {
             preloadAskedEpoch = -1;
             userPaused = false;
             shouldBePlaying = true;
-            armStallWatchdog(cur, currentReqId, false);
             ensurePlay(cur, currentReqId, 0);
             notifyCrossfadeAdvance(swappedTid);
             return true;
@@ -2139,7 +2188,7 @@ window.__spDeck = window.__spDeck || (function() {
     }
 
     function resumeIfUnexpectedlyPaused(source) {
-        if (userPaused || !shouldBePlaying || switchingTrack) return;
+        if (userPaused || !shouldBePlaying || switchingTrack || isLoadingTrack || osInterrupted) return;
         const now = Date.now();
         // Короткий debounce (50ms), чтобы не блокировать нативный didBecomeActive после visibilitychange
         if (now < resumeCoalesceUntilMs) return;
@@ -2148,7 +2197,7 @@ window.__spDeck = window.__spDeck || (function() {
         const expectedGen = currentReqId;
         const expectedSwitch = switchEpoch;
         const attempt = (label) => {
-            if (userPaused || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch) return;
+            if (userPaused || !shouldBePlaying || switchingTrack || isLoadingTrack || osInterrupted || expectedGen !== currentReqId || expectedSwitch !== switchEpoch) return;
             const cur = getAudio(activeDeck);
             const src = cur ? (cur.getAttribute('src') || '') : '';
             if (!cur || !src || src.startsWith('data:audio/wav') || cur.ended) return;
@@ -2211,6 +2260,7 @@ window.__spDeck = window.__spDeck || (function() {
             if (!playHost) return;
             const nestedCtrl = t.closest('button, a, input, .artist-link, .track-album, .dl-btn, .row-action-btn, .icon-btn');
             if (nestedCtrl && nestedCtrl !== playHost && playHost.contains(nestedCtrl)) return;
+            unlockDecks();
             window.__spDeck?.prepareSwitch?.();
         }, true);
 
@@ -2288,20 +2338,9 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!el.paused) {
                     syncMediaSessionPosition(true);
                     pushNativeMediaSync(true);
-                } else if (shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && !el.ended) {
+                } else if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         ensurePlay(el, currentReqId, 0);
-                        const expectedGen = currentReqId;
-                        const expectedSwitch = switchEpoch;
-                        [350, 1000].forEach((delayMs) => {
-                            setTimeout(() => {
-                                if (userPaused || osInterrupted || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
-                                if (el.paused && !el.ended) {
-                                    logDeckLine('[Deck] post-metadata autostart guard (' + delayMs + 'ms, rs=' + el.readyState + ')');
-                                    ensurePlay(el, expectedGen, 0);
-                                }
-                            }, delayMs);
-                        });
                     }
                 }
             });
@@ -2311,7 +2350,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (!src || src.startsWith('data:audio/wav')) return;
                 if (!isFinite(el.duration) || el.duration <= 0) return;
                 updateProgressUi(el.currentTime || 0, el.duration);
-                if (shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
+                if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         logDeckLine('[Deck] durationchange while paused (userPaused=false), forcing play()');
                         ensurePlay(el, currentReqId, 0);
@@ -2325,7 +2364,7 @@ window.__spDeck = window.__spDeck || (function() {
                 if (perfFirstByteMs === null && perfStartMs > 0) {
                     perfFirstByteMs = Math.max(0, Math.round(performance.now() - perfStartMs));
                 }
-                if (shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
+                if (!playInFlight && shouldBePlaying && !userPaused && !osInterrupted && !switchingTrack && el.paused && !el.ended) {
                     if (!activeTrackId || !deckTrackIds[activeDeck] || deckTrackIds[activeDeck] === activeTrackId) {
                         ensurePlay(el, currentReqId, 0);
                     }
@@ -2340,15 +2379,15 @@ window.__spDeck = window.__spDeck || (function() {
                         if (el.readyState >= 3 && (stallStartCur === null || (el.currentTime || 0) > stallStartCur + 0.05)) {
                             clearStallWatchdog();
                         }
-                        loadingNotifiedReqId = currentReqId;
-                        triggerState(true);
-                    } else if (el.paused && !el.ended) {
+                        markTrackStarted(el, currentReqId);
+                    } else if (!playInFlight && el.paused && !el.ended) {
                         logDeckLine('[Deck] canplay while paused (userPaused=false), forcing play()');
                         ensurePlay(el, currentReqId, 0);
                     }
                 }
             });
             el.addEventListener('stalled', () => {
+                if (isLoadingTrack) return;
                 if (el !== getAudio(activeDeck)) return;
                 if (!shouldBePlaying || userPaused || osInterrupted || switchingTrack) return;
                 const src = el.getAttribute('src') || '';
@@ -2359,6 +2398,7 @@ window.__spDeck = window.__spDeck || (function() {
                 }
             });
             el.addEventListener('waiting', () => {
+                if (isLoadingTrack) return;
                 if (el !== getAudio(activeDeck)) return;
                 if (!shouldBePlaying || userPaused || osInterrupted || switchingTrack) return;
                 const src = el.getAttribute('src') || '';
@@ -2413,6 +2453,8 @@ window.__spDeck = window.__spDeck || (function() {
                 shouldBePlaying = true;
                 osInterrupted = false;
                 startingNewTrack = false;
+                isLoadingTrack = false;
+                playInFlight = false;
                 stallPausedKickDone = false;
                 unexpectedPauseRetryCount = 0;
                 clearUnexpectedPauseRetries();
@@ -2432,12 +2474,12 @@ window.__spDeck = window.__spDeck || (function() {
                 if (el.readyState >= 3 || stallStartCur === null || (el.currentTime || 0) > stallStartCur + 0.05) {
                     clearStallWatchdog();
                 }
-                loadingNotifiedReqId = currentReqId;
                 syncMediaSessionPlaybackState(true);
                 syncMediaSessionPosition(true, true);
                 // Передаём started=true: Obj-C сбросит gSkipResolveInFlight и закроет SpotiRustBgResolve через 5с
                 // (дав фоновой 2-секундной предзагрузке следующего трека спокойно завершиться в фоне!)
                 pushNativeMediaSync(true, true, true);
+                markTrackStarted(el, currentReqId);
                 triggerState(true);
                 // На foreground (и Desktop) страхуем предзагрузку через 2с ТОЛЬКО если ни next, ни prev ещё не готовы
                 // (не затирая уже готовый кэш на первом/последнем треке!); на iOS в фоне 2с таймер держит сам Rust Tokio.
@@ -2481,6 +2523,7 @@ window.__spDeck = window.__spDeck || (function() {
                 setTimeout(reapplyPlayingState, 900);
             });
             el.addEventListener('pause', () => {
+                if (isLoadingTrack) return;
                 if (el !== getAudio(activeDeck)) return;
                 if (!el.paused) return;
                 const src = el.getAttribute('src') || '';
@@ -2525,8 +2568,8 @@ window.__spDeck = window.__spDeck || (function() {
                                 if (delayMs === 350) {
                                     iosSpuriousPauseGuardActive = false;
                                 }
-                                if (userPaused || osInterrupted || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
-                                if (el.paused && !el.ended) {
+                                if (userPaused || osInterrupted || isLoadingTrack || !shouldBePlaying || switchingTrack || expectedGen !== currentReqId || expectedSwitch !== switchEpoch || el !== getAudio(activeDeck)) return;
+                                if (el.paused && !el.ended && !playInFlight) {
                                     ensurePlay(el, expectedGen, 0);
                                     if (stepIdx === 3 && !stallTimer) {
                                         armStallWatchdog(el, expectedGen, true);
@@ -2563,9 +2606,8 @@ window.__spDeck = window.__spDeck || (function() {
                         stallReloadAttempts = 0;
                         stallPausedKickDone = false;
                     }
-                    if (cur > 0.05 && loadingNotifiedReqId !== currentReqId) {
-                        loadingNotifiedReqId = currentReqId;
-                        triggerState(true);
+                    if (cur > 0.05 || el.readyState >= 2) {
+                        markTrackStarted(el, currentReqId);
                     }
                     const delta = cur - listenLastTime;
                     if (delta > 0 && delta < 2.2) {
@@ -2654,12 +2696,20 @@ window.__spDeck = window.__spDeck || (function() {
                 clearStallWatchdog();
                 const nextFallback = (deckFallbacks[idx] || []).shift();
                 if (nextFallback) {
+                    isLoadingTrack = true;
+                    playInFlight = false;
+                    suppressPauseNotify = true;
+                    suppressPauseUntilMs = Date.now() + 250;
+                    notePauseReason('playNow_replace');
+                    try { if (!el.paused) el.pause(); } catch (_) {}
+                    finally { suppressPauseNotify = false; }
                     el.src = nextFallback;
-                    el.load();
+                    try { el.load(); } catch (_) {}
                     applyRateToElement(el);
-                    armStallWatchdog(el, currentReqId);
                     safePlay(el, currentReqId);
                 } else {
+                    isLoadingTrack = false;
+                    playInFlight = false;
                     const errCode = el.error ? el.error.code : 0;
                     const errNames = { 1: 'MEDIA_ERR_ABORTED', 2: 'MEDIA_ERR_NETWORK', 3: 'MEDIA_ERR_DECODE', 4: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
                     const errLabel = errNames[errCode] || ('MEDIA_ERR_' + errCode);
@@ -2687,6 +2737,7 @@ window.__spDeck = window.__spDeck || (function() {
             });
         });
     }
+    ensureAudioListeners();
 
     return {
         get gen() {
@@ -2787,11 +2838,15 @@ window.__spDeck = window.__spDeck || (function() {
                 userPaused = false;
                 shouldBePlaying = true;
                 switchingTrack = true;
+                isLoadingTrack = false;
+                playInFlight = false;
                 osInterrupted = false;
                 clearUnexpectedPauseRetries();
             } else {
                 switchingTrack = false;
                 startingNewTrack = false;
+                isLoadingTrack = false;
+                playInFlight = false;
                 shouldBePlaying = false;
                 osInterrupted = false;
                 clearUnexpectedPauseRetries();
@@ -3012,38 +3067,40 @@ window.__spDeck = window.__spDeck || (function() {
             resumeAnalyser();
             switchingTrack = false;
             startingNewTrack = true;
+            isLoadingTrack = true;
+            playInFlight = false;
             osInterrupted = false;
             stallReloadAttempts = 0;
             stallPausedKickDone = false;
             unexpectedPauseRetryCount = 0;
+            clearStallWatchdog();
             clearUnexpectedPauseRetries();
             switchEpoch++;
-            if (!IS_IOS && !cur.paused) {
-                suppressPauseNotify = true;
-                suppressPauseUntilMs = Date.now() + 80;
-                notePauseReason('playNow_replace');
-                try { cur.pause(); } catch (_) {}
-                finally { suppressPauseNotify = false; }
-            } else {
-                suppressPauseUntilMs = 0;
+            // Выключаем loop тихого keep-alive и делаем чистый сброс (pause -> src -> load -> play)
+            // под isLoadingTrack = true, чтобы события смены src не перебивали основной play().
+            stopIosKeepAlive(cur);
+            suppressPauseNotify = true;
+            suppressPauseUntilMs = Date.now() + 250;
+            notePauseReason('playNow_replace');
+            try {
+                if (!cur.paused) cur.pause();
+            } catch (_) {
+            } finally {
+                suppressPauseNotify = false;
             }
             deckFallbacks[activeDeck] = Array.isArray(sourced.fallbackUrls) ? sourced.fallbackUrls.slice() : [];
             deckTrackIds[activeDeck] = activeTrackId;
             setDeckGain(activeDeck, masterVol / 100, true);
-            // Выключаем loop тихого keep-alive прямо перед подстановкой реального URL (БЕЗ паузы и БЕЗ сброса src!)
-            stopIosKeepAlive(cur);
             cur.muted = false;
             pendingSeekSec = seekAfter > 0 ? seekAfter : null;
-            if (cur.getAttribute('src') === sourced.streamUrl) {
-                try { cur.currentTime = seekAfter > 0 ? seekAfter : 0; } catch (_) {}
-            } else {
-                cur.src = sourced.streamUrl;
-                if (!IS_IOS) cur.load();
+            cur.src = sourced.streamUrl;
+            try { cur.load(); } catch (_) {}
+            if (seekAfter > 0) {
+                try { cur.currentTime = seekAfter; } catch (_) {}
             }
             applyRateToElement(cur);
             userPaused = false;
             shouldBePlaying = true;
-            armStallWatchdog(cur, currentReqId, false);
             ensurePlay(cur, currentReqId, 0);
         },
         preloadNext(sourced, reqId, trackId) {
@@ -3064,10 +3121,10 @@ window.__spDeck = window.__spDeck || (function() {
                     updateProgressUi(c, d);
                 }, 40);
             }
-            if (IS_IOS && !userPaused && shouldBePlaying) {
+            if (IS_IOS && !userPaused && shouldBePlaying && !isLoadingTrack && !osInterrupted) {
                 const expectedGen = currentReqId;
                 const guardTabResume = (delayLabel) => {
-                    if (userPaused || !shouldBePlaying || expectedGen !== currentReqId) return;
+                    if (userPaused || !shouldBePlaying || isLoadingTrack || osInterrupted || playInFlight || expectedGen !== currentReqId) return;
                     const cur = getAudio(activeDeck);
                     const src = cur ? (cur.getAttribute('src') || '') : '';
                     if (cur && src && !src.startsWith('data:audio/wav') && cur.paused && !cur.ended) {
@@ -3098,6 +3155,8 @@ window.__spDeck = window.__spDeck || (function() {
             ensureAudioListeners();
             osInterrupted = true;
             startingNewTrack = false;
+            isLoadingTrack = false;
+            playInFlight = false;
             clearUnexpectedPauseRetries();
             notePauseReason('os_interrupt');
             clearStallWatchdog();
@@ -3173,6 +3232,8 @@ window.__spDeck = window.__spDeck || (function() {
             shouldBePlaying = false;
             osInterrupted = false;
             startingNewTrack = false;
+            isLoadingTrack = false;
+            playInFlight = false;
             clearUnexpectedPauseRetries();
             notePauseReason('user_pause');
             clearStallWatchdog();
@@ -3215,6 +3276,8 @@ window.__spDeck = window.__spDeck || (function() {
                     shouldBePlaying = false;
                     osInterrupted = false;
                     startingNewTrack = false;
+                    isLoadingTrack = false;
+                    playInFlight = false;
                     clearUnexpectedPauseRetries();
                     notePauseReason('sleep_timer_fade');
                     clearStallWatchdog();
@@ -3244,6 +3307,8 @@ window.__spDeck = window.__spDeck || (function() {
             shouldBePlaying = false;
             osInterrupted = false;
             startingNewTrack = false;
+            isLoadingTrack = false;
+            playInFlight = false;
             clearUnexpectedPauseRetries();
             notePauseReason('stopAndReset');
             clearStallWatchdog();
@@ -3306,6 +3371,8 @@ window.__spDeck = window.__spDeck || (function() {
                 shouldBePlaying = false;
                 osInterrupted = false;
                 startingNewTrack = false;
+                isLoadingTrack = false;
+                playInFlight = false;
                 clearUnexpectedPauseRetries();
                 notePauseReason('user_toggle_pause');
                 clearStallWatchdog();
@@ -3472,6 +3539,25 @@ window.__spDeck = window.__spDeck || (function() {
         },
         isPlaying() {
             return !!lastPlaying;
+        },
+        getAudioTimeoutDiag(expectedGen) {
+            const d0 = getAudio(activeDeck);
+            if (!d0) return 'd0=none';
+            const src = d0.getAttribute('src') || '';
+            const hasReal = !!(src && !src.startsWith('data:audio/wav'));
+            const activelyPlaying = !!(
+                hasReal
+                && !d0.paused
+                && !d0.ended
+                && (expectedGen == null || Number(expectedGen) === currentReqId)
+                && (d0.readyState >= 2 || (isFinite(d0.currentTime) && d0.currentTime > 0.05))
+            );
+            if (activelyPlaying) {
+                markTrackStarted(d0, currentReqId);
+                return 'PLAYING';
+            }
+            const errCode = (d0.error && d0.error.code != null) ? d0.error.code : 'none';
+            return 'rs=' + d0.readyState + ' ns=' + d0.networkState + ' err=' + errCode + ' paused=' + d0.paused;
         },
         setMediaSession(title, artist, album, coverUrl, playing) {
             if (title) {
