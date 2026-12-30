@@ -11,6 +11,7 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -328,6 +329,10 @@ void spotirust_ios_media_set_track_playback_ex(
 );
 
 // MARK: - Native Dual-Deck Audio Engine (`AVAudioEngine` + `AVAudioUnitTimePitch` + `AVAudioUnitEQ`)
+// 100% lock-free deck lifecycle: NEVER hold any lock across [playerNode stop/pause/play/scheduleBuffer]
+// or [engine startAndReturnError:]. AVFoundation invokes scheduleBuffer completionHandlers synchronously
+// inside [playerNode stop], so completion handlers check atomic _deckGen[deck] first and return
+// immediately with zero locks.
 
 @interface SpotiRustDualDeckEngine : NSObject {
     AVAudioEngine *_engine;
@@ -335,22 +340,20 @@ void spotirust_ios_media_set_track_playback_ex(
     NSArray<AVAudioPlayerNode *> *_players;
     NSArray<AVAudioUnitTimePitch *> *_timePitches;
     NSArray<AVAudioUnitEQ *> *_eqs;
-    NSMutableArray<NSString *> *_deckTrackIds;
-    NSLock *_lock;
-    BOOL _graphBuilt;
-    BOOL _shouldBeRunning;
-    BOOL _userPaused;
-    BOOL _osInterrupted;
-    BOOL _wasPlayingBeforeInterruption;
-    BOOL _deckActive[2];
-    uint64_t _deckToken[2];
-    uint64_t _deckGen[2];
-    int64_t _queuedFrames[2];
-    int64_t _playedFrames[2];
-    float _deckVolume[2];
-    float _deckRate[2];
-    float _deckLowEqDb[2];
-    int _primaryDeck;
+    _Atomic BOOL _graphBuilt;
+    _Atomic BOOL _shouldBeRunning;
+    _Atomic BOOL _userPaused;
+    _Atomic BOOL _osInterrupted;
+    _Atomic BOOL _wasPlayingBeforeInterruption;
+    _Atomic BOOL _deckActive[2];
+    _Atomic uint64_t _deckGen[2];
+    _Atomic int32_t _pendingBuffers[2];
+    _Atomic int64_t _queuedFrames[2];
+    _Atomic int64_t _playedFrames[2];
+    _Atomic float _deckVolume[2];
+    _Atomic float _deckRate[2];
+    _Atomic float _deckLowEqDb[2];
+    _Atomic int _primaryDeck;
 }
 + (instancetype)shared;
 - (BOOL)hasAnyActiveDeck;
@@ -367,6 +370,7 @@ void spotirust_ios_media_set_track_playback_ex(
 - (void)stopAllDecks;
 - (int64_t)queuedFramesForDeck:(int)deck;
 - (int64_t)playedFramesForDeck:(int)deck;
+- (int32_t)pendingBuffersForDeck:(int)deck;
 - (void)handleInterruptionBegan;
 - (BOOL)handleInterruptionEnded;
 - (void)handleRouteChange:(AVAudioSessionRouteChangeReason)reason;
@@ -389,105 +393,104 @@ void spotirust_ios_media_set_track_playback_ex(
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _lock = [[NSLock alloc] init];
-        _deckTrackIds = [NSMutableArray arrayWithObjects:@"", @"", nil];
-        _deckVolume[0] = 1.0f;
-        _deckVolume[1] = 1.0f;
-        _deckRate[0] = 1.0f;
-        _deckRate[1] = 1.0f;
-        _deckLowEqDb[0] = 0.0f;
-        _deckLowEqDb[1] = 0.0f;
-        _primaryDeck = 0;
+        atomic_init(&_graphBuilt, NO);
+        atomic_init(&_shouldBeRunning, NO);
+        atomic_init(&_userPaused, NO);
+        atomic_init(&_osInterrupted, NO);
+        atomic_init(&_wasPlayingBeforeInterruption, NO);
+        atomic_init(&_primaryDeck, 0);
+        for (int i = 0; i < 2; i++) {
+            atomic_init(&_deckActive[i], NO);
+            atomic_init(&_deckGen[i], 1);
+            atomic_init(&_pendingBuffers[i], 0);
+            atomic_init(&_queuedFrames[i], 0);
+            atomic_init(&_playedFrames[i], 0);
+            atomic_init(&_deckVolume[i], 1.0f);
+            atomic_init(&_deckRate[i], 1.0f);
+            atomic_init(&_deckLowEqDb[i], 0.0f);
+        }
     }
     return self;
 }
 
-- (BOOL)hasAnyActiveDeckLocked {
-    return _deckActive[0] || _deckActive[1];
-}
-
 - (BOOL)hasAnyActiveDeck {
-    [_lock lock];
-    BOOL any = [self hasAnyActiveDeckLocked];
-    [_lock unlock];
-    return any;
+    return atomic_load_explicit(&_deckActive[0], memory_order_acquire)
+        || atomic_load_explicit(&_deckActive[1], memory_order_acquire);
 }
 
 - (BOOL)isActivelyPlaying {
-    [_lock lock];
-    BOOL playing = NO;
-    if (_graphBuilt && _engine.isRunning && !_userPaused && !_osInterrupted) {
-        for (int i = 0; i < 2; i++) {
-            if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
-                playing = YES;
-                break;
-            }
+    if (!atomic_load_explicit(&_graphBuilt, memory_order_acquire)) return NO;
+    if (atomic_load_explicit(&_userPaused, memory_order_acquire)) return NO;
+    if (atomic_load_explicit(&_osInterrupted, memory_order_acquire)) return NO;
+    if (!_engine.isRunning) return NO;
+    for (int i = 0; i < 2; i++) {
+        if (atomic_load_explicit(&_deckActive[i], memory_order_acquire) && _players[(NSUInteger)i].isPlaying) {
+            return YES;
         }
     }
-    [_lock unlock];
-    return playing;
+    return NO;
 }
 
 - (BOOL)isUserPaused {
-    [_lock lock];
-    BOOL up = _userPaused;
-    [_lock unlock];
-    return up;
+    return atomic_load_explicit(&_userPaused, memory_order_acquire);
 }
 
-- (void)ensureGraphBuiltLocked {
-    if (_graphBuilt) return;
-    _canonicalFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:2];
-    _engine = [[AVAudioEngine alloc] init];
+- (void)ensureGraphBuilt {
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) return;
+    static dispatch_once_t graphOnce;
+    dispatch_once(&graphOnce, ^{
+        self->_canonicalFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:2];
+        self->_engine = [[AVAudioEngine alloc] init];
 
-    NSMutableArray<AVAudioPlayerNode *> *players = [NSMutableArray arrayWithCapacity:2];
-    NSMutableArray<AVAudioUnitTimePitch *> *tps = [NSMutableArray arrayWithCapacity:2];
-    NSMutableArray<AVAudioUnitEQ *> *eqs = [NSMutableArray arrayWithCapacity:2];
+        NSMutableArray<AVAudioPlayerNode *> *players = [NSMutableArray arrayWithCapacity:2];
+        NSMutableArray<AVAudioUnitTimePitch *> *tps = [NSMutableArray arrayWithCapacity:2];
+        NSMutableArray<AVAudioUnitEQ *> *eqs = [NSMutableArray arrayWithCapacity:2];
 
-    AVAudioMixerNode *mixer = _engine.mainMixerNode;
-    for (int i = 0; i < 2; i++) {
-        AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];
-        AVAudioUnitTimePitch *tp = [[AVAudioUnitTimePitch alloc] init];
-        tp.rate = _deckRate[i];
-        tp.pitch = 0.0f;
+        AVAudioMixerNode *mixer = self->_engine.mainMixerNode;
+        for (int i = 0; i < 2; i++) {
+            AVAudioPlayerNode *player = [[AVAudioPlayerNode alloc] init];
+            AVAudioUnitTimePitch *tp = [[AVAudioUnitTimePitch alloc] init];
+            tp.rate = atomic_load_explicit(&self->_deckRate[i], memory_order_acquire);
+            tp.pitch = 0.0f;
 
-        AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
-        AVAudioUnitEQFilterParameters *lowBand = eq.bands[0];
-        lowBand.filterType = AVAudioUnitEQFilterTypeLowShelf;
-        lowBand.frequency = 150.0f;
-        lowBand.bandwidth = 1.0f;
-        lowBand.gain = _deckLowEqDb[i];
-        lowBand.bypass = NO;
+            AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
+            AVAudioUnitEQFilterParameters *lowBand = eq.bands[0];
+            lowBand.filterType = AVAudioUnitEQFilterTypeLowShelf;
+            lowBand.frequency = 150.0f;
+            lowBand.bandwidth = 1.0f;
+            lowBand.gain = atomic_load_explicit(&self->_deckLowEqDb[i], memory_order_acquire);
+            lowBand.bypass = NO;
 
-        [_engine attachNode:player];
-        [_engine attachNode:tp];
-        [_engine attachNode:eq];
+            [self->_engine attachNode:player];
+            [self->_engine attachNode:tp];
+            [self->_engine attachNode:eq];
 
-        [_engine connect:player to:tp format:_canonicalFormat];
-        [_engine connect:tp to:eq format:_canonicalFormat];
-        [_engine connect:eq to:mixer format:_canonicalFormat];
+            [self->_engine connect:player to:tp format:self->_canonicalFormat];
+            [self->_engine connect:tp to:eq format:self->_canonicalFormat];
+            [self->_engine connect:eq to:mixer format:self->_canonicalFormat];
 
-        player.volume = _deckVolume[i];
+            player.volume = atomic_load_explicit(&self->_deckVolume[i], memory_order_acquire);
 
-        [players addObject:player];
-        [tps addObject:tp];
-        [eqs addObject:eq];
-    }
+            [players addObject:player];
+            [tps addObject:tp];
+            [eqs addObject:eq];
+        }
 
-    _players = [players copy];
-    _timePitches = [tps copy];
-    _eqs = [eqs copy];
-    [_engine prepare];
-    _graphBuilt = YES;
+        self->_players = [players copy];
+        self->_timePitches = [tps copy];
+        self->_eqs = [eqs copy];
+        [self->_engine prepare];
+        atomic_store_explicit(&self->_graphBuilt, YES, memory_order_release);
 
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(handleEngineConfigurationChange:)
-                                                 name:AVAudioEngineConfigurationChangeNotification
-                                               object:_engine];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleEngineConfigurationChange:)
+                                                     name:AVAudioEngineConfigurationChangeNotification
+                                                   object:self->_engine];
+    });
 }
 
-- (BOOL)ensureEngineRunningLocked {
-    [self ensureGraphBuiltLocked];
+- (BOOL)ensureEngineRunning {
+    [self ensureGraphBuilt];
     if (_engine.isRunning) return YES;
     [_engine prepare];
     NSError *err = nil;
@@ -501,35 +504,29 @@ void spotirust_ios_media_set_track_playback_ex(
 - (void)handleEngineConfigurationChange:(NSNotification *)note {
     (void)note;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self->_lock lock];
-        BOOL needRestart = self->_graphBuilt && self->_shouldBeRunning && !self->_userPaused && !self->_osInterrupted && [self hasAnyActiveDeckLocked];
-        if (!needRestart) {
-            [self->_lock unlock];
-            return;
-        }
-        [self->_lock unlock];
+        if (!atomic_load_explicit(&self->_graphBuilt, memory_order_acquire)) return;
+        if (!atomic_load_explicit(&self->_shouldBeRunning, memory_order_acquire)) return;
+        if (atomic_load_explicit(&self->_userPaused, memory_order_acquire)) return;
+        if (atomic_load_explicit(&self->_osInterrupted, memory_order_acquire)) return;
+        if (![self hasAnyActiveDeck]) return;
 
         spotirust_activate_playback_session(YES);
 
-        [self->_lock lock];
-        if (self->_graphBuilt && self->_shouldBeRunning && !self->_userPaused && !self->_osInterrupted && [self hasAnyActiveDeckLocked]) {
-            if ([self ensureEngineRunningLocked]) {
-                for (int i = 0; i < 2; i++) {
-                    if (self->_deckActive[i]) {
-                        AVAudioPlayerNode *p = self->_players[(NSUInteger)i];
-                        p.volume = self->_deckVolume[i];
-                        self->_timePitches[(NSUInteger)i].rate = self->_deckRate[i];
-                        self->_timePitches[(NSUInteger)i].pitch = 0.0f;
-                        self->_eqs[(NSUInteger)i].bands[0].gain = self->_deckLowEqDb[i];
-                        if (!p.isPlaying) {
-                            [p play];
-                        }
+        if ([self ensureEngineRunning]) {
+            for (int i = 0; i < 2; i++) {
+                if (atomic_load_explicit(&self->_deckActive[i], memory_order_acquire)) {
+                    AVAudioPlayerNode *p = self->_players[(NSUInteger)i];
+                    p.volume = atomic_load_explicit(&self->_deckVolume[i], memory_order_acquire);
+                    self->_timePitches[(NSUInteger)i].rate = atomic_load_explicit(&self->_deckRate[i], memory_order_acquire);
+                    self->_timePitches[(NSUInteger)i].pitch = 0.0f;
+                    self->_eqs[(NSUInteger)i].bands[0].gain = atomic_load_explicit(&self->_deckLowEqDb[i], memory_order_acquire);
+                    if (!p.isPlaying) {
+                        [p play];
                     }
                 }
-                NSLog(@"[AVAudioEngine] restarted after AVAudioEngineConfigurationChangeNotification");
             }
+            NSLog(@"[AVAudioEngine] restarted after AVAudioEngineConfigurationChangeNotification");
         }
-        [self->_lock unlock];
 
         spotirust_ios_enforce_remote_commands_main(NO);
         spotirust_ios_apply_now_playing_main();
@@ -541,35 +538,46 @@ void spotirust_ios_media_set_track_playback_ex(
     (void)channels;
     if (deck < 0 || deck > 1) return;
 
-    spotirust_activate_playback_session(YES);
+    [self ensureGraphBuilt];
+    if (!_engine.isRunning) {
+        spotirust_activate_playback_session(YES);
+    }
     spotirust_drop_queued_media_events(@[@"os_pause", @"pause"]);
 
-    [_lock lock];
-    [self ensureGraphBuiltLocked];
+    // 1. Lock-free flush: bump _deckGen and clear counters BEFORE [player stop]
+    atomic_fetch_add_explicit(&_deckGen[deck], 1, memory_order_acq_rel);
+    atomic_store_explicit(&_deckActive[deck], NO, memory_order_release);
+    atomic_store_explicit(&_pendingBuffers[deck], 0, memory_order_release);
+    atomic_store_explicit(&_queuedFrames[deck], 0, memory_order_release);
+    atomic_store_explicit(&_playedFrames[deck], 0, memory_order_release);
+
     AVAudioPlayerNode *player = _players[(NSUInteger)deck];
-    _deckToken[deck] += 1;
     [player stop];
-    _queuedFrames[deck] = 0;
-    _playedFrames[deck] = 0;
-    _deckGen[deck] = playGen;
-    _deckTrackIds[(NSUInteger)deck] = trackId ?: @"";
-    _deckActive[deck] = YES;
-    _primaryDeck = deck;
-    _shouldBeRunning = YES;
-    _userPaused = NO;
-    _osInterrupted = NO;
-    _wasPlayingBeforeInterruption = NO;
 
-    player.volume = _deckVolume[deck];
-    _timePitches[(NSUInteger)deck].rate = _deckRate[deck];
+    // 2. Publish fresh generation and start player outside any lock
+    atomic_fetch_add_explicit(&_deckGen[deck], 1, memory_order_acq_rel);
+    atomic_store_explicit(&_pendingBuffers[deck], 0, memory_order_release);
+    atomic_store_explicit(&_queuedFrames[deck], 0, memory_order_release);
+    atomic_store_explicit(&_playedFrames[deck], 0, memory_order_release);
+    atomic_store_explicit(&_primaryDeck, deck, memory_order_release);
+    atomic_store_explicit(&_shouldBeRunning, YES, memory_order_release);
+    atomic_store_explicit(&_userPaused, NO, memory_order_release);
+    atomic_store_explicit(&_osInterrupted, NO, memory_order_release);
+    atomic_store_explicit(&_wasPlayingBeforeInterruption, NO, memory_order_release);
+
+    float vol = atomic_load_explicit(&_deckVolume[deck], memory_order_acquire);
+    float rate = atomic_load_explicit(&_deckRate[deck], memory_order_acquire);
+    float lowDb = atomic_load_explicit(&_deckLowEqDb[deck], memory_order_acquire);
+    player.volume = vol;
+    _timePitches[(NSUInteger)deck].rate = rate;
     _timePitches[(NSUInteger)deck].pitch = 0.0f;
-    _eqs[(NSUInteger)deck].bands[0].gain = _deckLowEqDb[deck];
+    _eqs[(NSUInteger)deck].bands[0].gain = lowDb;
 
-    if ([self ensureEngineRunningLocked]) {
+    atomic_store_explicit(&_deckActive[deck], YES, memory_order_release);
+
+    if ([self ensureEngineRunning]) {
         [player play];
     }
-    float activeRate = _deckRate[deck];
-    [_lock unlock];
 
     NSString *tidCopy = [trackId ?: @"" copy];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -583,7 +591,7 @@ void spotirust_ios_media_set_track_playback_ex(
         gTrackConfirmedPlaying = YES;
         gLastKnownPlaying = YES;
         gSkipResolveInFlight = NO;
-        gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(activeRate);
+        gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
         spotirust_ios_enforce_remote_commands_main(NO);
         spotirust_ios_apply_now_playing_main();
         spotirust_ios_schedule_bg_task_grace_end_main();
@@ -592,15 +600,12 @@ void spotirust_ios_media_set_track_playback_ex(
 
 - (int)pushPcmToDeck:(int)deck samples:(const float * _Nullable)ptr frames:(uint32_t)frames {
     if (deck < 0 || deck > 1 || !ptr || frames == 0) return 0;
+    if (!atomic_load_explicit(&_graphBuilt, memory_order_acquire)) return 0;
+    if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)) return 0;
 
-    [_lock lock];
-    if (!_graphBuilt || !_deckActive[deck] || !_canonicalFormat) {
-        [_lock unlock];
-        return 0;
-    }
+    uint64_t expectedGen = atomic_load_explicit(&_deckGen[deck], memory_order_acquire);
     AVAudioFormat *fmt = _canonicalFormat;
-    uint64_t expectedToken = _deckToken[deck];
-    [_lock unlock];
+    if (!fmt) return 0;
 
     AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:(AVAudioFrameCount)frames];
     if (!buf || !buf.floatChannelData) return 0;
@@ -612,16 +617,20 @@ void spotirust_ios_media_set_track_playback_ex(
     }
     buf.frameLength = (AVAudioFrameCount)frames;
 
-    [_lock lock];
-    if (!_graphBuilt || !_deckActive[deck] || _deckToken[deck] != expectedToken) {
-        [_lock unlock];
+    if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)
+        || atomic_load_explicit(&_deckGen[deck], memory_order_acquire) != expectedGen) {
         return 0;
     }
-    if (!_engine.isRunning && !_userPaused && !_osInterrupted) {
-        [self ensureEngineRunningLocked];
+
+    if (!_engine.isRunning
+        && !atomic_load_explicit(&_userPaused, memory_order_acquire)
+        && !atomic_load_explicit(&_osInterrupted, memory_order_acquire)) {
+        [self ensureEngineRunning];
     }
+
     AVAudioPlayerNode *player = _players[(NSUInteger)deck];
-    _queuedFrames[deck] += (int64_t)frames;
+    atomic_fetch_add_explicit(&_pendingBuffers[deck], 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&_queuedFrames[deck], (int64_t)frames, memory_order_acq_rel);
 
     __weak typeof(self) weakSelf = self;
     [player scheduleBuffer:buf
@@ -630,55 +639,67 @@ void spotirust_ios_media_set_track_playback_ex(
         (void)callbackType;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf->_lock lock];
-        if (strongSelf->_deckToken[deck] == expectedToken) {
-            int64_t q = strongSelf->_queuedFrames[deck] - (int64_t)frames;
-            strongSelf->_queuedFrames[deck] = q > 0 ? q : 0;
-            strongSelf->_playedFrames[deck] += (int64_t)frames;
+        // First check atomic deck generation with ZERO locks: if deck was stopped/reset, bail immediately.
+        if (atomic_load_explicit(&strongSelf->_deckGen[deck], memory_order_acquire) != expectedGen) {
+            return;
         }
-        [strongSelf->_lock unlock];
+        int32_t prevBufs = atomic_fetch_sub_explicit(&strongSelf->_pendingBuffers[deck], 1, memory_order_acq_rel);
+        if (prevBufs <= 1) {
+            atomic_store_explicit(&strongSelf->_pendingBuffers[deck], 0, memory_order_release);
+        }
+        int64_t prevQ = atomic_fetch_sub_explicit(&strongSelf->_queuedFrames[deck], (int64_t)frames, memory_order_acq_rel);
+        if (prevQ <= (int64_t)frames) {
+            atomic_store_explicit(&strongSelf->_queuedFrames[deck], 0, memory_order_release);
+        }
+        atomic_fetch_add_explicit(&strongSelf->_playedFrames[deck], (int64_t)frames, memory_order_acq_rel);
     }];
 
-    if (!player.isPlaying && !_userPaused && !_osInterrupted && _engine.isRunning) {
+    // Guard against ultra-rare concurrent stopDeck between re-check and scheduleBuffer
+    if (atomic_load_explicit(&_deckGen[deck], memory_order_acquire) != expectedGen) {
+        if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)) {
+            [player stop];
+        }
+        return 0;
+    }
+
+    if (!player.isPlaying
+        && !atomic_load_explicit(&_userPaused, memory_order_acquire)
+        && !atomic_load_explicit(&_osInterrupted, memory_order_acquire)
+        && _engine.isRunning
+        && atomic_load_explicit(&_deckGen[deck], memory_order_acquire) == expectedGen) {
         [player play];
     }
-    [_lock unlock];
     return 1;
 }
 
 - (void)setVolume:(float)vol forDeck:(int)deck {
     if (deck < 0 || deck > 1) return;
     float clamped = vol < 0.0f ? 0.0f : (vol > 1.0f ? 1.0f : vol);
-    [_lock lock];
-    _deckVolume[deck] = clamped;
-    if (_graphBuilt) {
+    atomic_store_explicit(&_deckVolume[deck], clamped, memory_order_release);
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
         _players[(NSUInteger)deck].volume = clamped;
     }
-    [_lock unlock];
 }
 
 - (void)setRate:(float)rate forDeck:(int)deck {
     float clamped = rate < 0.5f ? 0.5f : (rate > 2.0f ? 2.0f : rate);
-    [_lock lock];
+    BOOL built = atomic_load_explicit(&_graphBuilt, memory_order_acquire);
     if (deck < 0) {
         for (int i = 0; i < 2; i++) {
-            _deckRate[i] = clamped;
-            if (_graphBuilt) {
+            atomic_store_explicit(&_deckRate[i], clamped, memory_order_release);
+            if (built) {
                 _timePitches[(NSUInteger)i].rate = clamped;
                 _timePitches[(NSUInteger)i].pitch = 0.0f;
             }
         }
     } else if (deck <= 1) {
-        _deckRate[deck] = clamped;
-        if (_graphBuilt) {
+        atomic_store_explicit(&_deckRate[deck], clamped, memory_order_release);
+        if (built) {
             _timePitches[(NSUInteger)deck].rate = clamped;
             _timePitches[(NSUInteger)deck].pitch = 0.0f;
         }
     }
-    BOOL playingNow = (_graphBuilt && _engine.isRunning && !_userPaused && [self hasAnyActiveDeckLocked]);
-    [_lock unlock];
-
-    if (playingNow) {
+    if (built && _engine.isRunning && !atomic_load_explicit(&_userPaused, memory_order_acquire) && [self hasAnyActiveDeck]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             gNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = @(clamped);
             spotirust_ios_apply_now_playing_main();
@@ -689,29 +710,25 @@ void spotirust_ios_media_set_track_playback_ex(
 - (void)setLowEq:(float)gainDb forDeck:(int)deck {
     if (deck < 0 || deck > 1) return;
     float clamped = gainDb < -24.0f ? -24.0f : (gainDb > 12.0f ? 12.0f : gainDb);
-    [_lock lock];
-    _deckLowEqDb[deck] = clamped;
-    if (_graphBuilt) {
+    atomic_store_explicit(&_deckLowEqDb[deck], clamped, memory_order_release);
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
         _eqs[(NSUInteger)deck].bands[0].gain = clamped;
     }
-    [_lock unlock];
 }
 
 - (void)pauseEngineByUser:(BOOL)byUser {
-    [_lock lock];
     if (byUser) {
-        _userPaused = YES;
-        _osInterrupted = NO;
+        atomic_store_explicit(&_userPaused, YES, memory_order_release);
+        atomic_store_explicit(&_osInterrupted, NO, memory_order_release);
     }
-    BOOL hadActive = [self hasAnyActiveDeckLocked];
-    if (_graphBuilt) {
+    BOOL hadActive = [self hasAnyActiveDeck];
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
         for (int i = 0; i < 2; i++) {
-            if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
+            if (atomic_load_explicit(&_deckActive[i], memory_order_acquire) && _players[(NSUInteger)i].isPlaying) {
                 [_players[(NSUInteger)i] pause];
             }
         }
     }
-    [_lock unlock];
 
     if (hadActive || byUser) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -726,22 +743,22 @@ void spotirust_ios_media_set_track_playback_ex(
 
 - (void)resumeEngine {
     spotirust_activate_playback_session(YES);
-    [_lock lock];
-    _userPaused = NO;
-    _osInterrupted = NO;
+    atomic_store_explicit(&_userPaused, NO, memory_order_release);
+    atomic_store_explicit(&_osInterrupted, NO, memory_order_release);
     BOOL resumedAny = NO;
-    float activeRate = _deckRate[_primaryDeck];
-    if (_graphBuilt && [self hasAnyActiveDeckLocked]) {
-        if ([self ensureEngineRunningLocked]) {
+    int primary = atomic_load_explicit(&_primaryDeck, memory_order_acquire);
+    if (primary < 0 || primary > 1) primary = 0;
+    float activeRate = atomic_load_explicit(&_deckRate[primary], memory_order_acquire);
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire) && [self hasAnyActiveDeck]) {
+        if ([self ensureEngineRunning]) {
             for (int i = 0; i < 2; i++) {
-                if (_deckActive[i]) {
+                if (atomic_load_explicit(&_deckActive[i], memory_order_acquire)) {
                     [_players[(NSUInteger)i] play];
                     resumedAny = YES;
                 }
             }
         }
     }
-    [_lock unlock];
 
     if (resumedAny) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -756,79 +773,79 @@ void spotirust_ios_media_set_track_playback_ex(
 
 - (void)stopDeck:(int)deck {
     if (deck < 0 || deck > 1) return;
-    [_lock lock];
-    _deckToken[deck] += 1;
-    _deckActive[deck] = NO;
-    _queuedFrames[deck] = 0;
-    _playedFrames[deck] = 0;
-    _deckGen[deck] = 0;
-    _deckTrackIds[(NSUInteger)deck] = @"";
-    if (_graphBuilt) {
+    // Lock-free stop: increment generation and zero counters BEFORE [player stop]
+    atomic_fetch_add_explicit(&_deckGen[deck], 1, memory_order_acq_rel);
+    atomic_store_explicit(&_deckActive[deck], NO, memory_order_release);
+    atomic_store_explicit(&_pendingBuffers[deck], 0, memory_order_release);
+    atomic_store_explicit(&_queuedFrames[deck], 0, memory_order_release);
+    atomic_store_explicit(&_playedFrames[deck], 0, memory_order_release);
+    if (![self hasAnyActiveDeck]) {
+        atomic_store_explicit(&_shouldBeRunning, NO, memory_order_release);
+    }
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
         [_players[(NSUInteger)deck] stop];
     }
-    if (![self hasAnyActiveDeckLocked]) {
-        _shouldBeRunning = NO;
-    }
-    [_lock unlock];
 }
 
 - (void)stopAllDecks {
-    [_lock lock];
     for (int i = 0; i < 2; i++) {
-        _deckToken[i] += 1;
-        _deckActive[i] = NO;
-        _queuedFrames[i] = 0;
-        _playedFrames[i] = 0;
-        _deckGen[i] = 0;
-        _deckTrackIds[(NSUInteger)i] = @"";
-        if (_graphBuilt) {
+        atomic_fetch_add_explicit(&_deckGen[i], 1, memory_order_acq_rel);
+        atomic_store_explicit(&_deckActive[i], NO, memory_order_release);
+        atomic_store_explicit(&_pendingBuffers[i], 0, memory_order_release);
+        atomic_store_explicit(&_queuedFrames[i], 0, memory_order_release);
+        atomic_store_explicit(&_playedFrames[i], 0, memory_order_release);
+    }
+    atomic_store_explicit(&_shouldBeRunning, NO, memory_order_release);
+    atomic_store_explicit(&_wasPlayingBeforeInterruption, NO, memory_order_release);
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
+        for (int i = 0; i < 2; i++) {
             [_players[(NSUInteger)i] stop];
         }
     }
-    _shouldBeRunning = NO;
-    _wasPlayingBeforeInterruption = NO;
-    [_lock unlock];
 }
 
 - (int64_t)queuedFramesForDeck:(int)deck {
     if (deck < 0 || deck > 1) return 0;
-    [_lock lock];
-    int64_t v = _deckActive[deck] ? _queuedFrames[deck] : 0;
-    [_lock unlock];
-    return v;
+    if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)) return 0;
+    int64_t v = atomic_load_explicit(&_queuedFrames[deck], memory_order_acquire);
+    return v > 0 ? v : 0;
 }
 
 - (int64_t)playedFramesForDeck:(int)deck {
     if (deck < 0 || deck > 1) return 0;
-    [_lock lock];
-    int64_t v = _deckActive[deck] ? _playedFrames[deck] : 0;
-    [_lock unlock];
-    return v;
+    if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)) return 0;
+    int64_t v = atomic_load_explicit(&_playedFrames[deck], memory_order_acquire);
+    return v > 0 ? v : 0;
+}
+
+- (int32_t)pendingBuffersForDeck:(int)deck {
+    if (deck < 0 || deck > 1) return 0;
+    if (!atomic_load_explicit(&_deckActive[deck], memory_order_acquire)) return 0;
+    int32_t v = atomic_load_explicit(&_pendingBuffers[deck], memory_order_acquire);
+    return v > 0 ? v : 0;
 }
 
 - (void)handleInterruptionBegan {
-    [_lock lock];
-    BOOL active = [self hasAnyActiveDeckLocked];
-    if (active) {
-        _wasPlayingBeforeInterruption = (!_userPaused && _shouldBeRunning);
-        _osInterrupted = YES;
-        if (_graphBuilt) {
+    if ([self hasAnyActiveDeck]) {
+        BOOL wasPlaying = (!atomic_load_explicit(&_userPaused, memory_order_acquire)
+                           && atomic_load_explicit(&_shouldBeRunning, memory_order_acquire));
+        atomic_store_explicit(&_wasPlayingBeforeInterruption, wasPlaying, memory_order_release);
+        atomic_store_explicit(&_osInterrupted, YES, memory_order_release);
+        if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
             for (int i = 0; i < 2; i++) {
-                if (_deckActive[i] && _players[(NSUInteger)i].isPlaying) {
+                if (atomic_load_explicit(&_deckActive[i], memory_order_acquire) && _players[(NSUInteger)i].isPlaying) {
                     [_players[(NSUInteger)i] pause];
                 }
             }
         }
     }
-    [_lock unlock];
 }
 
 - (BOOL)handleInterruptionEnded {
-    [_lock lock];
-    _osInterrupted = NO;
-    BOOL shouldResume = (!_userPaused && _wasPlayingBeforeInterruption && [self hasAnyActiveDeckLocked]);
-    _wasPlayingBeforeInterruption = NO;
-    [_lock unlock];
+    atomic_store_explicit(&_osInterrupted, NO, memory_order_release);
+    BOOL shouldResume = (!atomic_load_explicit(&_userPaused, memory_order_acquire)
+                         && atomic_exchange_explicit(&_wasPlayingBeforeInterruption, NO, memory_order_acq_rel)
+                         && [self hasAnyActiveDeck]);
     if (shouldResume) {
         [self resumeEngine];
     }
@@ -842,21 +859,23 @@ void spotirust_ios_media_set_track_playback_ex(
         }
         return;
     }
-    [_lock lock];
-    BOOL needResume = (_graphBuilt && _shouldBeRunning && !_userPaused && !_osInterrupted && [self hasAnyActiveDeckLocked] && !_engine.isRunning);
-    [_lock unlock];
-    if (needResume) {
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)
+        && atomic_load_explicit(&_shouldBeRunning, memory_order_acquire)
+        && !atomic_load_explicit(&_userPaused, memory_order_acquire)
+        && !atomic_load_explicit(&_osInterrupted, memory_order_acquire)
+        && [self hasAnyActiveDeck]
+        && !_engine.isRunning) {
         [self resumeEngine];
     }
 }
 
 - (void)updateActiveDeckMeta:(int)deck gen:(uint64_t)playGen trackId:(NSString *)trackId elapsed:(double)elapsedSec duration:(double)durationSec promoted:(BOOL)promoted {
     if (deck < 0 || deck > 1) return;
-    [_lock lock];
-    _primaryDeck = deck;
-    float rate = _deckRate[deck];
-    BOOL isPlayingNow = (!_userPaused && !_osInterrupted && _deckActive[deck]);
-    [_lock unlock];
+    atomic_store_explicit(&_primaryDeck, deck, memory_order_release);
+    float rate = atomic_load_explicit(&_deckRate[deck], memory_order_acquire);
+    BOOL isPlayingNow = (!atomic_load_explicit(&_userPaused, memory_order_acquire)
+                         && !atomic_load_explicit(&_osInterrupted, memory_order_acquire)
+                         && atomic_load_explicit(&_deckActive[deck], memory_order_acquire));
 
     NSString *tidCopy = [trackId ?: @"" copy];
     dispatch_async(dispatch_get_main_queue(), ^{

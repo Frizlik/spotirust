@@ -2484,8 +2484,13 @@ async fn stream_upstream_to_socket(
                 }
                 let mut slice = Vec::with_capacity(need.min(65536) as usize);
                 while (slice.len() as u64) < need {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
+                    let c_res = tokio::select! {
+                        biased;
+                        _ = &mut client_closed => return,
+                        res = tokio::time::timeout(Duration::from_secs(6), resp.chunk()) => res,
+                    };
+                    match c_res {
+                        Ok(Ok(Some(chunk))) => {
                             let rem = (need as usize).saturating_sub(slice.len());
                             let take = rem.min(chunk.len());
                             slice.extend_from_slice(&chunk[..take]);

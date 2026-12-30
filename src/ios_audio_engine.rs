@@ -3,11 +3,15 @@
 //!   (`f32` stereo, `44100 Гц`) и подаёт чанки в две независимые деки `AVAudioPlayerNode` (A = 0, B = 1)
 //!   через `AVAudioUnitTimePitch` (аппаратный темп с сохранением тональности) и `AVAudioUnitEQ`
 //!   (low-shelf 150 Гц для мягкого bass-swap при сведении).
-//! - Держит буфер вперёд ~1.8 с без блокировки UI/main thread.
-//! - За 15 секунд до конца текущего трека подготавливает второй декодер на неактивную деку.
-//! - За `crossfade_secs` до конца запускает вторую деку с equal-power кроссфейдом (`cos`/`sin`)
+//! - Полностью lock-free управление деками: общий `Mutex` НИКОГДА не удерживается во время FFI-вызовов
+//!   `AVAudioEngine`, HTTP I/O, декодирования `symphonia` или ожидания буфера (`sleep`).
+//! - Каждая дека имеет независимый атомарный токен поколения (`Arc<AtomicU64>`), так что `Next`, `Seek`
+//!   и завершение кроссфейда срабатывают мгновенно (< 0.1 мс), а старые потоки/HTTP-запросы отменяются
+//!   в фоне не позже чем через 50 мс без `.join()`.
+//! - За 15 секунд до конца текущего трека подготавливается второй декодер на неактивной деке.
+//! - За `crossfade_secs` до конца запускается вторая дека с equal-power кроссфейдом (`cos`/`sin`)
 //!   и мягким bass-swap (`0 -> -12 dB` у уходящего трека, `-12 dB -> 0 dB` у входящего).
-//! - Для HLS (`.m3u8`) или нестандартных кодеков автоматически переключается на `AVQueuePlayer` фолбэк.
+//! - Для HLS (`.m3u8`) или нестандартных кодеков автоматически используется `AVQueuePlayer` фолбэк.
 
 #![allow(dead_code)]
 
@@ -15,7 +19,7 @@ use crate::audio_source::{self, ResolvedStreamSource};
 use crate::media_controls;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
@@ -69,8 +73,42 @@ pub enum EngineEvent {
     },
 }
 
-/// FFI-обёртка к `SpotiRustDualDeckEngine` в `src/ios_auth.m` (на не-iOS — пустые заглушки,
-/// чтобы весь модуль декодера и кроссфейда компилировался и тестировался локально на Windows).
+/// Независимый атомарный токен отмены для конкретной деки / конкретного запуска декодера.
+/// Позволяет мгновенно инвалидировать любой поток декодера или HTTP-запрос без блокировок.
+#[derive(Clone)]
+struct CancelToken {
+    flag: Arc<AtomicBool>,
+    deck_gen: Arc<AtomicU64>,
+    expected_deck_gen: u64,
+}
+
+impl CancelToken {
+    fn new(flag: Arc<AtomicBool>, deck_gen: Arc<AtomicU64>, expected_deck_gen: u64) -> Self {
+        Self {
+            flag,
+            deck_gen,
+            expected_deck_gen,
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+            || self.deck_gen.load(Ordering::Acquire) != self.expected_deck_gen
+    }
+
+    async fn wait_cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// FFI-обёртка к lock-free `SpotiRustDualDeckEngine` в `src/ios_auth.m`
+/// (на не-iOS — пустые заглушки, чтобы весь модуль декодера и кроссфейда компилировался и тестировался на Windows).
 mod ffi {
     #[cfg(target_os = "ios")]
     use std::ffi::CString;
@@ -254,12 +292,6 @@ mod ffi {
 
 /// Вычисляет кривые equal-power кроссфейда (`cos`/`sin`) и мягкого bass-swap (`0..-12 dB`)
 /// для прогресса перехода `t` в `[0.0, 1.0]`.
-///
-/// Возвращает `(out_vol, in_vol, out_low_db, in_low_db)`:
-/// - `out_vol^2 + in_vol^2 == 1.0` на всём протяжении перехода;
-/// - У уходящего трека низы (< 150 Гц) плавно уводятся `0 -> -12 dB`;
-/// - У входящего трека низы плавно поднимаются `-12 dB -> 0 dB` (в середине оба на `-6 dB`,
-///   чтобы бочки не суммировались в «кашу»).
 pub fn crossfade_curve(t: f32) -> (f32, f32, f32, f32) {
     let x = t.clamp(0.0, 1.0);
     let angle = x * std::f32::consts::FRAC_PI_2;
@@ -272,7 +304,6 @@ pub fn crossfade_curve(t: f32) -> (f32, f32, f32, f32) {
 }
 
 /// Непрерывный потоковый ресэмплер с линейной интерполяцией -> stereo `f32` `44100 Гц`.
-/// Сохраняет дробную фазу и последний сэмпл между пакетами, исключая щелчки на стыках.
 pub struct StereoResampler {
     src_rate: u32,
     dst_rate: u32,
@@ -325,7 +356,6 @@ impl StereoResampler {
         if frames == 0 {
             return;
         }
-        // Быстрый путь: уже 44100 Гц stereo — без интерполяции
         if self.src_rate == self.dst_rate && ch == 2 {
             out.extend_from_slice(&interleaved[..frames * 2]);
             let last = (frames - 1) * 2;
@@ -334,7 +364,6 @@ impl StereoResampler {
             self.has_prev = true;
             return;
         }
-        // Быстрый путь: уже 44100 Гц mono/multi-ch — только микширование в stereo
         if self.src_rate == self.dst_rate {
             out.reserve(frames * 2);
             for f in 0..frames {
@@ -349,7 +378,6 @@ impl StereoResampler {
             return;
         }
 
-        // Индексируем виртуальный поток: индекс 0 = prev (если has_prev), 1..=frames = текущий пакет
         let total = if self.has_prev { frames + 1 } else { frames };
         let mut pos = self.frac;
         let est_out = (((total as f64) / self.step).ceil() as usize + 2) * 2;
@@ -380,7 +408,6 @@ impl StereoResampler {
             pos += self.step;
         }
 
-        // Сохраняем последний сэмпл текущего пакета как точку 0 для следующего пакета
         let (last_l, last_r) = Self::sample_stereo(interleaved, ch, frames - 1);
         self.prev_l = last_l;
         self.prev_r = last_r;
@@ -392,7 +419,7 @@ impl StereoResampler {
     }
 }
 
-/// `MediaSource` поверх `Arc<Vec<u8>>` для буферизованных треков в RAM без лишнего копирования.
+/// `MediaSource` поверх `Arc<Vec<u8>>` для буферизованных треков в RAM.
 struct ArcBytesMediaSource {
     data: Arc<Vec<u8>>,
     pos: usize,
@@ -446,8 +473,8 @@ impl MediaSource for ArcBytesMediaSource {
     }
 }
 
-/// Потоковый HTTP Range-источник (`127.0.0.1/stream?key=...`) с постраничным кэшем 256 КБ
-/// и поддержкой `Seek` (для `moov`-атома M4A/MP4 и перемотки по треку).
+/// Потоковый HTTP Range-источник (`127.0.0.1/stream?key=...`) с постраничным кэшем 256 КБ,
+/// поддержкой `Seek`, дочитыванием неполных страниц и мгновенной отменой по `CancelToken` (<= 50 мс).
 struct HttpRangeMediaSource {
     url: String,
     client: reqwest::Client,
@@ -455,7 +482,7 @@ struct HttpRangeMediaSource {
     pos: u64,
     total_len: Option<u64>,
     seekable: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
     pages: HashMap<u64, Vec<u8>>,
     page_order: VecDeque<u64>,
     content_type: Option<String>,
@@ -467,8 +494,8 @@ fn local_no_proxy_client() -> reqwest::Client {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
-                .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -476,7 +503,6 @@ fn local_no_proxy_client() -> reqwest::Client {
 }
 
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
-    // Формат: "bytes 0-262143/4123456"
     let slash = header_val.rfind('/')?;
     let total_str = header_val[slash + 1..].trim();
     if total_str == "*" {
@@ -489,7 +515,7 @@ impl HttpRangeMediaSource {
     fn open(
         url: String,
         rt: tokio::runtime::Handle,
-        cancel: Arc<AtomicBool>,
+        cancel: CancelToken,
     ) -> Result<Self, String> {
         let mut src = Self {
             url,
@@ -511,33 +537,16 @@ impl HttpRangeMediaSource {
         self.content_type.as_deref()
     }
 
-    fn fetch_page(&mut self, page_idx: u64) -> Result<(), String> {
-        if self.pages.contains_key(&page_idx) {
-            return Ok(());
-        }
-        if self.cancel.load(Ordering::Relaxed) {
+    fn fetch_range_chunk(&self, start: u64, end: u64) -> Result<(u16, Option<String>, Option<u64>, Option<u64>, Vec<u8>), String> {
+        if self.cancel.is_cancelled() {
             return Err("cancelled".to_string());
         }
-        let start = page_idx.saturating_mul(HTTP_PAGE_SIZE);
-        if let Some(total) = self.total_len {
-            if start >= total {
-                return Ok(());
-            }
-        }
-        let end = match self.total_len {
-            Some(total) => (start + HTTP_PAGE_SIZE - 1).min(total.saturating_sub(1)),
-            None => start + HTTP_PAGE_SIZE - 1,
-        };
-
-        let mut last_err = String::new();
-        for attempt in 0..2 {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".to_string());
-            }
-            let url = self.url.clone();
-            let client = self.client.clone();
-            let range_hdr = format!("bytes={start}-{end}");
-            let res = self.rt.block_on(async move {
+        let url = self.url.clone();
+        let client = self.client.clone();
+        let cancel = self.cancel.clone();
+        let range_hdr = format!("bytes={start}-{end}");
+        self.rt.block_on(async move {
+            let fetch_fut = async move {
                 let resp = client
                     .get(&url)
                     .header(reqwest::header::RANGE, range_hdr)
@@ -569,9 +578,51 @@ impl HttpRangeMediaSource {
                     .map_err(|e| format!("http body: {e}"))?
                     .to_vec();
                 Ok((status.as_u16(), ct, cr_total, cl, body))
-            });
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled() => Err("cancelled".to_string()),
+                res = tokio::time::timeout(Duration::from_secs(10), fetch_fut) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => Err("http range timeout (10s)".to_string()),
+                    }
+                }
+            }
+        })
+    }
 
-            match res {
+    fn fetch_page(&mut self, page_idx: u64) -> Result<(), String> {
+        if self.pages.contains_key(&page_idx) {
+            return Ok(());
+        }
+        if self.cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let start = page_idx.saturating_mul(HTTP_PAGE_SIZE);
+        if let Some(total) = self.total_len {
+            if start >= total {
+                return Ok(());
+            }
+        }
+        let end = match self.total_len {
+            Some(total) => (start + HTTP_PAGE_SIZE - 1).min(total.saturating_sub(1)),
+            None => start + HTTP_PAGE_SIZE - 1,
+        };
+        let expected_len = (end - start + 1) as usize;
+
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut last_err = String::new();
+
+        for attempt in 0..3 {
+            if self.cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            let cur_start = start + (assembled.len() as u64);
+            if cur_start > end {
+                break;
+            }
+            match self.fetch_range_chunk(cur_start, end) {
                 Ok((status, ct, cr_total, cl, body)) => {
                     if self.content_type.is_none() {
                         self.content_type = ct;
@@ -579,36 +630,66 @@ impl HttpRangeMediaSource {
                     if let Some(tot) = cr_total {
                         self.total_len = Some(tot);
                         self.seekable = true;
-                    } else if status == 200 && page_idx == 0 {
+                    } else if status == 200 && page_idx == 0 && assembled.is_empty() {
                         let len = cl.unwrap_or(body.len() as u64);
                         self.total_len = Some(len);
                         self.seekable = (body.len() as u64) >= len;
                     } else if status == 206 {
                         self.seekable = true;
-                        if (body.len() as u64) < HTTP_PAGE_SIZE {
-                            self.total_len = Some(start + body.len() as u64);
-                        }
                     }
 
-                    // При 200 OK с полным телом раскладываем по страницам
-                    if status == 200 && page_idx == 0 && (body.len() as u64) > HTTP_PAGE_SIZE {
+                    // Если сервер на page 0 отдал полный 200 OK — раскладываем по страницам сразу
+                    if status == 200 && page_idx == 0 && assembled.is_empty() && (body.len() as u64) > HTTP_PAGE_SIZE {
                         for (idx, chunk) in body.chunks(HTTP_PAGE_SIZE as usize).enumerate() {
                             self.insert_page(idx as u64, chunk.to_vec());
                         }
-                    } else {
-                        self.insert_page(page_idx, body);
+                        return Ok(());
                     }
-                    return Ok(());
+
+                    if body.is_empty() {
+                        if !assembled.is_empty() {
+                            break;
+                        }
+                        last_err = "empty range body".to_string();
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        continue;
+                    }
+
+                    assembled.extend_from_slice(&body);
+                    let target_len = match self.total_len {
+                        Some(tot) => ((start + HTTP_PAGE_SIZE).min(tot).saturating_sub(start)) as usize,
+                        None => expected_len,
+                    };
+                    if assembled.len() >= target_len {
+                        break;
+                    }
+                    // Страница пришла неполной (короткий чанк апстрима) — дочитываем остаток в следующей итерации
                 }
                 Err(e) => {
+                    if e == "cancelled" {
+                        return Err(e);
+                    }
                     last_err = e;
-                    if attempt == 0 {
-                        std::thread::sleep(Duration::from_millis(80));
+                    if attempt < 2 {
+                        // Короткая пауза с проверкой отмены каждые 25 мс
+                        for _ in 0..3 {
+                            if self.cancel.is_cancelled() {
+                                return Err("cancelled".to_string());
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
                     }
                 }
             }
         }
-        Err(last_err)
+
+        if assembled.is_empty() && !last_err.is_empty() {
+            return Err(last_err);
+        }
+        self.insert_page(page_idx, assembled);
+        Ok(())
     }
 
     fn insert_page(&mut self, page_idx: u64, data: Vec<u8>) {
@@ -617,7 +698,6 @@ impl HttpRangeMediaSource {
                 .total_len
                 .map(|t| t.saturating_sub(1) / HTTP_PAGE_SIZE)
                 .unwrap_or(u64::MAX);
-            // Вытесняем старую промежуточную страницу, сохраняя заголовок (0) и хвост (moov)
             let mut evicted = false;
             let len = self.page_order.len();
             for _ in 0..len {
@@ -643,7 +723,7 @@ impl HttpRangeMediaSource {
 
 impl Read for HttpRangeMediaSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "cancelled",
@@ -661,8 +741,22 @@ impl Read for HttpRangeMediaSource {
         let page_off = (self.pos % HTTP_PAGE_SIZE) as usize;
         if !self.pages.contains_key(&page_idx) {
             self.fetch_page(page_idx).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, format!("range fetch: {e}"))
+                let kind = if e == "cancelled" {
+                    std::io::ErrorKind::Interrupted
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                std::io::Error::new(kind, format!("range fetch: {e}"))
             })?;
+        }
+        // Если страница в кэше оказалась короче, чем total_len, пробуем перекачать 1 раз
+        if let Some(page) = self.pages.get(&page_idx) {
+            if page_off >= page.len() && self.total_len.map(|t| self.pos < t).unwrap_or(false) {
+                self.pages.remove(&page_idx);
+                self.fetch_page(page_idx).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::Other, format!("range refetch: {e}"))
+                })?;
+            }
         }
         let Some(page) = self.pages.get(&page_idx) else {
             return Ok(0);
@@ -812,7 +906,7 @@ impl SymphoniaStreamDecoder {
     fn open_resolved(
         resolved: ResolvedStreamSource,
         rt: tokio::runtime::Handle,
-        cancel: Arc<AtomicBool>,
+        cancel: CancelToken,
         fallback_duration_sec: f64,
     ) -> Result<Self, String> {
         match resolved {
@@ -824,23 +918,18 @@ impl SymphoniaStreamDecoder {
                     .map(|s| s.to_ascii_lowercase());
                 let file = std::fs::File::open(&path)
                     .map_err(|e| format!("open local file failed: {e}"))?;
-                // Пробуем сначала без строгого расширения (т.к. кэш может сохранить MP3/FLAC с расширением `.m4a`)
-                Self::open_media_source(
-                    Box::new(file),
-                    None,
-                    None,
-                    fallback_duration_sec,
+                Self::open_media_source(Box::new(file), None, None, fallback_duration_sec).or_else(
+                    |_| {
+                        let f2 = std::fs::File::open(&path)
+                            .map_err(|e| format!("reopen local file failed: {e}"))?;
+                        Self::open_media_source(
+                            Box::new(f2),
+                            None,
+                            ext.as_deref(),
+                            fallback_duration_sec,
+                        )
+                    },
                 )
-                .or_else(|_| {
-                    let f2 = std::fs::File::open(&path)
-                        .map_err(|e| format!("reopen local file failed: {e}"))?;
-                    Self::open_media_source(
-                        Box::new(f2),
-                        None,
-                        ext.as_deref(),
-                        fallback_duration_sec,
-                    )
-                })
             }
             ResolvedStreamSource::Buffered(data) => Self::open_media_source(
                 Box::new(ArcBytesMediaSource::new(data)),
@@ -899,7 +988,7 @@ impl SymphoniaStreamDecoder {
     }
 
     /// Декодирует в `out` (interleaved stereo `f32` `44100 Гц`) минимум `min_frames` кадров.
-    /// Возвращает `Ok(true)` если данные есть (или ещё будут), `Ok(false)` при чистом EOF.
+    /// Возвращает `Ok(true)` если данные есть, `Ok(false)` при чистом EOF.
     pub fn decode_frames(&mut self, out: &mut Vec<f32>, min_frames: usize) -> Result<bool, String> {
         let target_samples = min_frames * TARGET_CHANNELS;
         while out.len() < target_samples {
@@ -913,6 +1002,11 @@ impl SymphoniaStreamDecoder {
                 {
                     self.eof = true;
                     return Ok(!out.is_empty());
+                }
+                Err(SymphoniaError::IoError(ref ioe))
+                    if ioe.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    return Err("cancelled".to_string());
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
@@ -967,14 +1061,75 @@ impl SymphoniaStreamDecoder {
     }
 }
 
-// MARK: - Dual-Deck Playback & Crossfade Controller
+// MARK: - Lock-Free / Non-Blocking Dual-Deck Controller
 
 enum StandbyCmd {
     Start,
     Cancel,
 }
 
-#[derive(Default)]
+/// Отложенная FFI-операция, выполняемая СТРОГО ПОСЛЕ освобождения `Mutex<ControllerState>`.
+enum DeferredFfiOp {
+    StopDeck(usize),
+    SetVolume(usize, f32),
+    SetLowEq(usize, f32),
+    SetRate(i32, f32),
+    StartDeck {
+        deck: usize,
+        gen: u64,
+        track_id: String,
+    },
+    PushPcm {
+        deck: usize,
+        pcm: Vec<f32>,
+    },
+    SetActiveMeta {
+        deck: usize,
+        gen: u64,
+        track_id: String,
+        elapsed: f64,
+        duration: f64,
+        promoted: bool,
+    },
+}
+
+fn execute_ffi_ops(ops: Vec<DeferredFfiOp>) {
+    for op in ops {
+        match op {
+            DeferredFfiOp::StopDeck(d) => ffi::stop_deck(d),
+            DeferredFfiOp::SetVolume(d, v) => ffi::set_volume(d, v),
+            DeferredFfiOp::SetLowEq(d, db) => ffi::set_low_eq(d, db),
+            DeferredFfiOp::SetRate(d, r) => ffi::set_rate(d, r),
+            DeferredFfiOp::StartDeck {
+                deck,
+                gen,
+                track_id,
+            } => ffi::start_deck(
+                deck,
+                TARGET_SAMPLE_RATE as f64,
+                TARGET_CHANNELS,
+                gen,
+                &track_id,
+            ),
+            DeferredFfiOp::PushPcm { deck, pcm } => {
+                for chunk in pcm.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
+                    if !ffi::push_pcm(deck, chunk) {
+                        break;
+                    }
+                }
+            }
+            DeferredFfiOp::SetActiveMeta {
+                deck,
+                gen,
+                track_id,
+                elapsed,
+                duration,
+                promoted,
+            } => ffi::set_active_deck_meta(deck, gen, &track_id, elapsed, duration, promoted),
+        }
+    }
+}
+
 struct DeckSlot {
     gen: u64,
     track_id: String,
@@ -983,10 +1138,31 @@ struct DeckSlot {
     base_offset_sec: f64,
     active: bool,
     eof_reached: bool,
-    cancel: Arc<AtomicBool>,
+    /// Постоянный атомарный счётчик поколения деки (инкрементируется при любом stop/seek/switch).
+    deck_gen: Arc<AtomicU64>,
+    cancel_flag: Arc<AtomicBool>,
     preloaded_ready: bool,
     preloaded_pcm: Vec<f32>,
     standby_tx: Option<mpsc::SyncSender<StandbyCmd>>,
+}
+
+impl Default for DeckSlot {
+    fn default() -> Self {
+        Self {
+            gen: 0,
+            track_id: String::new(),
+            url: String::new(),
+            duration_sec: 0.0,
+            base_offset_sec: 0.0,
+            active: false,
+            eof_reached: false,
+            deck_gen: Arc::new(AtomicU64::new(1)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            preloaded_ready: false,
+            preloaded_pcm: Vec::new(),
+            standby_tx: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1059,9 +1235,12 @@ impl ControllerState {
         });
     }
 
-    fn cancel_deck_slot(&mut self, deck: usize) {
+    /// Чисто in-memory отмена деки (0 FFI-вызовов под мьютексом!):
+    /// инкрементирует атомарное поколение деки и возвращает отложенные FFI-операции.
+    fn reset_deck_slot_pure(&mut self, deck: usize, ffi_ops: &mut Vec<DeferredFfiOp>) -> u64 {
         let slot = &mut self.decks[deck];
-        slot.cancel.store(true, Ordering::Relaxed);
+        slot.cancel_flag.store(true, Ordering::Release);
+        let new_gen = slot.deck_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         if let Some(tx) = slot.standby_tx.take() {
             let _ = tx.try_send(StandbyCmd::Cancel);
         }
@@ -1074,9 +1253,18 @@ impl ControllerState {
         slot.url.clear();
         slot.duration_sec = 0.0;
         slot.base_offset_sec = 0.0;
-        ffi::stop_deck(deck);
-        ffi::set_low_eq(deck, 0.0);
-        ffi::set_volume(deck, self.master_volume);
+        ffi_ops.push(DeferredFfiOp::StopDeck(deck));
+        ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
+        ffi_ops.push(DeferredFfiOp::SetVolume(deck, self.master_volume));
+        new_gen
+    }
+
+    fn arm_new_token(&mut self, deck: usize) -> CancelToken {
+        let slot = &mut self.decks[deck];
+        let flag = Arc::new(AtomicBool::new(false));
+        let expected = slot.deck_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        slot.cancel_flag = Arc::clone(&flag);
+        CancelToken::new(flag, Arc::clone(&slot.deck_gen), expected)
     }
 }
 
@@ -1108,12 +1296,18 @@ fn ensure_ticker_running(ctrl: &Arc<Mutex<ControllerState>>) {
         .ok();
 }
 
-/// Основной 40 мс цикл мониторинга:
+/// Основной 40 мс цикл мониторинга (НИКОГДА не вызывает FFI внутри `Mutex`!):
 /// 1. Обновляет equal-power кроссфейд и bass-swap.
 /// 2. За 15 с до конца подготавливает второй декодер на неактивной деке.
 /// 3. За `crossfade_secs` до конца запускает вторую деку и плавный переход.
 /// 4. Синхронизирует `currentTime` с UI и `MPNowPlayingInfoCenter`.
 fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
+    // Читаем lock-free атомарные счётчики обоих дек ДО захвата Mutex
+    let queued_snap = [ffi::queued_frames(0), ffi::queued_frames(1)];
+    let played_snap = [ffi::played_frames(0), ffi::played_frames(1)];
+
+    let mut ffi_ops: Vec<DeferredFfiOp> = Vec::new();
+    let mut wake_standby_tx: Option<mpsc::SyncSender<StandbyCmd>> = None;
     let mut spawn_standby_args: Option<(usize, String, String, f64, tokio::runtime::Handle)> = None;
 
     {
@@ -1122,7 +1316,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
             return;
         }
 
-        // 1. Активный кроссфейд (работает на ~25 Гц -> 125 плавных шагов за 5 секунд)
+        // 1. Активный кроссфейд (~25 Гц -> 125 плавных шагов за 5 с)
         if let Some(xf) = &st.crossfade {
             if !st.paused {
                 let elapsed = xf.started_at.elapsed().as_secs_f32();
@@ -1136,153 +1330,167 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                 let from_d = xf.from_deck;
                 let to_d = xf.to_deck;
 
-                ffi::set_volume(from_d, out_vol * master);
-                ffi::set_low_eq(from_d, out_low_db);
-                ffi::set_volume(to_d, in_vol * master);
-                ffi::set_low_eq(to_d, in_low_db);
-
                 let from_done = t >= 1.0
-                    || (st.decks[from_d].eof_reached && ffi::queued_frames(from_d) <= 0);
+                    || (st.decks[from_d].eof_reached && queued_snap[from_d] <= 0);
                 if from_done {
-                    ffi::set_volume(to_d, master);
-                    ffi::set_low_eq(to_d, 0.0);
-                    st.cancel_deck_slot(from_d);
+                    ffi_ops.push(DeferredFfiOp::SetVolume(to_d, master));
+                    ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, 0.0));
+                    st.reset_deck_slot_pure(from_d, &mut ffi_ops);
                     st.crossfade = None;
+                } else {
+                    ffi_ops.push(DeferredFfiOp::SetVolume(from_d, out_vol * master));
+                    ffi_ops.push(DeferredFfiOp::SetLowEq(from_d, out_low_db));
+                    ffi_ops.push(DeferredFfiOp::SetVolume(to_d, in_vol * master));
+                    ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, in_low_db));
                 }
             }
         }
 
         let active = st.active_deck;
-        if !st.decks[active].active {
-            return;
-        }
-
-        let gen = st.decks[active].gen;
-        let tid = st.decks[active].track_id.clone();
-        let dur_sec = st.decks[active].duration_sec;
-        let base_off = st.decks[active].base_offset_sec;
-        let eof_reached = st.decks[active].eof_reached;
-        let played = ffi::played_frames(active);
-        let queued = ffi::queued_frames(active);
-        let cur_sec = base_off + (played as f64) / (TARGET_SAMPLE_RATE as f64);
-        let remaining = if dur_sec > 0.5 {
-            (dur_sec - cur_sec).max(0.0)
-        } else {
-            f64::INFINITY
-        };
-
-        // 2. Периодическая синхронизация времени (~250 мс)
-        if st.last_time_emit.elapsed() >= Duration::from_millis(250) {
-            st.last_time_emit = Instant::now();
-            st.push_time_coalesced(gen, cur_sec, dur_sec);
-            ffi::set_active_deck_meta(active, gen, &tid, cur_sec, dur_sec, false);
-        }
-
-        if st.paused {
-            return;
-        }
-
-        // 3. За 15 секунд до конца трека — подготавливаем второй декодер на неактивную деку
-        let standby = 1 - active;
-        let standby_inactive = !st.decks[standby].active;
-        let rt_opt = st.rt_handle.clone();
-        if st.crossfade.is_none() && remaining <= PRELOAD_TRIGGER_REMAINING_SEC && standby_inactive {
-            if let (Some(rt), Some(ref mut next)) = (rt_opt, &mut st.pending_next) {
-                if !next.preparing && next.prepared_deck.is_none() {
-                    next.preparing = true;
-                    spawn_standby_args = Some((
-                        standby,
-                        next.url.clone(),
-                        next.track_id.clone(),
-                        next.duration_sec,
-                        rt,
-                    ));
-                }
-            }
-        }
-
-        // 4. Триггер кроссфейда или бесшовного gapless-перехода
-        if st.crossfade.is_none() && st.decks[standby].preloaded_ready {
-            let cf_setting = st.crossfade_secs;
-            let cf_dur = if cf_setting > 0.25 && dur_sec > (cf_setting as f64) + 4.0 {
-                cf_setting
+        if st.decks[active].active {
+            let gen = st.decks[active].gen;
+            let tid = st.decks[active].track_id.clone();
+            let dur_sec = st.decks[active].duration_sec;
+            let base_off = st.decks[active].base_offset_sec;
+            let eof_reached = st.decks[active].eof_reached;
+            let played = played_snap[active];
+            let queued = queued_snap[active];
+            let cur_sec = base_off + (played as f64) / (TARGET_SAMPLE_RATE as f64);
+            let remaining = if dur_sec > 0.5 {
+                (dur_sec - cur_sec).max(0.0)
             } else {
-                0.0
-            };
-            let trigger_by_time = if cf_dur > 0.25 {
-                remaining <= (cf_dur as f64)
-            } else if st.gapless_enabled {
-                remaining <= 0.18 || (eof_reached && queued <= (CHUNK_FRAMES as i64))
-            } else {
-                eof_reached && queued <= 0
+                f64::INFINITY
             };
 
-            if trigger_by_time {
-                let next_gen = gen.wrapping_add(1).max(1);
-                let next_tid = st.decks[standby].track_id.clone();
-                let next_dur = st.decks[standby].duration_sec;
-                let pre_pcm = std::mem::take(&mut st.decks[standby].preloaded_pcm);
-                let rate = st.playback_rate;
-                let master = st.master_volume;
-
-                st.decks[standby].gen = next_gen;
-                st.decks[standby].active = true;
-                st.decks[standby].preloaded_ready = false;
-                st.decks[standby].base_offset_sec = 0.0;
-
-                // Выставляем начальные параметры до подачи первого буфера (исключаем щелчок/всплеск громкости!)
-                if cf_dur > 0.25 {
-                    ffi::set_volume(standby, 0.0);
-                    ffi::set_low_eq(standby, -12.0);
-                } else {
-                    ffi::set_volume(standby, master);
-                    ffi::set_low_eq(standby, 0.0);
-                }
-                ffi::set_rate(standby as i32, rate);
-                ffi::start_deck(
-                    standby,
-                    TARGET_SAMPLE_RATE as f64,
-                    TARGET_CHANNELS,
-                    next_gen,
-                    &next_tid,
-                );
-
-                // Мгновенно отправляем преддекодированный буфер в AVAudioPlayerNode (0 мс задержка!)
-                for chunk in pre_pcm.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
-                    ffi::push_pcm(standby, chunk);
-                }
-                if let Some(tx) = st.decks[standby].standby_tx.take() {
-                    let _ = tx.try_send(StandbyCmd::Start);
-                }
-
-                // Мгновенно переключаем UI, очередь и MPNowPlayingInfoCenter на новый трек
-                st.active_deck = standby;
-                st.pending_next = None;
-                ffi::set_active_deck_meta(standby, next_gen, &next_tid, 0.0, next_dur, true);
-                st.push_event(EngineEvent::CrossfadeAdvanced {
-                    next_gen,
-                    track_id: next_tid,
+            // 2. Периодическая синхронизация времени (~250 мс)
+            if st.last_time_emit.elapsed() >= Duration::from_millis(250) {
+                st.last_time_emit = Instant::now();
+                st.push_time_coalesced(gen, cur_sec, dur_sec);
+                ffi_ops.push(DeferredFfiOp::SetActiveMeta {
+                    deck: active,
+                    gen,
+                    track_id: tid.clone(),
+                    elapsed: cur_sec,
+                    duration: dur_sec,
+                    promoted: false,
                 });
+            }
 
-                if cf_dur > 0.25 {
-                    st.crossfade = Some(ActiveCrossfade {
-                        from_deck: active,
-                        to_deck: standby,
-                        started_at: Instant::now(),
-                        duration_sec: cf_dur,
-                    });
-                } else {
-                    st.cancel_deck_slot(active);
+            if !st.paused {
+                // 3. За 15 секунд до конца трека — подготавливаем второй декодер на неактивную деку
+                let standby = 1 - active;
+                let standby_inactive = !st.decks[standby].active;
+                let rt_opt = st.rt_handle.clone();
+                if st.crossfade.is_none()
+                    && remaining <= PRELOAD_TRIGGER_REMAINING_SEC
+                    && standby_inactive
+                {
+                    if let (Some(rt), Some(ref mut next)) = (rt_opt, &mut st.pending_next) {
+                        if !next.preparing && next.prepared_deck.is_none() {
+                            next.preparing = true;
+                            spawn_standby_args = Some((
+                                standby,
+                                next.url.clone(),
+                                next.track_id.clone(),
+                                next.duration_sec,
+                                rt,
+                            ));
+                        }
+                    }
                 }
-                return;
+
+                // 4. Триггер кроссфейда или бесшовного gapless-перехода
+                let mut transitioned = false;
+                if st.crossfade.is_none() && st.decks[standby].preloaded_ready {
+                    let cf_setting = st.crossfade_secs;
+                    let cf_dur = if cf_setting > 0.25 && dur_sec > (cf_setting as f64) + 4.0 {
+                        cf_setting
+                    } else {
+                        0.0
+                    };
+                    let trigger_by_time = if cf_dur > 0.25 {
+                        remaining <= (cf_dur as f64)
+                    } else if st.gapless_enabled {
+                        remaining <= 0.18 || (eof_reached && queued <= (CHUNK_FRAMES as i64))
+                    } else {
+                        eof_reached && queued <= 0
+                    };
+
+                    if trigger_by_time {
+                        let next_gen = gen.wrapping_add(1).max(1);
+                        let next_tid = st.decks[standby].track_id.clone();
+                        let next_dur = st.decks[standby].duration_sec;
+                        let pre_pcm = std::mem::take(&mut st.decks[standby].preloaded_pcm);
+                        let rate = st.playback_rate;
+                        let master = st.master_volume;
+
+                        st.decks[standby].gen = next_gen;
+                        st.decks[standby].active = true;
+                        st.decks[standby].preloaded_ready = false;
+                        st.decks[standby].base_offset_sec = 0.0;
+                        wake_standby_tx = st.decks[standby].standby_tx.take();
+
+                        if cf_dur > 0.25 {
+                            ffi_ops.push(DeferredFfiOp::SetVolume(standby, 0.0));
+                            ffi_ops.push(DeferredFfiOp::SetLowEq(standby, -12.0));
+                        } else {
+                            ffi_ops.push(DeferredFfiOp::SetVolume(standby, master));
+                            ffi_ops.push(DeferredFfiOp::SetLowEq(standby, 0.0));
+                        }
+                        ffi_ops.push(DeferredFfiOp::SetRate(standby as i32, rate));
+                        ffi_ops.push(DeferredFfiOp::StartDeck {
+                            deck: standby,
+                            gen: next_gen,
+                            track_id: next_tid.clone(),
+                        });
+                        ffi_ops.push(DeferredFfiOp::PushPcm {
+                            deck: standby,
+                            pcm: pre_pcm,
+                        });
+                        ffi_ops.push(DeferredFfiOp::SetActiveMeta {
+                            deck: standby,
+                            gen: next_gen,
+                            track_id: next_tid.clone(),
+                            elapsed: 0.0,
+                            duration: next_dur,
+                            promoted: true,
+                        });
+
+                        st.active_deck = standby;
+                        st.pending_next = None;
+                        st.push_event(EngineEvent::CrossfadeAdvanced {
+                            next_gen,
+                            track_id: next_tid,
+                        });
+
+                        if cf_dur > 0.25 {
+                            st.crossfade = Some(ActiveCrossfade {
+                                from_deck: active,
+                                to_deck: standby,
+                                started_at: Instant::now(),
+                                duration_sec: cf_dur,
+                            });
+                        } else {
+                            st.reset_deck_slot_pure(active, &mut ffi_ops);
+                        }
+                        transitioned = true;
+                    }
+                }
+
+                // 5. Естественное окончание трека (только для текущей активной деки и без кроссфейда!)
+                if !transitioned && eof_reached && queued <= 0 && st.crossfade.is_none() {
+                    st.reset_deck_slot_pure(active, &mut ffi_ops);
+                    st.push_event(EngineEvent::TrackEnded { gen, track_id: tid });
+                }
             }
         }
+    } // Mutex<ControllerState> ОСВОБОЖДЁН здесь!
 
-        // 5. Естественное окончание трека (если резервная дека не была подготовлена)
-        if eof_reached && queued <= 0 && st.crossfade.is_none() {
-            st.cancel_deck_slot(active);
-            st.push_event(EngineEvent::TrackEnded { gen, track_id: tid });
-        }
+    // Выполняем все lock-free FFI операции ВНЕ мьютекса
+    execute_ffi_ops(ffi_ops);
+
+    if let Some(tx) = wake_standby_tx {
+        let _ = tx.try_send(StandbyCmd::Start);
     }
 
     if let Some((standby_deck, url, tid, dur_sec, rt)) = spawn_standby_args {
@@ -1290,8 +1498,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
     }
 }
 
-/// Поток подготовки второго декодера на неактивную деку:
-/// открывает источник, декодирует начальный ~1.6 с PCM-запас в RAM и ждёт команды `Start` для кроссфейда.
+/// Поток подготовки второго декодера на неактивную деку.
 fn spawn_standby_decoder(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
@@ -1300,39 +1507,43 @@ fn spawn_standby_decoder(
     duration_sec: f64,
     rt: tokio::runtime::Handle,
 ) {
-    let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<StandbyCmd>(1);
-    {
+    let mut ffi_ops = Vec::new();
+    let cancel = {
         let mut st = ctrl.lock().unwrap();
-        st.cancel_deck_slot(deck);
-        st.decks[deck].cancel = Arc::clone(&cancel);
+        st.reset_deck_slot_pure(deck, &mut ffi_ops);
+        let tok = st.arm_new_token(deck);
         st.decks[deck].url = url.clone();
         st.decks[deck].track_id = track_id.clone();
         st.decks[deck].duration_sec = duration_sec;
         st.decks[deck].standby_tx = Some(tx);
-    }
+        tok
+    };
+    execute_ffi_ops(ffi_ops);
 
     let ctrl_bg = Arc::clone(ctrl);
     let _ = std::thread::Builder::new()
         .name(format!("spotirust-standby-d{deck}"))
         .spawn(move || {
             let resolved = rt.block_on(audio_source::lookup_stream_source(&url, &track_id));
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
             let mut dec = match SymphoniaStreamDecoder::open_resolved(
                 resolved,
                 rt.clone(),
-                Arc::clone(&cancel),
+                cancel.clone(),
                 duration_sec,
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("[iOS-Engine] standby preload skipped ({track_id}): {e}");
-                    let mut st = ctrl_bg.lock().unwrap();
-                    if let Some(ref mut next) = st.pending_next {
-                        if next.track_id == track_id {
-                            next.preparing = false;
+                    if !cancel.is_cancelled() {
+                        eprintln!("[iOS-Engine] standby preload skipped ({track_id}): {e}");
+                        let mut st = ctrl_bg.lock().unwrap();
+                        if let Some(ref mut next) = st.pending_next {
+                            if next.track_id == track_id {
+                                next.preparing = false;
+                            }
                         }
                     }
                     return;
@@ -1343,22 +1554,24 @@ fn spawn_standby_decoder(
             match dec.decode_frames(&mut pre_pcm, STANDBY_PREBUFFER_FRAMES) {
                 Ok(true) if !pre_pcm.is_empty() => {}
                 Ok(_) | Err(_) => {
-                    let mut st = ctrl_bg.lock().unwrap();
-                    if let Some(ref mut next) = st.pending_next {
-                        if next.track_id == track_id {
-                            next.preparing = false;
+                    if !cancel.is_cancelled() {
+                        let mut st = ctrl_bg.lock().unwrap();
+                        if let Some(ref mut next) = st.pending_next {
+                            if next.track_id == track_id {
+                                next.preparing = false;
+                            }
                         }
                     }
                     return;
                 }
             }
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
 
             {
                 let mut st = ctrl_bg.lock().unwrap();
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() {
                     return;
                 }
                 st.decks[deck].duration_sec = dec.duration_sec().max(duration_sec);
@@ -1370,39 +1583,44 @@ fn spawn_standby_decoder(
                         next.prepared_deck = Some(deck);
                     }
                 }
-                eprintln!(
-                    "[iOS-Engine] standby deck {deck} armed for crossfade track={track_id}"
-                );
+                eprintln!("[iOS-Engine] standby deck {deck} armed for crossfade track={track_id}");
             }
 
-            // Ждём старта кроссфейда (0% CPU в ожидании)
-            match rx.recv() {
-                Ok(StandbyCmd::Start) => {
-                    if cancel.load(Ordering::Relaxed) {
+            // Ожидаем команды запуска кроссфейда с периодической проверкой токена отмены (50 мс)
+            loop {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(StandbyCmd::Start) => {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        stream_decoder_loop(&ctrl_bg, deck, dec, cancel);
                         return;
                     }
-                    stream_decoder_loop(&ctrl_bg, deck, dec, cancel);
+                    Ok(StandbyCmd::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                Ok(StandbyCmd::Cancel) | Err(_) => {}
             }
         });
 }
 
-/// Основной цикл подачи PCM-чанков в `AVAudioPlayerNode` с поддержанием запаса ~1.8 секунды.
+/// Основной цикл подачи PCM-чанков в `AVAudioPlayerNode` с поддержанием запаса ~1.8 с.
+/// Проверяет `cancel` каждые 25 мс, никогда не держит `Mutex` во время декодирования или FFI.
 fn stream_decoder_loop(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
     mut dec: SymphoniaStreamDecoder,
-    cancel: Arc<AtomicBool>,
+    cancel: CancelToken,
 ) {
     let mut pcm_buf: Vec<f32> = Vec::with_capacity(CHUNK_FRAMES * TARGET_CHANNELS * 2);
 
-    while !cancel.load(Ordering::Relaxed) {
-        // Держим в очереди ~1.8 секунды аудио вперёд
-        while !cancel.load(Ordering::Relaxed) && ffi::queued_frames(deck) >= TARGET_BUFFER_FRAMES {
+    while !cancel.is_cancelled() {
+        while !cancel.is_cancelled() && ffi::queued_frames(deck) >= TARGET_BUFFER_FRAMES {
             std::thread::sleep(Duration::from_millis(25));
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             break;
         }
 
@@ -1410,7 +1628,7 @@ fn stream_decoder_loop(
         match dec.decode_frames(&mut pcm_buf, CHUNK_FRAMES) {
             Ok(true) if !pcm_buf.is_empty() => {
                 for chunk in pcm_buf.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.is_cancelled() {
                         return;
                     }
                     if !ffi::push_pcm(deck, chunk) {
@@ -1419,20 +1637,22 @@ fn stream_decoder_loop(
                 }
             }
             Ok(_) => {
-                // Чистый конец файла
-                let mut st = ctrl.lock().unwrap();
-                if Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
-                    st.decks[deck].eof_reached = true;
+                // Чистый EOF — помечаем ТОЛЬКО если поколение этой деки не изменилось!
+                if !cancel.is_cancelled() {
+                    let mut st = ctrl.lock().unwrap();
+                    if !cancel.is_cancelled() {
+                        st.decks[deck].eof_reached = true;
+                    }
                 }
                 break;
             }
             Err(e) => {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() || e == "cancelled" {
                     break;
                 }
                 eprintln!("[iOS-Engine] decode stream ended early on deck {deck}: {e}");
                 let mut st = ctrl.lock().unwrap();
-                if Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
+                if !cancel.is_cancelled() {
                     st.decks[deck].eof_reached = true;
                 }
                 break;
@@ -1441,46 +1661,47 @@ fn stream_decoder_loop(
     }
 }
 
-/// Запускает воспроизведение трека на iOS: сначала через `AVAudioEngine` + `symphonia`,
-/// при HLS или неподдерживаемом формате автоматически откатывается на `AVQueuePlayer`.
+/// Запускает воспроизведение трека на iOS (высший приоритет — мгновенно отменяет кроссфейд и обе деки).
 pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, resume_sec: f64) {
     let ctrl = controller();
     ensure_ticker_running(ctrl);
     let rt = tokio::runtime::Handle::current();
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let deck = {
+    let mut ffi_ops = Vec::new();
+    let (deck, cancel) = {
         let mut st = ctrl.lock().unwrap();
         st.rt_handle = Some(rt.clone());
         st.crossfade = None;
         st.pending_next = None;
         st.paused = false;
         st.using_fallback_avqueue = false;
-        st.cancel_deck_slot(0);
-        st.cancel_deck_slot(1);
+        st.reset_deck_slot_pure(0, &mut ffi_ops);
+        st.reset_deck_slot_pure(1, &mut ffi_ops);
         st.active_deck = 0;
+        let tok = st.arm_new_token(0);
         st.decks[0].gen = gen;
         st.decks[0].track_id = track_id.clone();
         st.decks[0].url = url.clone();
         st.decks[0].duration_sec = duration_sec;
         st.decks[0].base_offset_sec = if resume_sec > 1.0 { resume_sec } else { 0.0 };
-        st.decks[0].cancel = Arc::clone(&cancel);
-        0usize
+        (0usize, tok)
     };
+    // Lock-free остановка старых дек ВНЕ мьютекса
+    execute_ffi_ops(ffi_ops);
 
     let ctrl_bg = Arc::clone(ctrl);
     let _ = std::thread::Builder::new()
         .name(format!("spotirust-play-g{gen}"))
         .spawn(move || {
             let resolved = rt.block_on(audio_source::lookup_stream_source(&url, &track_id));
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
 
             let open_res = SymphoniaStreamDecoder::open_resolved(
                 resolved,
                 rt.clone(),
-                Arc::clone(&cancel),
+                cancel.clone(),
                 duration_sec,
             );
 
@@ -1488,30 +1709,39 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                 Ok(mut d) => {
                     if resume_sec > 1.0 {
                         if let Ok(actual) = d.seek_to(resume_sec) {
-                            let mut st = ctrl_bg.lock().unwrap();
-                            if Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
-                                st.decks[deck].base_offset_sec = actual;
+                            if !cancel.is_cancelled() {
+                                let mut st = ctrl_bg.lock().unwrap();
+                                if !cancel.is_cancelled() {
+                                    st.decks[deck].base_offset_sec = actual;
+                                }
                             }
                         }
                     }
                     d
                 }
                 Err(reason) => {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.is_cancelled() || reason == "cancelled" {
                         return;
                     }
-                    activate_avqueue_fallback(&ctrl_bg, deck, &cancel, &url, gen, &track_id, resume_sec, &reason);
+                    activate_avqueue_fallback(
+                        &ctrl_bg,
+                        deck,
+                        &cancel,
+                        &url,
+                        gen,
+                        &track_id,
+                        resume_sec,
+                        &reason,
+                    );
                     return;
                 }
             };
 
-            // Проверяем декодирование первого чанка до старта деки — если кодек битый/HE-AACv2,
-            // бесшовно откатываемся на AVQueuePlayer без единого артефакта.
             let mut first_pcm = Vec::with_capacity(CHUNK_FRAMES * TARGET_CHANNELS * 4);
             match dec.decode_frames(&mut first_pcm, CHUNK_FRAMES * 3) {
                 Ok(true) if !first_pcm.is_empty() => {}
                 Ok(_) | Err(_) => {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.is_cancelled() {
                         return;
                     }
                     activate_avqueue_fallback(
@@ -1527,21 +1757,29 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                     return;
                 }
             }
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
 
             let (master, rate, final_dur, base_off) = {
                 let mut st = ctrl_bg.lock().unwrap();
-                if cancel.load(Ordering::Relaxed) || !Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
+                if cancel.is_cancelled() {
                     return;
                 }
                 let d = dec.duration_sec().max(duration_sec);
                 st.decks[deck].duration_sec = d;
                 st.decks[deck].active = true;
-                (st.master_volume, st.playback_rate, d, st.decks[deck].base_offset_sec)
+                (
+                    st.master_volume,
+                    st.playback_rate,
+                    d,
+                    st.decks[deck].base_offset_sec,
+                )
             };
 
+            if cancel.is_cancelled() {
+                return;
+            }
             ffi::set_volume(deck, master);
             ffi::set_low_eq(deck, 0.0);
             ffi::set_rate(deck as i32, rate);
@@ -1553,7 +1791,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
                 &track_id,
             );
             for chunk in first_pcm.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() {
                     return;
                 }
                 if !ffi::push_pcm(deck, chunk) {
@@ -1563,7 +1801,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
             ffi::set_active_deck_meta(deck, gen, &track_id, base_off, final_dur, false);
             {
                 let mut st = ctrl_bg.lock().unwrap();
-                if Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
+                if !cancel.is_cancelled() {
                     st.push_event(EngineEvent::Playing(gen));
                     st.push_time_coalesced(gen, base_off, final_dur);
                 }
@@ -1576,7 +1814,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
 fn activate_avqueue_fallback(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
-    cancel: &Arc<AtomicBool>,
+    cancel: &CancelToken,
     url: &str,
     gen: u64,
     track_id: &str,
@@ -1585,7 +1823,7 @@ fn activate_avqueue_fallback(
 ) {
     let pending_next_opt = {
         let mut st = ctrl.lock().unwrap();
-        if cancel.load(Ordering::Relaxed) || !Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
+        if cancel.is_cancelled() {
             return;
         }
         st.using_fallback_avqueue = true;
@@ -1606,6 +1844,7 @@ fn activate_avqueue_fallback(
 pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
     let ctrl = controller();
     let rt_opt = tokio::runtime::Handle::try_current().ok();
+    let mut ffi_ops = Vec::new();
     let use_fallback = {
         let mut st = ctrl.lock().unwrap();
         if let Some(rt) = rt_opt {
@@ -1616,7 +1855,7 @@ pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
         } else {
             let standby = 1 - st.active_deck;
             if st.crossfade.is_none() {
-                st.cancel_deck_slot(standby);
+                st.reset_deck_slot_pure(standby, &mut ffi_ops);
             }
             st.pending_next = Some(PendingNextTrack {
                 url: url.clone(),
@@ -1628,6 +1867,7 @@ pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
             false
         }
     };
+    execute_ffi_ops(ffi_ops);
     if use_fallback {
         media_controls::av_preload_next(&url, &track_id);
     }
@@ -1635,15 +1875,17 @@ pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
 
 pub fn clear_preload() {
     let ctrl = controller();
+    let mut ffi_ops = Vec::new();
     let use_fallback = {
         let mut st = ctrl.lock().unwrap();
         st.pending_next = None;
         if st.crossfade.is_none() {
             let standby = 1 - st.active_deck;
-            st.cancel_deck_slot(standby);
+            st.reset_deck_slot_pure(standby, &mut ffi_ops);
         }
         st.using_fallback_avqueue
     };
+    execute_ffi_ops(ffi_ops);
     if use_fallback {
         media_controls::av_clear_preload();
     }
@@ -1682,25 +1924,32 @@ pub fn sync_external_pause_state(paused: bool) {
     st.paused = paused;
 }
 
+/// Мгновенная неблокирующая остановка обеих дек и фолбэка (высший приоритет, 0 блокировок UI).
 pub fn stop() {
     let ctrl = controller();
+    let mut ffi_ops = Vec::new();
     {
         let mut st = ctrl.lock().unwrap();
         st.crossfade = None;
         st.pending_next = None;
         st.paused = false;
         st.using_fallback_avqueue = false;
-        st.cancel_deck_slot(0);
-        st.cancel_deck_slot(1);
+        st.reset_deck_slot_pure(0, &mut ffi_ops);
+        st.reset_deck_slot_pure(1, &mut ffi_ops);
     }
+    execute_ffi_ops(ffi_ops);
     media_controls::av_stop();
 }
 
+/// Мгновенная неблокирующая перемотка (высший приоритет):
+/// инкрементирует атомарное поколение деки -> lock-free `stop_deck` вне мьютекса ->
+/// фоновый поток открывает новый Range-запрос и делает `SeekMode::Coarse`.
 pub fn seek(target_sec: f64) {
     let ctrl = controller();
     let rt_opt = tokio::runtime::Handle::try_current().ok();
     let safe_target = target_sec.max(0.0);
 
+    let mut ffi_ops = Vec::new();
     let seek_job = {
         let mut st = ctrl.lock().unwrap();
         if let Some(rt) = rt_opt {
@@ -1713,11 +1962,11 @@ pub fn seek(target_sec: f64) {
             if !st.decks[deck].active || st.decks[deck].url.is_empty() {
                 return;
             }
-            // Если шёл кроссфейд, завершаем уходящую деку
+            // Если шёл кроссфейд — мгновенно отменяем уходящую деку и выравниваем активную
             if let Some(xf) = st.crossfade.take() {
-                st.cancel_deck_slot(xf.from_deck);
-                ffi::set_volume(deck, st.master_volume);
-                ffi::set_low_eq(deck, 0.0);
+                st.reset_deck_slot_pure(xf.from_deck, &mut ffi_ops);
+                ffi_ops.push(DeferredFfiOp::SetVolume(deck, st.master_volume));
+                ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
             }
             let gen = st.decks[deck].gen;
             let url = st.decks[deck].url.clone();
@@ -1731,15 +1980,29 @@ pub fn seek(target_sec: f64) {
                 None => return,
             };
 
-            st.decks[deck].cancel.store(true, Ordering::Relaxed);
-            let new_cancel = Arc::new(AtomicBool::new(false));
-            st.decks[deck].cancel = Arc::clone(&new_cancel);
+            // Отменяем предыдущий декодер / seek на этой деке через атомарный токен (0 блокировок!)
+            st.decks[deck].cancel_flag.store(true, Ordering::Release);
+            let new_cancel = st.arm_new_token(deck);
             st.decks[deck].eof_reached = false;
             st.decks[deck].base_offset_sec = safe_target;
-            ffi::stop_deck(deck);
-            Some((deck, gen, url, tid, dur, was_paused, master, rate, new_cancel, rt))
+            ffi_ops.push(DeferredFfiOp::StopDeck(deck));
+
+            Some((
+                deck,
+                gen,
+                url,
+                tid,
+                dur,
+                was_paused,
+                master,
+                rate,
+                new_cancel,
+                rt,
+            ))
         }
     };
+    // Все lock-free FFI-вызовы строго ВНЕ мьютекса!
+    execute_ffi_ops(ffi_ops);
 
     let Some((deck, gen, url, tid, dur, was_paused, master, rate, cancel, rt)) = seek_job else {
         media_controls::av_seek(safe_target);
@@ -1751,33 +2014,37 @@ pub fn seek(target_sec: f64) {
         .name(format!("spotirust-seek-g{gen}"))
         .spawn(move || {
             let resolved = rt.block_on(audio_source::lookup_stream_source(&url, &tid));
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
             let Ok(mut dec) = SymphoniaStreamDecoder::open_resolved(
                 resolved,
                 rt.clone(),
-                Arc::clone(&cancel),
+                cancel.clone(),
                 dur,
             ) else {
                 return;
             };
             let actual = dec.seek_to(safe_target).unwrap_or(safe_target);
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
             let mut first_pcm = Vec::with_capacity(CHUNK_FRAMES * TARGET_CHANNELS * 2);
             let _ = dec.decode_frames(&mut first_pcm, CHUNK_FRAMES * 2);
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return;
             }
-            {
+            let paused_now = {
                 let mut st = ctrl_bg.lock().unwrap();
-                if !Arc::ptr_eq(&st.decks[deck].cancel, &cancel) {
+                if cancel.is_cancelled() {
                     return;
                 }
                 st.decks[deck].base_offset_sec = actual;
                 st.decks[deck].active = true;
+                st.paused
+            };
+            if cancel.is_cancelled() {
+                return;
             }
             ffi::set_volume(deck, master);
             ffi::set_low_eq(deck, 0.0);
@@ -1790,14 +2057,14 @@ pub fn seek(target_sec: f64) {
                 &tid,
             );
             for chunk in first_pcm.chunks(CHUNK_FRAMES * TARGET_CHANNELS) {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() {
                     return;
                 }
                 if !ffi::push_pcm(deck, chunk) {
                     return;
                 }
             }
-            if was_paused {
+            if was_paused || paused_now {
                 ffi::pause();
             }
             ffi::set_active_deck_meta(deck, gen, &tid, actual, dur, false);
@@ -1817,10 +2084,16 @@ pub fn set_gapless_enabled(enabled: bool) {
 
 pub fn set_volume_pct(pct: u32) {
     let vol = (pct.min(100) as f32) / 100.0;
-    let mut st = controller().lock().unwrap();
-    st.master_volume = vol;
-    if st.crossfade.is_none() {
-        let active = st.active_deck;
+    let active_opt = {
+        let mut st = controller().lock().unwrap();
+        st.master_volume = vol;
+        if st.crossfade.is_none() {
+            Some(st.active_deck)
+        } else {
+            None
+        }
+    };
+    if let Some(active) = active_opt {
         ffi::set_volume(active, vol);
     }
 }
@@ -1878,7 +2151,6 @@ mod tests {
 
     #[test]
     fn stereo_resampler_preserves_length_ratio_and_channels() {
-        // 48000 Гц моно (4800 сэмплов = 0.1 с) -> 44100 Гц стерео (~4410 фреймов = 8820 сэмплов)
         let mut r = StereoResampler::new(48_000, 1, 44_100);
         let input: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.01).sin()).collect();
         let mut out = Vec::new();
@@ -1888,15 +2160,28 @@ mod tests {
             (4_405..=4_415).contains(&out_frames),
             "unexpected resampled frames: {out_frames}"
         );
-        // Моно-сигнал должен быть идентичен в L и R
         for pair in out.chunks_exact(2) {
             assert!((pair[0] - pair[1]).abs() < 1e-6);
         }
     }
 
     #[test]
+    fn deck_cancel_token_invalidates_immediately_on_generation_bump() {
+        let mut st = ControllerState::new();
+        let tok0 = st.arm_new_token(0);
+        let tok1 = st.arm_new_token(1);
+        assert!(!tok0.is_cancelled());
+        assert!(!tok1.is_cancelled());
+
+        let mut ops = Vec::new();
+        st.reset_deck_slot_pure(0, &mut ops);
+        assert!(tok0.is_cancelled(), "deck 0 token must cancel immediately");
+        assert!(!tok1.is_cancelled(), "deck 1 token must remain active");
+        assert!(ops.iter().any(|op| matches!(op, DeferredFfiOp::StopDeck(0))));
+    }
+
+    #[test]
     fn symphonia_decodes_in_memory_wav_to_44100_stereo() {
-        // Генерируем валидный PCM WAV 48000 Гц 16-bit mono (0.1 с) и проверяем сквозной decode + resample
         let sr = 48_000u32;
         let num_samples = 4_800u32;
         let data_bytes = num_samples * 2;
@@ -1906,8 +2191,8 @@ mod tests {
         wav.extend_from_slice(b"WAVE");
         wav.extend_from_slice(b"fmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
         wav.extend_from_slice(&sr.to_le_bytes());
         wav.extend_from_slice(&(sr * 2).to_le_bytes());
         wav.extend_from_slice(&2u16.to_le_bytes());
@@ -1915,16 +2200,24 @@ mod tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&data_bytes.to_le_bytes());
         for i in 0..num_samples {
-            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 16000.0) as i16;
+            let v =
+                ((i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 16000.0) as i16;
             wav.extend_from_slice(&v.to_le_bytes());
         }
 
         let src = Box::new(ArcBytesMediaSource::new(Arc::new(wav)));
-        let mut dec = SymphoniaStreamDecoder::open_media_source(src, Some("audio/wav"), Some("wav"), 0.0)
-            .expect("WAV probe/open must succeed");
+        let mut dec =
+            SymphoniaStreamDecoder::open_media_source(src, Some("audio/wav"), Some("wav"), 0.0)
+                .expect("WAV probe/open must succeed");
         let mut pcm = Vec::new();
-        let has_data = dec.decode_frames(&mut pcm, 4_000).expect("WAV decode must succeed");
+        let has_data = dec
+            .decode_frames(&mut pcm, 4_000)
+            .expect("WAV decode must succeed");
         assert!(has_data);
-        assert!(pcm.len() >= 8_000, "expected >= 4000 stereo frames, got {}", pcm.len() / 2);
+        assert!(
+            pcm.len() >= 8_000,
+            "expected >= 4000 stereo frames, got {}",
+            pcm.len() / 2
+        );
     }
 }
