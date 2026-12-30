@@ -1704,7 +1704,7 @@ impl AppState {
         let rev = (*self.reverb_pct.read()).min(100);
         let a8d = if *self.audio_8d_enabled.read() { "true" } else { "false" };
         #[cfg(target_os = "ios")]
-        media_controls::av_set_rate(rate);
+        media_controls::av_set_rate(rate as f64);
         let _ = document::eval(&format!(
             "window.__spDeck?.setNormalization({norm_on}); window.__spDeck?.setEq({eq_on}, {gains_json}); window.__spDeck?.setPlaybackRate({rate:.3}, {pitch}); window.__spDeck?.setLoopAB({a_js}, {b_js}); window.__spDeck?.setReverb({rev}); window.__spDeck?.set8dAudio({a8d});"
         ));
