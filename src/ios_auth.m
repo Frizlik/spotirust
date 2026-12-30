@@ -1410,20 +1410,22 @@ void spotirust_ios_configure_audio(void) {
                             // Отложенно (после завершения UIKit-перехода в Default RunLoop Mode):
                             // НЕ трогаем TaoUIView0, НЕ вызываем layoutIfNeeded/setNeedsDisplay/reload!
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                if (!gAudioSessionActivatedOnce) {
-                                    spotirust_activate_playback_session(YES);
+                                BOOL alreadyActivelyPlaying = (gTrackConfirmedPlaying && gLastKnownPlaying);
+                                if (!alreadyActivelyPlaying) {
+                                    if (!gAudioSessionActivatedOnce) {
+                                        spotirust_activate_playback_session(YES);
+                                    }
+                                    spotirust_ios_enforce_remote_commands_main(NO);
+                                    NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
+                                    if (title && title.length > 0) {
+                                        spotirust_ios_apply_now_playing_main();
+                                    }
+                                    // Проверяем локальный TCP listener 127.0.0.1 только когда музыка НЕ играет прямо сейчас,
+                                    // чтобы не вызывать лишний пинг/фриз во время плавного возврата в foreground.
+                                    spotirust_enqueue_media_event(@"app_active");
                                 }
-                                spotirust_ios_enforce_remote_commands_main(NO);
-                                NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
-                                if (title && title.length > 0) {
-                                    spotirust_ios_apply_now_playing_main();
-                                }
-                                // Уведомляем Rust проверить локальный TCP listener 127.0.0.1 и переподнять при сбросе iOS
-                                spotirust_enqueue_media_event(@"app_active");
                                 WKWebView *wv = gMainWebView;
                                 if (wv) {
-                                    NSLog(@"[Lifecycle] background -> foreground | webView.frame=%@ | hidden=%d",
-                                          NSStringFromCGRect(wv.frame), (int)wv.hidden);
                                     [wv evaluateJavaScript:@"window.__spDeck?.onAppDidBecomeActive?.()" completionHandler:nil];
                                 }
                             });

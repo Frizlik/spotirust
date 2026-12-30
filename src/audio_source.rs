@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 const MEMORY_CACHE_TTL: Duration = Duration::from_secs(45 * 60);
 /// Подпись прямых ссылок Яндекс Музыки живёт ~5–10 минут — кэшируем не дольше 6 минут.
 const YANDEX_CACHE_TTL: Duration = Duration::from_secs(6 * 60);
-const PROXY_HEAD_CACHE_BYTES: usize = 65_536;
+const PROXY_HEAD_CACHE_BYTES: usize = 262_144;
 const DISK_URL_TTL_SECS: u64 = 90 * 60;
 const DISK_CACHE_SCHEMA_VER: u32 = 3;
 const MIN_CACHED_AUDIO_BYTES: u64 = 16_384;
@@ -809,40 +809,46 @@ pub async fn register_cinema_synthetic_m3u8(
     register_buffered_stream(rewritten.into_bytes(), "application/vnd.apple.mpegurl").await
 }
 
-/// Тихий фоновый прогрев первых `64 KB` + `Content-Length` для прокси-потока `127.0.0.1/stream?key=...`,
-/// чтобы первый запрос `<audio>` и probe `Range: bytes=0-1` отдавались за 0 мс из RAM.
-pub async fn warm_proxy_head(stream_url: &str) {
+/// Тихий фоновый прогрев первых `256 KB` + `Content-Length` для прокси-потока `127.0.0.1/stream?key=...`,
+/// чтобы первый запрос `<audio>`, probe `Range: bytes=0-1` и бесшовный gapless-переход отдавались за 0 мс из RAM.
+pub async fn warm_proxy_head(stream_url: &str) -> bool {
     let Some(key) = stream_url
         .split("key=")
         .nth(1)
         .map(|s| s.split('&').next().unwrap_or(s))
         .filter(|s| !s.is_empty())
     else {
-        return;
+        return false;
     };
     let target = proxy_stream_map().read().await.get(key).cloned();
-    let Some(ProxyStreamTarget::Upstream {
-        url,
-        ua,
-        referer,
-        head_cache,
-        head_fetch_lock,
-        ..
-    }) = target
-    else {
-        return;
-    };
-    if head_cache.read().await.is_some() {
-        return;
+    match target {
+        Some(ProxyStreamTarget::LocalFile { .. }) | Some(ProxyStreamTarget::Buffered { .. }) => {
+            true
+        }
+        Some(ProxyStreamTarget::Upstream {
+            url,
+            ua,
+            referer,
+            head_cache,
+            head_fetch_lock,
+            ..
+        }) => {
+            if head_cache.read().await.is_some() {
+                return true;
+            }
+            fetch_and_cache_upstream_head(
+                &url,
+                &ua,
+                referer.as_deref(),
+                &head_cache,
+                &head_fetch_lock,
+                true,
+            )
+            .await
+            .is_some()
+        }
+        Some(ProxyStreamTarget::HlsManifest { .. }) | None => false,
     }
-    let _ = fetch_and_cache_upstream_head(
-        &url,
-        &ua,
-        referer.as_deref(),
-        &head_cache,
-        &head_fetch_lock,
-    )
-    .await;
 }
 
 pub(crate) async fn register_buffered_stream(data: Vec<u8>, content_type: &str) -> Option<String> {
@@ -1764,6 +1770,7 @@ async fn fetch_and_cache_upstream_head(
     referer: Option<&str>,
     head_cache: &Arc<RwLock<Option<UpstreamHeadCache>>>,
     head_fetch_lock: &Arc<Mutex<()>>,
+    full_warm: bool,
 ) -> Option<UpstreamHeadCache> {
     if let Some(existing) = head_cache.read().await.clone() {
         return Some(existing);
@@ -1840,10 +1847,12 @@ async fn fetch_and_cache_upstream_head(
     let mut prefix = Vec::with_capacity(target_prefix_len);
     let mut body_stream = resp.bytes_stream();
     while prefix.len() < target_prefix_len {
-        // Первые байты ждём до 4с, но как только первые байты уже пришли — не задерживаем
-        // пробный ответ iOS `Range: bytes=0-1` больше чем на 600мс на медленном LTE!
+        // При фоновом прогреве (`full_warm = true`) спокойно докачиваем все 256 KB для бесшовного gapless;
+        // при живом probe iOS (`full_warm = false`) не задерживаем ответ дольше 600мс после первых байт!
         let chunk_timeout = if prefix.is_empty() {
             Duration::from_secs(4)
+        } else if full_warm {
+            Duration::from_secs(3)
         } else {
             Duration::from_millis(600)
         };
@@ -1946,20 +1955,21 @@ async fn stream_upstream_to_socket(
 
     let parsed_range = range_hdr.as_deref().and_then(parse_requested_byte_range);
 
-    // 1. Быстрая обработка пробного запроса iOS `Range: bytes=0-1` и любых мелких диапазонов в первых 64 KB
+    // 1. Быстрая обработка пробного запроса iOS `Range: bytes=0-1` и любых мелких диапазонов в первых 256 KB
+    //    (если head_cache ещё не прогрет — прогреваем только при req_start == 0, а seek в середину идёт напрямую!)
     if let Some((req_start, Some(req_end))) = parsed_range {
         if !head_only && req_end < PROXY_HEAD_CACHE_BYTES as u64 {
-            let cached_opt = {
-                let existing = head_cache.read().await.clone();
-                if existing.is_some() {
-                    existing
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = &mut client_closed => return,
-                        res = fetch_and_cache_upstream_head(audio_url, ua, referer, head_cache, head_fetch_lock) => res,
-                    }
+            let existing = head_cache.read().await.clone();
+            let cached_opt = if existing.is_some() {
+                existing
+            } else if req_start == 0 {
+                tokio::select! {
+                    biased;
+                    _ = &mut client_closed => return,
+                    res = fetch_and_cache_upstream_head(audio_url, ua, referer, head_cache, head_fetch_lock, false) => res,
                 }
+            } else {
+                None
             };
             if let Some(hc) = cached_opt {
                 if (req_start as usize) < hc.prefix.len() {
@@ -1980,7 +1990,7 @@ async fn stream_upstream_to_socket(
                     }
                     return;
                 }
-            } else {
+            } else if req_start == 0 {
                 // Апстрим вернул 403/404/5xx или HTML — немедленно отдаём 502, чтобы сработал fallback!
                 let _ = socket
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -6970,22 +6980,40 @@ async fn resolve_audio_url_inner(
     ))
 }
 
-/// Тихий фоновый предпоиск и кэширование трека (TTL 45 минут) + прогрев первых `64 KB`
-/// для локального прокси, чтобы последующий клик / скип стартовал за 0 мс.
+/// Тихий фоновый предпоиск и кэширование трека (TTL 45 минут) + прогрев первых `256 KB`
+/// в локальном прокси `127.0.0.1` (или мгновенное подтверждение дискового файла из кэша),
+/// чтобы автопереход (gapless) и скип стартовали за 0 мс без паузы.
 pub async fn pre_resolve_track(
     track_id: &str,
     artist: &str,
     title: &str,
     duration_ms: u64,
 ) -> Option<SourcedTrack> {
-    let sourced = resolve_audio_url(track_id, artist, title, duration_ms)
+    #[cfg_attr(not(target_os = "ios"), allow(unused_mut))]
+    let mut sourced = resolve_audio_url(track_id, artist, title, duration_ms)
         .await
         .ok()?;
     if sourced.stream_url.contains("127.0.0.1") {
         let u = sourced.stream_url.clone();
-        tokio::spawn(async move {
-            warm_proxy_head(&u).await;
-        });
+        let _ = tokio::time::timeout(Duration::from_secs(6), warm_proxy_head(&u)).await;
+    } else if let Some(proxy_idx) = sourced
+        .fallback_urls
+        .iter()
+        .position(|u| u.contains("127.0.0.1"))
+    {
+        // На iOS заранее прогреваем 256 KB в локальном прокси даже для прямых HTTPS-потоков (JioSaavn)
+        // и поднимаем прогретый локальный URL первым, чтобы автопереход шёл без TLS-хендшейка (0 мс)!
+        let proxy_url = sourced.fallback_urls[proxy_idx].clone();
+        let warmed = tokio::time::timeout(Duration::from_secs(6), warm_proxy_head(&proxy_url))
+            .await
+            .unwrap_or(false);
+        #[cfg(target_os = "ios")]
+        if warmed {
+            let prev_direct = std::mem::replace(&mut sourced.stream_url, proxy_url);
+            sourced.fallback_urls[proxy_idx] = prev_direct;
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = warmed;
     }
     Some(sourced)
 }
@@ -9473,7 +9501,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let total_len: usize = 81_920; // 80 KB (> 64 KB head cache)
+        let total_len: usize = super::PROXY_HEAD_CACHE_BYTES + 16_384; // 272 KB (> 256 KB head cache)
         let payload: Arc<Vec<u8>> = Arc::new((0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect());
         let tail_hits = Arc::new(AtomicUsize::new(0));
 
@@ -9552,9 +9580,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.status().as_u16(), 206);
+        let expected_probe_cr = format!("bytes 0-1/{total_len}");
         assert_eq!(
             r1.headers().get("content-range").and_then(|v| v.to_str().ok()),
-            Some("bytes 0-1/81920")
+            Some(expected_probe_cr.as_str())
         );
         let b1 = r1.bytes().await.unwrap();
         assert_eq!(&b1[..], &payload[0..2]);
