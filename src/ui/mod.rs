@@ -3210,36 +3210,9 @@ impl AppState {
         status.set(String::new());
 
         let tid_json = serde_json::to_string(&track.id).unwrap_or_else(|_| "\"\"".into());
-        if preloaded_id_match {
-            let _ = document::eval(&format!(
-                "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
-            ));
-        } else {
-            // На iOS `stopAll(gen, tid)` НЕ вызывает d0.pause() (просто глушит d0.muted = true),
-            // сохраняя живую аудиосессию; не сбрасываем `is_playing` в false (спиннер даёт `is_loading_track`).
-            let _ = document::eval(&format!(
-                "window.__spDeck?.stopAll({gen}, {tid_json})"
-            ));
-        }
 
-        let dyn_on = { *self.dynamic_theme_enabled.read() };
-        let lyr_off = lyrics_api::get_lyrics_offset(&track.id);
-        let mut lyr_off_sig = self.lyrics_offset_sec;
-        lyr_off_sig.set(lyr_off);
-        let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
-        self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
-        // При старте нового трека сразу заполняем и нативный MPNowPlayingInfoCenter, и WKWebView
-        // navigator.mediaSession (metadata + |< / >| без ±15с) с актуальным gen/track_id и playbackRate = 0.0
-        // до реального старта d0 и роста currentTime — без ложного статуса «играет» и без сброса в «Нет аудио».
-        {
-            let title_js = serde_json::to_string(&track.title).unwrap_or_else(|_| "\"\"".into());
-            let artist_js = serde_json::to_string(&track.artist).unwrap_or_else(|_| "\"\"".into());
-            let album_js = serde_json::to_string(&track.album_name).unwrap_or_else(|_| "\"\"".into());
-            let cover_js = serde_json::to_string(&track.cover_url).unwrap_or_else(|_| "\"\"".into());
-            let _ = document::eval(&format!(
-                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, false, {gen}, {tid_json})"
-            ));
-        }
+        // 1. Сначала обновляем gActiveMediaGen / метаданные в MPNowPlayingInfoCenter (rate=0.0, без force_enforce),
+        //    чтобы новый play_gen был зарегистрирован ДО любых команд в WKWebView и не перебивал быстрый старт!
         media_controls::set_track_metadata(
             gen,
             &track.id,
@@ -3255,8 +3228,36 @@ impl AppState {
             false,
             0.0,
             (track.duration_ms as f64) / 1000.0,
-            true,
+            false,
         );
+
+        // 2. Затем обновляем lastMediaMeta в JS и переключаем/останавливаем деку строго с новым gen + track_id.
+        {
+            let title_js = serde_json::to_string(&track.title).unwrap_or_else(|_| "\"\"".into());
+            let artist_js = serde_json::to_string(&track.artist).unwrap_or_else(|_| "\"\"".into());
+            let album_js = serde_json::to_string(&track.album_name).unwrap_or_else(|_| "\"\"".into());
+            let cover_js = serde_json::to_string(&track.cover_url).unwrap_or_else(|_| "\"\"".into());
+            let _ = document::eval(&format!(
+                "window.__spDeck?.setMediaSession({title_js}, {artist_js}, {album_js}, {cover_js}, false, {gen}, {tid_json})"
+            ));
+        }
+
+        if preloaded_id_match {
+            let _ = document::eval(&format!(
+                "if(!window.__spDeck?.swapPreloadedNow({gen}, {tid_json})){{window.__spDeck?.stopAll({gen}, {tid_json});const b=document.getElementById('sp-preload-miss-trigger');if(b)b.click();}}"
+            ));
+        } else {
+            let _ = document::eval(&format!(
+                "window.__spDeck?.stopAll({gen}, {tid_json})"
+            ));
+        }
+
+        let dyn_on = { *self.dynamic_theme_enabled.read() };
+        let lyr_off = lyrics_api::get_lyrics_offset(&track.id);
+        let mut lyr_off_sig = self.lyrics_offset_sec;
+        lyr_off_sig.set(lyr_off);
+        let _ = document::eval(&format!("window.__spDeck?.setLyricsOffset({lyr_off:.2})"));
+        self.apply_dynamic_theme_js(dyn_on, &track.cover_url);
 
         let bg_clip_ui_on = { *self.bg_clip_ui_enabled.read() };
         if bg_clip_ui_on
@@ -4715,6 +4716,8 @@ impl AppState {
         let mut show_login_modal = self.show_login_modal;
         let mut is_err = self.is_err;
         let mut status = self.status;
+        let mut is_loading_track = self.is_loading_track;
+        let mut is_playing = self.is_playing;
         let provider_gen = self.provider_gen;
         let pgen = *provider_gen.read();
         let active_prov = *self.active_provider.read();
@@ -4723,6 +4726,11 @@ impl AppState {
             show_login_modal.set(true);
             return;
         };
+        media_controls::begin_bg_resolve_task();
+        // Синхронно разблокируем d0 (на случай вызова вне DOM-элемента с data-sp-play-track="1")
+        let _ = document::eval("window.__spDeck?.unlock?.(true)");
+        is_loading_track.set(true);
+        is_playing.set(false);
         let pool = self.liked_cache.read().clone();
         let prov_name = active_prov.display_name();
         eprintln!("[SpotiRust][wave] Настраиваю «Мою волну» из {prov_name}...");
@@ -4730,6 +4738,13 @@ impl AppState {
             match library::generate_my_wave(&pool, &tok).await {
                 Ok(wave) => {
                     if *provider_gen.read() != pgen {
+                        return;
+                    }
+                    if wave.is_empty() {
+                        is_loading_track.set(false);
+                        is_playing.set(false);
+                        media_controls::end_bg_resolve_task();
+                        state.show_toast("Не удалось подобрать треки для «Моей волны».", true);
                         return;
                     }
                     let cov = wave.first().map(|t| t.cover_url.clone()).unwrap_or_default();
@@ -4752,8 +4767,12 @@ impl AppState {
                     if *provider_gen.read() != pgen {
                         return;
                     }
+                    is_loading_track.set(false);
+                    is_playing.set(false);
+                    media_controls::end_bg_resolve_task();
                     is_err.set(true);
-                    status.set(e);
+                    status.set(e.clone());
+                    state.show_toast(e, true);
                 }
             }
         });

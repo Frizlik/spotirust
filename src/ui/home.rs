@@ -100,6 +100,7 @@ pub fn HomeView() -> Element {
                             div { class: "quick-tile-name", "Моя волна" }
                             div {
                                 class: "quick-play",
+                                "data-sp-play-track": "1",
                                 onclick: move |ev| {
                                     ev.stop_propagation();
                                     state.start_my_wave();
@@ -207,6 +208,7 @@ pub fn HomeView() -> Element {
                                 }
                                 div {
                                     class: "card-play",
+                                    "data-sp-play-track": "1",
                                     onclick: move |ev| {
                                         ev.stop_propagation();
                                         state.start_my_wave();
@@ -281,6 +283,7 @@ pub fn HomeView() -> Element {
                             div { class: "section-title", "Популярные радиостанции" }
                             button {
                                 class: "show-all",
+                                "data-sp-play-track": "1",
                                 onclick: move |_| state.start_my_wave(),
                                 "Показать все"
                             }

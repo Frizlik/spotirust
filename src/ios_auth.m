@@ -1151,6 +1151,7 @@ void spotirust_ios_configure_audio(void) {
         int keepAlive = [dict[@"keepAlive"] respondsToSelector:@selector(intValue)] ? [dict[@"keepAlive"] intValue] : 0;
         int started = [dict[@"started"] respondsToSelector:@selector(intValue)] ? [dict[@"started"] intValue] : 0;
         int notifyRustPause = [dict[@"notifyRustPause"] respondsToSelector:@selector(intValue)] ? [dict[@"notifyRustPause"] intValue] : 0;
+        int userPausedFlag = [dict[@"userPaused"] respondsToSelector:@selector(intValue)] ? [dict[@"userPaused"] intValue] : 0;
 
         BOOL hasPendingEvents = NO;
         spotirust_media_init_globals();
@@ -1174,7 +1175,10 @@ void spotirust_ios_configure_audio(void) {
                 gSkipResolveInFlight = NO;
                 spotirust_ios_stop_native_keep_alive_main(NO);
             }
-            if (notifyRustPause && msgGen > 0) {
+            // Отправляем DeckPaused в Rust ТОЛЬКО при явной паузе пользователя (userPaused == 1)
+            // и строго для актуального поколения gActiveMediaGen, чтобы d0.pause() при смене трека
+            // никогда не сбрасывал новый трек в паузу!
+            if (notifyRustPause && userPausedFlag && msgGen > 0 && msgGen == gActiveMediaGen) {
                 spotirust_enqueue_media_event([NSString stringWithFormat:@"deck_paused:%llu", msgGen]);
             }
         }

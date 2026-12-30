@@ -119,6 +119,7 @@ pub fn Sidebar() -> Element {
                         button {
                             class: "icon-btn",
                             title: "Запустить Мою волну / синхронизировать медиатеку",
+                            "data-sp-play-track": "1",
                             onclick: move |_| {
                                 let tok_opt = { state.token.read().clone() };
                                 if let Some(tok) = tok_opt {
