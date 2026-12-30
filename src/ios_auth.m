@@ -551,12 +551,11 @@ static void spotirust_drop_queued_media_events(NSArray<NSString *> *types) {
     if (!types || types.count == 0) return;
     spotirust_media_init_globals();
     [gMediaLock lock];
-    if (gMediaEventQueue.count > 0) {
-        NSPredicate *keepPred = [NSPredicate predicateWithBlock:^BOOL(NSString *ev, NSDictionary *bindings) {
-            (void)bindings;
-            return ![types containsObject:ev];
-        }];
-        [gMediaEventQueue filterUsingPredicate:keepPred];
+    for (NSInteger i = (NSInteger)gMediaEventQueue.count - 1; i >= 0; i--) {
+        NSString *ev = gMediaEventQueue[(NSUInteger)i];
+        if ([types containsObject:ev]) {
+            [gMediaEventQueue removeObjectAtIndex:(NSUInteger)i];
+        }
     }
     [gMediaLock unlock];
 }
@@ -1328,18 +1327,16 @@ void spotirust_ios_configure_audio(void) {
                                     reasonVal = note.userInfo[AVAudioSessionInterruptionReasonKey];
                                 }
                                 NSLog(@"[AudioSession] InterruptionBegan reason=%@ wasSusp=%@ appState=%ld",
-                                      reasonVal ?: @"none", wasSusp ?: @"none", (long)[UIApplication sharedApplication].applicationState);
+                                      reasonVal ? [reasonVal stringValue] : @"none",
+                                      wasSusp ? [wasSusp stringValue] : @"none",
+                                      (long)[UIApplication sharedApplication].applicationState);
                                 if (wasSusp && wasSusp.boolValue) {
                                     return;
                                 }
                                 if (@available(iOS 14.5, *)) {
-                                    if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonAppWasSuspended) {
+                                    if (reasonVal && (reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonAppWasSuspended
+                                                      || reasonVal.unsignedIntegerValue == 2 /* BuiltInMicMuted */)) {
                                         return;
-                                    }
-                                    if (@available(iOS 17.0, *)) {
-                                        if (reasonVal && reasonVal.unsignedIntegerValue == AVAudioSessionInterruptionReasonBuiltInMicMuted) {
-                                            return;
-                                        }
                                     }
                                 }
                                 // Реальное внешнее прерывание (звонок / Siri / другое приложение):
