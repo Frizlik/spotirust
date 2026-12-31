@@ -73,6 +73,10 @@ pub struct CinemaSourceEntry {
     pub unavailable: bool,
     #[serde(default)]
     pub status_note: String,
+    #[serde(default)]
+    pub is_russian: bool,
+    #[serde(default)]
+    pub from_api: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -569,6 +573,8 @@ pub(crate) fn finalize_translations_and_subtitles(
             is_iframe: false,
             unavailable: false,
             status_note: String::new(),
+            is_russian: translations.first().map(|t| t.is_russian).unwrap_or(false),
+            from_api: true,
         });
     }
 
@@ -605,6 +611,8 @@ fn build_iframe_only_stream(
         is_iframe: true,
         unavailable: false,
         status_note: String::new(),
+        is_russian: source_label.starts_with("RU • ") || is_russian_balancer_name(&source_label),
+        from_api: false,
     }];
     for s in extra_sources {
         if !sources.iter().any(|x| x.url == s.url) {
@@ -795,11 +803,145 @@ pub(crate) fn expand_custom_iframe_template(
     expand_url_placeholders(template, req)
 }
 
+fn is_russian_balancer_name(name_or_host: &str) -> bool {
+    let low = name_or_host.to_ascii_lowercase();
+    const RU_KEYS: &[&str] = &[
+        "alloha", "collaps", "turbo", "kodik", "hdvb", "ashdi", "vibix", "videocdn", "lumex",
+        "voidboost", "bazon", "cdnvideohub", "kinobox", "sspoisk", "allvideo", "svetacdn",
+        "mirage", "veove", "hdrezka", "rezka", "lostfilm", "kubik", "rhs", "flim", "uploads",
+    ];
+    RU_KEYS.iter().any(|k| low.contains(k))
+        || name_or_host
+            .chars()
+            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn origin_and_referer_for(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let origin = format!("{scheme}://{host}");
+    let referer = format!("{origin}/");
+    Some((origin, referer))
+}
+
+fn append_tv_season_episode(url: &str, req: &CinemaResolveRequest) -> String {
+    if req.media_type != CinemaMediaType::Tv {
+        return url.to_string();
+    }
+    let (Some(s), Some(e)) = (req.season, req.episode) else {
+        return url.to_string();
+    };
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("season=") || lower.contains("episode=") {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}season={s}&episode={e}")
+}
+
+fn clean_meta_field(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "не указано" | "неизвестно" | "unknown" | "none" | "null" | "-" | "n/a"
+    ) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn build_api_request_urls(
+    provider_url: &str,
+    req: &CinemaResolveRequest,
+) -> Option<(String, Option<String>)> {
+    let (_, _, base) = strip_entry_prefixes(provider_url);
+    if !has_url_placeholders(base) {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let mut built = format!(
+            "{base}{sep}tmdb_id={}&type={}&title={}&original_title={}&year={}&lang=ru",
+            req.tmdb_id,
+            req.media_type.as_str(),
+            urlencoding::encode(&req.title),
+            urlencoding::encode(&req.original_title),
+            urlencoding::encode(&req.year),
+        );
+        if let Some(ref kp) = req.kp_id {
+            if !kp.trim().is_empty() {
+                built.push_str(&format!("&kp_id={}", urlencoding::encode(kp.trim())));
+            }
+        }
+        if let Some(ref imdb) = req.imdb_id {
+            if !imdb.trim().is_empty() {
+                built.push_str(&format!("&imdb_id={}", urlencoding::encode(imdb.trim())));
+            }
+        }
+        if req.media_type == CinemaMediaType::Tv {
+            if let Some(s) = req.season {
+                built.push_str(&format!("&season={s}"));
+            }
+            if let Some(e) = req.episode {
+                built.push_str(&format!("&episode={e}"));
+            }
+        }
+        return Some((built, None));
+    }
+
+    let has_imdb_ph = base.contains("{imdb_id}");
+    let has_title_ph = base.contains("{title}");
+    let imdb_val = req.imdb_id.as_deref().map(str::trim).unwrap_or("");
+    let title_val = req.title.trim();
+
+    // Для Kinobox/sspoisk-подобных API с `imdb={imdb_id}&title={title}` отправляем один основной ключ:
+    // если imdb_id непустой -> сначала только `imdb=...` (без лишнего `title=` и пустых `kinopoisk=`),
+    // а при пустом ответе делаем фолбэк-запрос по `title=...`.
+    if has_imdb_ph && has_title_ph {
+        if !imdb_val.is_empty() {
+            let mut primary_req = req.clone();
+            primary_req.title = String::new();
+            let primary = expand_url_placeholders(provider_url, &primary_req)?;
+            let fallback = if !title_val.is_empty() {
+                let mut fb_req = req.clone();
+                fb_req.imdb_id = None;
+                fb_req.kp_id = None;
+                expand_url_placeholders(provider_url, &fb_req)
+            } else {
+                None
+            };
+            return Some((primary, fallback));
+        } else {
+            let primary = expand_url_placeholders(provider_url, req)?;
+            let fallback = if !req.original_title.trim().is_empty()
+                && !req.original_title.trim().eq_ignore_ascii_case(title_val)
+            {
+                let mut fb_req = req.clone();
+                fb_req.title = req.original_title.trim().to_string();
+                expand_url_placeholders(provider_url, &fb_req)
+            } else {
+                None
+            };
+            return Some((primary, fallback));
+        }
+    }
+
+    let primary = expand_url_placeholders(provider_url, req)?;
+    Some((primary, None))
+}
+
 /// Парсит массив iframe-плееров вида `[{ "iframeUrl": "...", "type": "..." }]`
-/// (или обёрнутый в `{ "data": [...] }` / `{ "players": [...] }`) в список источников плеера.
-pub(crate) fn parse_iframe_players_array(
+/// или объект `{"success": true, "data": [...]}` (реальный формат `sspoisk.ru/kinobox/index.php`)
+/// в список источников плеера с подписями `RU • TYPE (quality • translation)` и параметрами серии.
+pub(crate) fn parse_iframe_players_array_detailed(
     val: &serde_json::Value,
     fallback_host: &str,
+    req: Option<&CinemaResolveRequest>,
+    decorate_lang_badge: bool,
 ) -> Vec<CinemaSourceEntry> {
     let arr_opt = val
         .as_array()
@@ -820,7 +962,7 @@ pub(crate) fn parse_iframe_players_array(
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        let norm_url = if raw_url.starts_with("//") {
+        let mut norm_url = if raw_url.starts_with("//") {
             format!("https:{raw_url}")
         } else {
             raw_url.to_string()
@@ -828,19 +970,60 @@ pub(crate) fn parse_iframe_players_array(
         if !(norm_url.starts_with("http://") || norm_url.starts_with("https://")) {
             continue;
         }
+        if let Some(r) = req {
+            norm_url = append_tv_season_episode(&norm_url, r);
+        }
         if !seen.insert(norm_url.clone()) {
             continue;
         }
-        let label = item
+
+        let base_type = item
             .get("type")
             .or_else(|| item.get("name"))
             .or_else(|| item.get("source"))
-            .or_else(|| item.get("translation"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("{fallback_host} #{}", idx + 1));
+
+        let quality = clean_meta_field(item.get("quality").and_then(|v| v.as_str()));
+        let translation = clean_meta_field(item.get("translation").and_then(|v| v.as_str()));
+
+        let is_ru = is_russian_balancer_name(&base_type)
+            || is_russian_balancer_name(fallback_host)
+            || translation
+                .as_deref()
+                .map(is_russian_balancer_name)
+                .unwrap_or(false)
+            || decorate_lang_badge;
+
+        let details = match (&quality, &translation) {
+            (Some(q), Some(t)) => {
+                if t.to_lowercase().contains(&q.to_lowercase()) {
+                    Some(t.clone())
+                } else {
+                    Some(format!("{q} • {t}"))
+                }
+            }
+            (Some(q), None) => Some(q.clone()),
+            (None, Some(t)) => Some(t.clone()),
+            (None, None) => None,
+        };
+
+        let label = if decorate_lang_badge {
+            let prefix = if is_ru { "RU • " } else { "EN • " };
+            match details {
+                Some(d) => format!("{prefix}{base_type} ({d})"),
+                None => format!("{prefix}{base_type}"),
+            }
+        } else {
+            match details {
+                Some(d) => format!("{base_type} ({d})"),
+                None => base_type,
+            }
+        };
+
         out.push(CinemaSourceEntry {
             label,
             url: norm_url,
@@ -848,9 +1031,20 @@ pub(crate) fn parse_iframe_players_array(
             is_iframe: true,
             unavailable: false,
             status_note: String::new(),
+            is_russian: is_ru,
+            from_api: decorate_lang_badge,
         });
     }
     out
+}
+
+/// Обратно совместимая обёртка парсера массива iframe-плееров для unit-тестов.
+#[cfg(test)]
+pub(crate) fn parse_iframe_players_array(
+    val: &serde_json::Value,
+    fallback_host: &str,
+) -> Vec<CinemaSourceEntry> {
+    parse_iframe_players_array_detailed(val, fallback_host, None, false)
 }
 
 /// Проксирует прямую ссылку пользователя (`.m3u8` HLS или `.mp4`) через локальный `127.0.0.1/stream`
@@ -912,6 +1106,35 @@ pub async fn proxy_direct_cinema_url(
     .ok_or_else(|| "Не удалось подготовить прямой поток".to_string())
 }
 
+async fn fetch_provider_json(url: &str, base_for_log: &str) -> Option<serde_json::Value> {
+    let mut req_builder = crate::http_client::fast_search_client()
+        .get(url)
+        .header(USER_AGENT, WEB_UA)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some((origin, referer)) = origin_and_referer_for(url) {
+        req_builder = req_builder
+            .header(reqwest::header::ORIGIN, origin)
+            .header(REFERER, referer);
+    }
+    let resp = match tokio::time::timeout(PROVIDER_TIMEOUT, req_builder.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!("[Cinema] provider=CustomJSON url={base_for_log} status=net_err({e})");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("[Cinema] provider=CustomJSON url={base_for_log} status=timeout_12s");
+            return None;
+        }
+    };
+    let sc = resp.status().as_u16();
+    if sc >= 400 {
+        eprintln!("[Cinema] provider=CustomJSON url={base_for_log} status=HTTP_{sc}");
+        return None;
+    }
+    resp.json::<serde_json::Value>().await.ok()
+}
+
 async fn resolve_via_custom_provider(
     req: &CinemaResolveRequest,
     provider_url: &str,
@@ -931,80 +1154,66 @@ async fn resolve_via_custom_provider(
 
     if !is_json_api {
         let iframe_url = expand_url_placeholders(provider_url, req)?;
-        eprintln!("[Cinema] provider=CustomIframe({host_lbl}) url={iframe_url} status=ok");
-        return Some(build_iframe_only_stream(
-            iframe_url,
-            host_lbl,
-            Vec::new(),
-        ));
+        let is_ru = is_russian_balancer_name(&host_lbl) || is_russian_balancer_name(&iframe_url);
+        let tagged_lbl = if is_ru {
+            format!("RU • {host_lbl}")
+        } else {
+            format!("EN • {host_lbl}")
+        };
+        eprintln!("[Cinema] provider=CustomIframe({tagged_lbl}) url={iframe_url} status=ok");
+        let mut stream = build_iframe_only_stream(iframe_url, tagged_lbl, Vec::new());
+        if let Some(first) = stream.sources.first_mut() {
+            first.is_russian = is_ru;
+            first.from_api = false;
+        }
+        return Some(stream);
     }
 
-    let url = if has_url_placeholders(base) {
-        expand_url_placeholders(provider_url, req)?
-    } else {
-        let sep = if base.contains('?') { '&' } else { '?' };
-        let mut built = format!(
-            "{base}{sep}tmdb_id={}&type={}&title={}&original_title={}&year={}&lang=ru",
-            req.tmdb_id,
-            req.media_type.as_str(),
-            urlencoding::encode(&req.title),
-            urlencoding::encode(&req.original_title),
-            urlencoding::encode(&req.year),
-        );
-        if let Some(ref kp) = req.kp_id {
-            built.push_str(&format!("&kp_id={}", urlencoding::encode(kp)));
-        }
-        if let Some(ref imdb) = req.imdb_id {
-            built.push_str(&format!("&imdb_id={}", urlencoding::encode(imdb)));
-        }
-        if req.media_type == CinemaMediaType::Tv {
-            if let Some(s) = req.season {
-                built.push_str(&format!("&season={s}"));
-            }
-            if let Some(e) = req.episode {
-                built.push_str(&format!("&episode={e}"));
-            }
-        }
-        built
-    };
+    let (primary_url, fallback_title_url) = build_api_request_urls(provider_url, req)?;
+    let mut active_url = primary_url.clone();
+    let mut raw_json = fetch_provider_json(&primary_url, base).await;
 
-    let resp = match tokio::time::timeout(
-        PROVIDER_TIMEOUT,
-        crate::http_client::fast_search_client()
-            .get(&url)
-            .header(USER_AGENT, WEB_UA)
-            .send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            eprintln!("[Cinema] provider=CustomJSON url={base} status=net_err({e})");
-            return None;
+    // 1. Поддержка JSON-объекта `{"success": true, "data": [...]}` (sspoisk/kinobox) и прямого массива `[...]`
+    let mut array_players = raw_json
+        .as_ref()
+        .map(|j| parse_iframe_players_array_detailed(j, &host_lbl, Some(req), true))
+        .unwrap_or_default();
+
+    // Если по imdb пришёл пустой `data` или ошибка, пробуем автоматический фолбэк по `title={title}`
+    if array_players.is_empty() {
+        if let Some(fb_url) = fallback_title_url {
+            if fb_url != primary_url {
+                if let Some(fb_json) = fetch_provider_json(&fb_url, base).await {
+                    let fb_players =
+                        parse_iframe_players_array_detailed(&fb_json, &host_lbl, Some(req), true);
+                    if !fb_players.is_empty() {
+                        array_players = fb_players;
+                        active_url = fb_url;
+                        raw_json = Some(fb_json);
+                    } else if raw_json.is_none() {
+                        raw_json = Some(fb_json);
+                    }
+                }
+            }
         }
-        Err(_) => {
-            eprintln!("[Cinema] provider=CustomJSON url={base} status=timeout_12s");
-            return None;
-        }
-    };
-    let sc = resp.status().as_u16();
-    if sc >= 400 {
-        eprintln!("[Cinema] provider=CustomJSON url={base} status=HTTP_{sc}");
-        return None;
     }
-    let raw_json: serde_json::Value = resp.json().await.ok()?;
 
-    // 1. Поддержка JSON-массива плееров `[{ "iframeUrl": "...", "type": "..." }]` (или `data`/`players`)
-    let array_players = parse_iframe_players_array(&raw_json, &host_lbl);
     if !array_players.is_empty() {
         let first = array_players[0].clone();
         let rest = array_players.into_iter().skip(1).collect();
         eprintln!(
-            "[Cinema] provider=CustomJSONArray({host_lbl}) url={url} status=ok first={}",
+            "[Cinema] provider=CustomJSONArray({host_lbl}) url={active_url} status=ok first={}",
             first.label
         );
-        return Some(build_iframe_only_stream(first.url, first.label, rest));
+        let mut stream = build_iframe_only_stream(first.url.clone(), first.label.clone(), rest);
+        if let Some(s0) = stream.sources.first_mut() {
+            s0.is_russian = first.is_russian;
+            s0.from_api = first.from_api;
+        }
+        return Some(stream);
     }
+
+    let raw_json = raw_json?;
 
     let parsed: ProviderJsonResponse = serde_json::from_value(raw_json).ok()?;
     let ua = parsed
@@ -1295,16 +1504,20 @@ async fn resolve_via_custom_provider(
             is_iframe: false,
             unavailable: false,
             status_note: String::new(),
+            is_russian: translations.first().map(|t| t.is_russian).unwrap_or(true),
+            from_api: true,
         });
     }
     if let Some(iframe_u) = iframe_fallback {
         extra_sources.push(CinemaSourceEntry {
-            label: format!("{source_label} • Iframe"),
+            label: format!("RU • {source_label} • Iframe"),
             url: iframe_u,
             is_hls: false,
             is_iframe: true,
             unavailable: false,
             status_note: String::new(),
+            is_russian: true,
+            from_api: true,
         });
     }
 
@@ -1524,8 +1737,7 @@ async fn probe_single_url(url: &str) -> Result<(), String> {
 }
 
 /// Параллельно проверяет все источники (таймаут 3.5с каждый):
-/// рабочие ставятся в начало списка в исходном порядке, мёртвые помечаются `unavailable = true`
-/// и убираются в конец списка.
+/// приоритет: 1) рабочие RU (`api:` сначала), 2) рабочие EN, 3) недоступные RU, 4) недоступные EN.
 pub async fn probe_and_rank_sources(sources: Vec<CinemaSourceEntry>) -> Vec<CinemaSourceEntry> {
     if sources.is_empty() {
         return sources;
@@ -1533,14 +1745,26 @@ pub async fn probe_and_rank_sources(sources: Vec<CinemaSourceEntry>) -> Vec<Cine
     let futs = sources.iter().map(|s| probe_single_url(&s.url));
     let results = join_all(futs).await;
 
-    let mut alive: Vec<CinemaSourceEntry> = Vec::with_capacity(sources.len());
-    let mut dead: Vec<CinemaSourceEntry> = Vec::new();
+    let mut alive_ru_api: Vec<CinemaSourceEntry> = Vec::new();
+    let mut alive_ru_other: Vec<CinemaSourceEntry> = Vec::new();
+    let mut alive_en: Vec<CinemaSourceEntry> = Vec::new();
+    let mut dead_ru: Vec<CinemaSourceEntry> = Vec::new();
+    let mut dead_en: Vec<CinemaSourceEntry> = Vec::new();
+
     for (mut src, res) in sources.into_iter().zip(results.into_iter()) {
         match res {
             Ok(()) => {
                 src.unavailable = false;
                 src.status_note.clear();
-                alive.push(src);
+                if src.is_russian {
+                    if src.from_api {
+                        alive_ru_api.push(src);
+                    } else {
+                        alive_ru_other.push(src);
+                    }
+                } else {
+                    alive_en.push(src);
+                }
             }
             Err(reason) => {
                 eprintln!(
@@ -1549,12 +1773,24 @@ pub async fn probe_and_rank_sources(sources: Vec<CinemaSourceEntry>) -> Vec<Cine
                 );
                 src.unavailable = true;
                 src.status_note = reason;
-                dead.push(src);
+                if src.is_russian {
+                    dead_ru.push(src);
+                } else {
+                    dead_en.push(src);
+                }
             }
         }
     }
-    alive.extend(dead);
-    alive
+
+    let mut out = Vec::with_capacity(
+        alive_ru_api.len() + alive_ru_other.len() + alive_en.len() + dead_ru.len() + dead_en.len(),
+    );
+    out.extend(alive_ru_api);
+    out.extend(alive_ru_other);
+    out.extend(alive_en);
+    out.extend(dead_ru);
+    out.extend(dead_en);
+    out
 }
 
 fn test_movie_request() -> CinemaResolveRequest {
@@ -1675,13 +1911,13 @@ pub async fn prune_dead_providers(
     })
 }
 
-/// Главная точка входа модульного резолвера (параллельный опрос всех подключённых провайдеров,
-/// таймаут `12s`, параллельная проверка доступности источников 3.5с, авто-выбор первого рабочего
-/// источника и скрытие/перенос мёртвых вниз, БЕЗ YouTube и авто-трейлеров).
-pub async fn resolve_cinema_stream(
+/// Главная точка входа модульного резолвера (с поддержкой флага `ru_only` — скрытия
+/// англоязычных `movie:`/`tv:` фолбэков).
+pub async fn resolve_cinema_stream_ex(
     req: CinemaResolveRequest,
     custom_provider_urls: &str,
     providers_url: &str,
+    ru_only: bool,
 ) -> Result<ResolvedCinemaStream, String> {
     let mut urls = effective_provider_urls(custom_provider_urls);
     if urls.is_empty() && providers_list_url(providers_url).is_some() {
@@ -1706,12 +1942,16 @@ pub async fn resolve_cinema_stream(
         return Err("Полное видео не найдено на балансерах. Попробуй сменить источник или проверить URL провайдеров в «Провайдер / Настройки».".to_string());
     }
 
-    // Приоритет отдаём прямому `.m3u8`/`.mp4` потоку; если ни один провайдер не отдал прямой поток —
-    // собираем все встроенные iframe-источники и проверяем их доступность параллельно (3.5с),
-    // чтобы автоматически открыть первый реально ответивший рабочий источник.
+    // Приоритет отдаём прямому `.m3u8`/`.mp4` потоку; среди iframe-источников RU (`api:`) всегда
+    // идут в начале списка перед зарубежными резервами (`movie:`/`tv:`).
     let best_idx = results
         .iter()
         .position(|r| !r.primary_is_iframe)
+        .or_else(|| {
+            results
+                .iter()
+                .position(|r| r.sources.iter().any(|s| s.is_russian))
+        })
         .unwrap_or(0);
     let mut primary = results[best_idx].clone();
     for (idx, other) in results.into_iter().enumerate() {
@@ -1725,6 +1965,13 @@ pub async fn resolve_cinema_stream(
         }
     }
 
+    if ru_only {
+        primary.sources.retain(|s| s.is_russian);
+        if primary.sources.is_empty() {
+            return Err("Источники с русской озвучкой не найдены. Отключи «Только русская озвучка» в настройках «Кино», чтобы показать зарубежные источники.".to_string());
+        }
+    }
+
     primary.sources = probe_and_rank_sources(primary.sources).await;
     if let Some(first) = primary.sources.first().cloned() {
         primary.primary_url = first.url;
@@ -1734,6 +1981,17 @@ pub async fn resolve_cinema_stream(
     }
 
     Ok(primary)
+}
+
+/// Главная точка входа модульного резолвера (параллельный опрос всех подключённых провайдеров,
+/// таймаут `12s`, параллельная проверка доступности источников 3.5с, приоритет RU озвучек).
+#[allow(dead_code)]
+pub async fn resolve_cinema_stream(
+    req: CinemaResolveRequest,
+    custom_provider_urls: &str,
+    providers_url: &str,
+) -> Result<ResolvedCinemaStream, String> {
+    resolve_cinema_stream_ex(req, custom_provider_urls, providers_url, false).await
 }
 
 #[cfg(test)]
@@ -2090,6 +2348,8 @@ mod tests {
                 is_iframe: true,
                 unavailable: false,
                 status_note: String::new(),
+                is_russian: false,
+                from_api: false,
             },
             CinemaSourceEntry {
                 label: "empty200".into(),
@@ -2098,6 +2358,8 @@ mod tests {
                 is_iframe: true,
                 unavailable: false,
                 status_note: String::new(),
+                is_russian: false,
+                from_api: false,
             },
             CinemaSourceEntry {
                 label: "alive200".into(),
@@ -2106,6 +2368,8 @@ mod tests {
                 is_iframe: true,
                 unavailable: false,
                 status_note: String::new(),
+                is_russian: false,
+                from_api: false,
             },
         ];
 
@@ -2115,6 +2379,94 @@ mod tests {
         assert!(!ranked[0].unavailable);
         assert!(ranked[1].unavailable);
         assert!(ranked[2].unavailable);
+    }
+
+    #[test]
+    fn parses_sspoisk_kinobox_format_with_ru_labels_and_tv_episode_params() {
+        let payload = serde_json::json!({
+            "success": true,
+            "data": [
+                {
+                    "type": "ALLOHA",
+                    "translation": "Дубляж",
+                    "quality": "BDRip",
+                    "iframeUrl": "https://alloha.example.org/embed/abc123"
+                },
+                {
+                    "type": "COLLAPS",
+                    "translation": "Не указано",
+                    "quality": "FHD 1080p",
+                    "iframeUrl": "https://collaps.example.org/watch?id=42"
+                },
+                {
+                    "type": "TURBO",
+                    "translation": "",
+                    "quality": null,
+                    "iframeUrl": "//turbo.example.org/frame/7"
+                },
+                {
+                    "type": "KODIK",
+                    "translation": "LostFilm",
+                    "quality": "720p",
+                    "iframeUrl": null
+                }
+            ]
+        });
+        let tv_req = CinemaResolveRequest {
+            tmdb_id: 66732,
+            imdb_id: Some("tt4574334".into()),
+            kp_id: None,
+            title: "Очень странные дела".into(),
+            original_title: "Stranger Things".into(),
+            year: "2016".into(),
+            media_type: CinemaMediaType::Tv,
+            season: Some(2),
+            episode: Some(5),
+        };
+        let entries = parse_iframe_players_array_detailed(&payload, "sspoisk.ru", Some(&tv_req), true);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label, "RU • ALLOHA (BDRip • Дубляж)");
+        assert_eq!(entries[0].url, "https://alloha.example.org/embed/abc123?season=2&episode=5");
+        assert!(entries[0].is_russian);
+        assert!(entries[0].from_api);
+        assert_eq!(entries[1].label, "RU • COLLAPS (FHD 1080p)");
+        assert_eq!(entries[1].url, "https://collaps.example.org/watch?id=42&season=2&episode=5");
+        assert_eq!(entries[2].label, "RU • TURBO");
+        assert_eq!(entries[2].url, "https://turbo.example.org/frame/7?season=2&episode=5");
+    }
+
+    #[test]
+    fn builds_sspoisk_primary_imdb_url_and_title_fallback_cleanly() {
+        let req = CinemaResolveRequest {
+            tmdb_id: 603,
+            imdb_id: Some("tt0133093".into()),
+            kp_id: None,
+            title: "Матрица".into(),
+            original_title: "The Matrix".into(),
+            year: "1999".into(),
+            media_type: CinemaMediaType::Movie,
+            season: None,
+            episode: None,
+        };
+        let (primary, fb) = build_api_request_urls(
+            "api:https://sspoisk.ru/kinobox/index.php?kinopoisk={kp_id}&imdb={imdb_id}&title={title}",
+            &req,
+        )
+        .unwrap();
+        assert_eq!(primary, "https://sspoisk.ru/kinobox/index.php?imdb=tt0133093");
+        assert_eq!(
+            fb.as_deref(),
+            Some("https://sspoisk.ru/kinobox/index.php?title=%D0%9C%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0")
+        );
+
+        let mut no_imdb = req;
+        no_imdb.imdb_id = None;
+        let (p2, _) = build_api_request_urls(
+            "api:https://sspoisk.ru/kinobox/index.php?kinopoisk={kp_id}&imdb={imdb_id}&title={title}",
+            &no_imdb,
+        )
+        .unwrap();
+        assert_eq!(p2, "https://sspoisk.ru/kinobox/index.php?title=%D0%9C%D0%B0%D1%82%D1%80%D0%B8%D1%86%D0%B0");
     }
     #[tokio::test]
     #[ignore = "live test: keyless Cinemeta catalog filters unreleased items and loads Stranger Things / Squid Game episodes"]

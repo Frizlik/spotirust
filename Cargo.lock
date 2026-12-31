@@ -4906,7 +4906,7 @@ dependencies = [
 
 [[package]]
 name = "spotirust"
-version = "1.24.2"
+version = "1.24.3"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -4935,7 +4935,9 @@ dependencies = [
  "tray-icon",
  "urlencoding",
  "webbrowser 1.2.8",
+ "webview2-com",
  "windows 0.58.0",
+ "wry",
 ]
 
 [[package]]

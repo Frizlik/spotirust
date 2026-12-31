@@ -1175,9 +1175,9 @@ body.dynamic-theme .home-grad,
 .cinema-topbar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .cinema-pip-btn { color: #fff; width: 32px; height: 32px; border-radius: 9999px; background: rgba(255,255,255,0.1); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .cinema-pip-btn:hover { background: rgba(255,255,255,0.2); }
-.cinema-source-chip { max-width: 170px; padding: 6px 10px; font-size: 12px; gap: 5px; }
+.cinema-source-chip { max-width: 260px; padding: 6px 12px; font-size: 12px; gap: 6px; display: inline-flex; align-items: center; }
 .cinema-source-chip.active { background: rgba(229,9,20,0.88); border-color: rgba(229,9,20,0.95); }
-.cinema-source-chip-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 132px; display: inline-block; }
+.cinema-source-chip-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; display: inline-block; }
 .cinema-next-ep-btn { padding: 6px 10px; font-size: 11.5px; gap: 4px; }
 .cinema-close-btn { color: #fff; width: 32px; height: 32px; flex-shrink: 0; }
 .cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; overflow: hidden; }
@@ -1193,8 +1193,12 @@ body.dynamic-theme .home-grad,
 .cinema-source-item:hover { background: rgba(255,255,255,0.11); }
 .cinema-source-item.active { background: rgba(229,9,20,0.24); border-color: rgba(229,9,20,0.85); }
 .cinema-source-item.unavailable { opacity: 0.48; background: rgba(255,255,255,0.025); border-color: rgba(255,255,255,0.05); }
-.cinema-source-item-main { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
-.cinema-source-item-name { font-size: 13px; font-weight: 700; color: #fff; }
+.cinema-source-item-main { display: flex; flex-direction: column; min-width: 0; gap: 3px; }
+.cinema-source-item-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cinema-lang-badge { font-size: 10px; font-weight: 900; letter-spacing: 0.3px; padding: 2px 6px; border-radius: 6px; flex-shrink: 0; line-height: 1.2; }
+.cinema-lang-badge.ru { background: rgba(29,185,84,0.22); color: #1ed760; border: 1px solid rgba(29,185,84,0.45); }
+.cinema-lang-badge.en { background: rgba(255,255,255,0.1); color: #c7c7d1; border: 1px solid rgba(255,255,255,0.18); }
+.cinema-source-item-name { font-size: 13px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cinema-source-item-host { font-size: 11px; color: var(--text-subdued); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cinema-source-badge-active { font-size: 10.5px; font-weight: 800; color: #fff; background: #e50914; padding: 3px 8px; border-radius: 9999px; flex-shrink: 0; }
 .cinema-source-badge-dead { font-size: 10.5px; font-weight: 700; color: #a8a8b3; background: rgba(255,255,255,0.08); padding: 3px 8px; border-radius: 9999px; flex-shrink: 0; }

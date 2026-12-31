@@ -282,6 +282,7 @@ pub struct AppState {
     pub cinema_provider_url: Signal<String>,
     pub cinema_providers_url: Signal<String>,
     pub cinema_region: Signal<String>,
+    pub cinema_ru_only: Signal<bool>,
     pub cinema_player_open: Signal<bool>,
 
     // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, перевод текста, локальные файлы
@@ -647,6 +648,7 @@ impl AppState {
         cfg.cinema_provider_url = self.cinema_provider_url.read().clone();
         cfg.cinema_providers_url = self.cinema_providers_url.read().clone();
         cfg.cinema_region = self.cinema_region.read().clone();
+        cfg.cinema_ru_only = *self.cinema_ru_only.read();
         auth::save_config(&cfg);
     }
 
@@ -1750,6 +1752,12 @@ impl AppState {
     pub fn set_cinema_providers_url(&self, url: String) {
         let mut sig = self.cinema_providers_url;
         sig.set(url.trim().to_string());
+        self.persist_config();
+    }
+
+    pub fn set_cinema_ru_only(&self, enabled: bool) {
+        let mut sig = self.cinema_ru_only;
+        sig.set(enabled);
         self.persist_config();
     }
 

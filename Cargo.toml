@@ -1,6 +1,6 @@
 [package]
 name = "spotirust"
-version = "1.24.2"
+version = "1.24.3"
 edition = "2021"
 
 [features]
@@ -36,7 +36,9 @@ aes-gcm = "0.10"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 discord-rich-presence = "0.2"
-windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
+windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_WinRT"] }
+wry = "0.45"
+webview2-com = "0.33"
 souvlaki = "0.8"
 tray-icon = "0.19"
 global-hotkey = "0.6"

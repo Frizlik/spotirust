@@ -626,6 +626,28 @@ pub fn SettingsView() -> Element {
                             }
                         }
                         div { class: "settings-row",
+                            div {
+                                div { class: "settings-label", "Только русская озвучка" }
+                                div { class: "settings-desc", "Скрывать англоязычные резервные балансеры (movie:/tv:), оставляя только RU-источники." }
+                            }
+                            button {
+                                class: if *state.cinema_ru_only.read() { "pill active" } else { "pill" },
+                                onclick: move |_| {
+                                    let next = !*state.cinema_ru_only.read();
+                                    state.set_cinema_ru_only(next);
+                                    state.show_toast(
+                                        if next {
+                                            "«Кино»: только русская озвучка (RU)"
+                                        } else {
+                                            "«Кино»: все озвучки (приоритет RU)"
+                                        },
+                                        false,
+                                    );
+                                },
+                                if *state.cinema_ru_only.read() { "Вкл" } else { "Выкл" }
+                            }
+                        }
+                        div { class: "settings-row",
                             div { style: "display:flex;gap:8px;align-items:center;",
                                 span { class: "settings-label", "Регион каталога:" }
                                 button {

@@ -153,6 +153,8 @@ pub struct AppConfig {
     pub cinema_providers_url: String,
     #[serde(default = "default_cinema_region")]
     pub cinema_region: String,
+    #[serde(default)]
+    pub cinema_ru_only: bool,
 }
 
 impl Default for AppConfig {
@@ -200,6 +202,7 @@ impl Default for AppConfig {
             cinema_provider_url: String::new(),
             cinema_providers_url: String::new(),
             cinema_region: default_cinema_region(),
+            cinema_ru_only: false,
         }
     }
 }

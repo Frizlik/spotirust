@@ -226,6 +226,7 @@ pub fn CinemaView() -> Element {
 
         let prov = state.cinema_provider_url.read().clone();
         let prov_list = state.cinema_providers_url.read().clone();
+        let ru_only = *state.cinema_ru_only.read();
         let saved_pos = resume_override.unwrap_or_else(|| {
             cinema::get_watch_progress_for(detail.item.media_type, detail.item.id)
                 .filter(|p| p.season == season && p.episode == episode)
@@ -255,7 +256,7 @@ pub fn CinemaView() -> Element {
 
         let item_for_pb = detail.item.clone();
         spawn(async move {
-            match resolver::resolve_cinema_stream(req, &prov, &prov_list).await {
+            match resolver::resolve_cinema_stream_ex(req, &prov, &prov_list, ru_only).await {
                 Ok(stream) => {
                     let initial_is_iframe = stream.primary_is_iframe
                         || stream.sources.first().map(|s| s.is_iframe).unwrap_or(false);
@@ -786,6 +787,18 @@ pub fn CinemaView() -> Element {
                                                             (false, true) => "cinema-source-item unavailable",
                                                             (false, false) => "cinema-source-item",
                                                         };
+                                                        let clean_lbl = s
+                                                            .label
+                                                            .strip_prefix("RU • ")
+                                                            .or_else(|| s.label.strip_prefix("EN • "))
+                                                            .unwrap_or(&s.label)
+                                                            .to_string();
+                                                        let lang_cls = if s.is_russian {
+                                                            "cinema-lang-badge ru"
+                                                        } else {
+                                                            "cinema-lang-badge en"
+                                                        };
+                                                        let lang_txt = if s.is_russian { "RU" } else { "EN" };
                                                         rsx! {
                                                             button {
                                                                 key: "csheet-{si}",
@@ -796,8 +809,11 @@ pub fn CinemaView() -> Element {
                                                                     source_sheet_open.set(false);
                                                                 },
                                                                 div { class: "cinema-source-item-main",
-                                                                    span { class: "cinema-source-item-name", "Источник {si + 1}" }
-                                                                    span { class: "cinema-source-item-host", "{s.label}" }
+                                                                    div { class: "cinema-source-item-top",
+                                                                        span { class: "{lang_cls}", "{lang_txt}" }
+                                                                        span { class: "cinema-source-item-name", "{clean_lbl}" }
+                                                                    }
+                                                                    span { class: "cinema-source-item-host", "Источник {si + 1}" }
                                                                 }
                                                                 if is_dead {
                                                                     span { class: "cinema-source-badge-dead", "{dead_note}" }
@@ -1169,6 +1185,20 @@ pub fn CinemaView() -> Element {
                                                         placeholder: "URL списка провайдеров (опционально — текстовый файл, по URL на строку)",
                                                         value: "{modal_providers_list_url}",
                                                         oninput: move |e| modal_providers_list_url.set(e.value()),
+                                                    }
+                                                    div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 2px;",
+                                                        div {
+                                                            div { style: "font-size:13px;font-weight:700;color:#fff;", "Только русская озвучка" }
+                                                            div { style: "font-size:11.5px;color:var(--text-subdued);", "Скрывает зарубежные (EN) фолбэк-балансеры" }
+                                                        }
+                                                        button {
+                                                            class: if *state.cinema_ru_only.read() { "pill active" } else { "pill" },
+                                                            onclick: move |_| {
+                                                                let next = !*state.cinema_ru_only.read();
+                                                                state.set_cinema_ru_only(next);
+                                                            },
+                                                            if *state.cinema_ru_only.read() { "Вкл" } else { "Выкл" }
+                                                        }
                                                     }
                                                     div { style: "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;",
                                                         button {

@@ -22,6 +22,7 @@ mod stats;
 mod ui;
 mod updater;
 mod webapi;
+mod webview_guard;
 mod yandex;
 
 use artist::{ArtistProfile, ArtistSummary, PublicSearchCatalog};
@@ -172,6 +173,7 @@ fn App() -> Element {
     let cfg_cinema_provider = initial_cfg.cinema_provider_url.clone();
     let cfg_cinema_providers_url = initial_cfg.cinema_providers_url.clone();
     let cfg_cinema_region = initial_cfg.cinema_region.clone();
+    let cfg_cinema_ru_only = initial_cfg.cinema_ru_only;
     let cfg_tray = initial_cfg.minimize_to_tray;
     let cfg_hk_on = initial_cfg.global_hotkeys_enabled;
     let cfg_hk_pp = initial_cfg.hotkey_play_pause.clone();
@@ -256,6 +258,7 @@ fn App() -> Element {
         cinema_provider_url: use_signal(move || cfg_cinema_provider.clone()),
         cinema_providers_url: use_signal(move || cfg_cinema_providers_url.clone()),
         cinema_region: use_signal(move || cfg_cinema_region.clone()),
+        cinema_ru_only: use_signal(move || cfg_cinema_ru_only),
         cinema_player_open: use_signal(|| false),
 
         minimize_to_tray: use_signal(move || cfg_tray),
@@ -5238,6 +5241,7 @@ if (!window.__spEscFsBound) {
         // Фоновое обновление удалённого списка провайдеров «Кино» при старте приложения
         {
             let providers_url = state.cinema_providers_url.read().clone();
+            webview_guard::install_windows_webview2_guard();
             spawn(async move {
                 let _ = cinema::resolver::refresh_remote_providers(&providers_url).await;
             });

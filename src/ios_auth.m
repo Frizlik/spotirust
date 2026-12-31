@@ -2606,6 +2606,164 @@ void spotirust_ios_cinema_stop_native_pip(void) {
 
 @interface WKWebView (SpotiRustAudio)
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate> _Nullable)delegate;
+- (void)setSpotiRustUIDelegate:(id<WKUIDelegate> _Nullable)delegate;
+@end
+
+// MARK: - iOS WKWebView Ad / Popunder / Redirect Guards (main app WebView only; Auth sheet untouched)
+
+static BOOL spotirust_ios_is_allowed_main_url(NSURL * _Nullable url) {
+    if (!url) return YES;
+    NSString *lower = url.absoluteString.lowercaseString ?: @"";
+    if (lower.length == 0) return YES;
+    return [lower hasPrefix:@"dioxus://"]
+        || [lower hasPrefix:@"http://dioxus."]
+        || [lower hasPrefix:@"https://dioxus."]
+        || [lower hasPrefix:@"wry://"]
+        || [lower hasPrefix:@"http://127.0.0.1"]
+        || [lower hasPrefix:@"http://localhost"]
+        || [lower hasPrefix:@"about:"]
+        || [lower hasPrefix:@"blob:"]
+        || [lower hasPrefix:@"data:"];
+}
+
+static BOOL spotirust_ios_is_blocked_ad_url(NSURL * _Nullable url) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (scheme.length > 0
+        && ![scheme isEqualToString:@"http"]
+        && ![scheme isEqualToString:@"https"]
+        && ![scheme isEqualToString:@"about"]
+        && ![scheme isEqualToString:@"blob"]
+        && ![scheme isEqualToString:@"data"]
+        && ![scheme isEqualToString:@"dioxus"]) {
+        return YES;
+    }
+    NSString *lower = url.absoluteString.lowercaseString ?: @"";
+    static NSArray<NSString *> *sBlockedFragments = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sBlockedFragments = @[
+            @"aliexpress.", @"alitems.", @"s.click.", @"doubleclick.",
+            @"googlesyndication.", @"googleadservices.", @"popads.", @"popcash.",
+            @"exoclick.", @"juicyads.", @"onclickalgo.", @"onclickperformance.",
+            @"highperformanceformat.", @"adsterra.", @"propellerads.", @"hilltopads.",
+            @"clickadu.", @"adskeeper.", @"mgid.", @"trafficjunky.", @"traffichunt.",
+            @"bongacams.", @"chaturbate.", @"stripchat.", @"bet365", @"1xbet",
+            @"mostbet", @"melbet", @"fonbet", @"parimatch", @"winline", @"olimpbet",
+            @"pin-up", @"vavada", @"stake.com", @"bc.game", @"t.me/", @"vk.com/away"
+        ];
+    });
+    for (NSString *frag in sBlockedFragments) {
+        if ([lower containsString:frag]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void *kSpotiRustNavProxyKey = &kSpotiRustNavProxyKey;
+static void *kSpotiRustUIProxyKey = &kSpotiRustUIProxyKey;
+
+@interface SpotiRustNavGuardProxy : NSObject <WKNavigationDelegate>
+@property (nonatomic, strong) id<WKNavigationDelegate> inner;
+- (instancetype)initWithInner:(id<WKNavigationDelegate> _Nullable)inner;
+@end
+
+@implementation SpotiRustNavGuardProxy
+
+- (instancetype)initWithInner:(id<WKNavigationDelegate> _Nullable)inner {
+    self = [super init];
+    if (self) {
+        _inner = inner;
+    }
+    return self;
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    return [self.inner respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if ([self.inner respondsToSelector:aSelector]) {
+        return self.inner;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    // 1. Любой popup / target="_blank" / window.open -> жёсткий Cancel (никакого Safari/AliExpress)
+    if (navigationAction.targetFrame == nil) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    NSURL *reqURL = navigationAction.request.URL;
+    // 2. Блокируем внешние схемы (aliexpress://, itms-apps://, tg://, intent://) и рекламные домены
+    if (spotirust_ios_is_blocked_ad_url(reqURL)) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    // 3. Главный фрейм может навигироваться только в пределах локального origin приложения
+    if (navigationAction.targetFrame.isMainFrame) {
+        if (!spotirust_ios_is_allowed_main_url(reqURL)) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            return;
+        }
+        if ([self.inner respondsToSelector:@selector(webView:decidePolicyForNavigationAction:decisionHandler:)]) {
+            [self.inner webView:webView decidePolicyForNavigationAction:navigationAction decisionHandler:decisionHandler];
+            return;
+        }
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    // 4. Субфреймы (балансеры видео) с валидной http(s) схемой и не из чёрного списка — разрешаем напрямую
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+@end
+
+@interface SpotiRustUIGuardProxy : NSObject <WKUIDelegate>
+@property (nonatomic, strong) id<WKUIDelegate> inner;
+- (instancetype)initWithInner:(id<WKUIDelegate> _Nullable)inner;
+@end
+
+@implementation SpotiRustUIGuardProxy
+
+- (instancetype)initWithInner:(id<WKUIDelegate> _Nullable)inner {
+    self = [super init];
+    if (self) {
+        _inner = inner;
+    }
+    return self;
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    return [self.inner respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if ([self.inner respondsToSelector:aSelector]) {
+        return self.inner;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+- (WKWebView * _Nullable)webView:(WKWebView *)webView
+  createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+             forNavigationAction:(WKNavigationAction *)navigationAction
+                  windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView;
+    (void)configuration;
+    (void)navigationAction;
+    (void)windowFeatures;
+    // Запрещаем создание всплывающих окон и попандеров из iframe-балансеров
+    return nil;
+}
+
 @end
 
 @implementation WKWebView (SpotiRustAudio)
@@ -2613,7 +2771,7 @@ void spotirust_ios_cinema_stop_native_pip(void) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 1. Swizzle ONLY WKWebView initWithFrame:configuration:.
+        // 1. Swizzle WKWebView initWithFrame:configuration: + setNavigationDelegate: + setUIDelegate:.
         //    NEVER reload WKWebView (breaks Dioxus 0.6 MutationState.templates) and NEVER
         //    mutate TaoUIView0 / call layoutIfNeeded during UIKit foreground transitions!
         Class wkClass = [WKWebView class];
@@ -2621,6 +2779,16 @@ void spotirust_ios_cinema_stop_native_pip(void) {
         Method swizMethod = class_getInstanceMethod(wkClass, @selector(initWithSpotiRustFrame:configuration:));
         if (origMethod && swizMethod) {
             method_exchangeImplementations(origMethod, swizMethod);
+        }
+        Method origNav = class_getInstanceMethod(wkClass, @selector(setNavigationDelegate:));
+        Method swizNav = class_getInstanceMethod(wkClass, @selector(setSpotiRustNavigationDelegate:));
+        if (origNav && swizNav) {
+            method_exchangeImplementations(origNav, swizNav);
+        }
+        Method origUI = class_getInstanceMethod(wkClass, @selector(setUIDelegate:));
+        Method swizUI = class_getInstanceMethod(wkClass, @selector(setSpotiRustUIDelegate:));
+        if (origUI && swizUI) {
+            method_exchangeImplementations(origUI, swizUI);
         }
 
         // 2. Activate AVAudioSessionCategoryPlayback once at launch and re-activate ONLY after
@@ -2777,6 +2945,26 @@ void spotirust_ios_cinema_stop_native_pip(void) {
     });
 }
 
+- (void)setSpotiRustNavigationDelegate:(id<WKNavigationDelegate> _Nullable)delegate {
+    if (self == gMainWebView && delegate != nil && ![delegate isKindOfClass:[SpotiRustNavGuardProxy class]]) {
+        SpotiRustNavGuardProxy *proxy = [[SpotiRustNavGuardProxy alloc] initWithInner:delegate];
+        objc_setAssociatedObject(self, kSpotiRustNavProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self setSpotiRustNavigationDelegate:proxy];
+        return;
+    }
+    [self setSpotiRustNavigationDelegate:delegate];
+}
+
+- (void)setSpotiRustUIDelegate:(id<WKUIDelegate> _Nullable)delegate {
+    if (self == gMainWebView && delegate != nil && ![delegate isKindOfClass:[SpotiRustUIGuardProxy class]]) {
+        SpotiRustUIGuardProxy *proxy = [[SpotiRustUIGuardProxy alloc] initWithInner:delegate];
+        objc_setAssociatedObject(self, kSpotiRustUIProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self setSpotiRustUIDelegate:proxy];
+        return;
+    }
+    [self setSpotiRustUIDelegate:delegate];
+}
+
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebViewConfiguration *cfg = configuration ? configuration : [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
@@ -2786,9 +2974,45 @@ void spotirust_ios_cinema_stop_native_pip(void) {
     if (cfg.websiteDataStore.isPersistent) {
         static SpotiRustBridgeHandler *sBridgeHandler = nil;
         static WKUserScript *sPipUserScript = nil;
+        static WKUserScript *sAdGuardUserScript = nil;
         static dispatch_once_t bridgeOnce;
         dispatch_once(&bridgeOnce, ^{
             sBridgeHandler = [[SpotiRustBridgeHandler alloc] init];
+            NSString *adGuardJs =
+                @"(function(){"
+                "if(window.__spAdGuardInstalled)return;"
+                "window.__spAdGuardInstalled=true;"
+                "try{Object.defineProperty(window,'open',{value:function(){return null;},writable:false,configurable:false});}catch(_){try{window.open=function(){return null;};}catch(__){}}"
+                "var BAD=['aliexpress.','alitems.','s.click.','doubleclick.','googlesyndication.','googleadservices.','popads.','popcash.','exoclick.','juicyads.','onclickalgo.','onclickperformance.','highperformanceformat.','adsterra.','propellerads.','hilltopads.','clickadu.','adskeeper.','mgid.','trafficjunky.','traffichunt.','bongacams.','chaturbate.','stripchat.','bet365','1xbet','mostbet','melbet','fonbet','parimatch','winline','olimpbet','pin-up','vavada','stake.com','bc.game','t.me/','vk.com/away'];"
+                "function isBad(u){if(!u)return false;var s=String(u).toLowerCase();if(/^(aliexpress|itms-apps|tg|intent|market|whatsapp|viber):/i.test(s))return true;for(var i=0;i<BAD.length;i++){if(s.indexOf(BAD[i])!==-1)return true;}return false;}"
+                "function isLocal(){try{var p=String(window.location.protocol||'').toLowerCase();var h=String(window.location.hostname||'').toLowerCase();return p==='dioxus:'||p==='wry:'||h==='127.0.0.1'||h==='localhost'||h==='dioxus.localhost'||h==='dioxus.index.html';}catch(_){return false;}}"
+                "try{var origClick=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){var h=String(this.href||'');var t=String(this.target||'').toLowerCase();if(t==='_blank'||t==='_top'||t==='_parent'||isBad(h)||(!this.isConnected&&!isLocal()))return;return origClick.apply(this,arguments);};}catch(_){}"
+                "document.addEventListener('click',function(e){"
+                "  var el=e.target;if(!el)return;"
+                "  var a=(el.closest&&el.closest('a[href]'))||null;"
+                "  if(a){"
+                "    var href=String(a.href||a.getAttribute('href')||'');"
+                "    var tgt=String(a.target||'').toLowerCase();"
+                "    if(tgt==='_blank'||tgt==='_top'||tgt==='_parent'||isBad(href)){e.preventDefault();e.stopImmediatePropagation();return;}"
+                "    if(!isLocal()&&/^https?:\\/\\//i.test(href)){try{var pu=new URL(href,window.location.href);if(pu.hostname&&pu.hostname!==window.location.hostname){e.preventDefault();e.stopImmediatePropagation();return;}}catch(_){}}"
+                "  }"
+                "  if(!isLocal()&&el.nodeType===1){"
+                "    var tag=String(el.tagName||'').toUpperCase();"
+                "    if(tag!=='VIDEO'&&tag!=='BUTTON'&&tag!=='INPUT'&&tag!=='SELECT'&&tag!=='LABEL'&&tag!=='SVG'&&tag!=='PATH'){"
+                "      try{"
+                "        var cs=window.getComputedStyle(el);"
+                "        var rect=el.getBoundingClientRect();"
+                "        var hasV=!!document.querySelector('video,iframe');"
+                "        var isTr=(parseFloat(cs.opacity||'1')<=0.05)||((cs.backgroundColor==='rgba(0, 0, 0, 0)'||cs.backgroundColor==='transparent')&&cs.backgroundImage==='none'&&!(el.innerText&&el.innerText.trim().length>0)&&!el.querySelector('button,svg,input,video,canvas'));"
+                "        if(hasV&&isTr&&rect.width>=window.innerWidth*0.6&&rect.height>=window.innerHeight*0.6&&(cs.position==='fixed'||cs.position==='absolute')){e.preventDefault();e.stopImmediatePropagation();try{el.style.pointerEvents='none';}catch(__){}}"
+                "      }catch(_){}"
+                "    }"
+                "  }"
+                "},true);"
+                "})();";
+            sAdGuardUserScript = [[WKUserScript alloc] initWithSource:adGuardJs
+                                                        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                     forMainFrameOnly:NO];
             NSString *pipJs =
                 @"(function(){"
                 "if(window.__spPipHelperInstalled)return;"
@@ -2871,6 +3095,7 @@ void spotirust_ios_cinema_stop_native_pip(void) {
         });
         [cfg.userContentController removeScriptMessageHandlerForName:@"spBridge"];
         [cfg.userContentController addScriptMessageHandler:sBridgeHandler name:@"spBridge"];
+        [cfg.userContentController addUserScript:sAdGuardUserScript];
         [cfg.userContentController addUserScript:sPipUserScript];
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
@@ -2881,6 +3106,12 @@ void spotirust_ios_cinema_stop_native_pip(void) {
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         if (cfg.websiteDataStore.isPersistent) {
             gMainWebView = self;
+            // Устанавливаем UI guard-прокси сразу на случай, если wry ещё не назначил UIDelegate
+            if (!self.UIDelegate) {
+                SpotiRustUIGuardProxy *uiProxy = [[SpotiRustUIGuardProxy alloc] initWithInner:nil];
+                objc_setAssociatedObject(self, kSpotiRustUIProxyKey, uiProxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [self setSpotiRustUIDelegate:uiProxy];
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 spotirust_apply_window_bg_once();
             });
