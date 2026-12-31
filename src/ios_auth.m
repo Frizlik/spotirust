@@ -4,16 +4,23 @@
 //   mode == 1 (Yandex):  OAuth `access_token` from redirect URL / location.hash
 
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <math.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
+
+static BOOL gCinemaActive = NO;
+void spotirust_ios_set_cinema_active(int active);
+void spotirust_ios_cinema_start_native_pip(const char *url_utf8, double position_sec);
+void spotirust_ios_cinema_stop_native_pip(void);
 
 // MARK: - App Group WidgetKit Bridge (`group.com.spotirust.shared`)
 
@@ -2386,6 +2393,14 @@ void spotirust_ios_configure_audio(void) {
     } else if ([type isEqualToString:@"haptic"]) {
         int style = [dict[@"style"] respondsToSelector:@selector(intValue)] ? [dict[@"style"] intValue] : 0;
         spotirust_ios_haptic(style);
+    } else if ([type isEqualToString:@"cinemaNativePip"]) {
+        NSString *u = [dict[@"url"] isKindOfClass:[NSString class]] ? dict[@"url"] : nil;
+        double pos = [dict[@"pos"] respondsToSelector:@selector(doubleValue)] ? [dict[@"pos"] doubleValue] : 0.0;
+        if (u.length > 0) {
+            spotirust_ios_cinema_start_native_pip(u.UTF8String, pos);
+        }
+    } else if ([type isEqualToString:@"cinemaNativePipStop"]) {
+        spotirust_ios_cinema_stop_native_pip();
     } else if ([type isEqualToString:@"log"]) {
         NSString *line = [dict[@"line"] isKindOfClass:[NSString class]] ? dict[@"line"] : nil;
         if (line.length > 0) {
@@ -2394,6 +2409,200 @@ void spotirust_ios_configure_audio(void) {
     }
 }
 @end
+
+// MARK: - Native Cinema Picture-in-Picture (AVPictureInPictureController for direct .m3u8/.mp4)
+
+static void *kSpotiRustPipPossibleCtx = &kSpotiRustPipPossibleCtx;
+
+@interface SpotiRustCinemaPipController : NSObject <AVPictureInPictureControllerDelegate>
+@property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@property (nonatomic, strong) UIView *hostView;
+@property (nonatomic, strong) AVPictureInPictureController *pipController;
+@property (nonatomic, assign) BOOL observingPossible;
+@property (nonatomic, assign) BOOL pendingStartPip;
++ (instancetype)shared;
+- (void)startWithURLString:(NSString *)urlStr position:(double)posSec;
+- (void)stop;
+@end
+
+@implementation SpotiRustCinemaPipController
+
++ (instancetype)shared {
+    static SpotiRustCinemaPipController *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[SpotiRustCinemaPipController alloc] init];
+    });
+    return inst;
+}
+
+- (UIView * _Nullable)activeRootView {
+    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow && w.rootViewController.view != nil) {
+                return w.rootViewController.view;
+            }
+        }
+    }
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (!w.isHidden && w.rootViewController.view != nil) {
+                return w.rootViewController.view;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)startWithURLString:(NSString *)urlStr position:(double)posSec {
+    if (!urlStr || urlStr.length == 0) return;
+    if (![AVPictureInPictureController isPictureInPictureSupported]) {
+        NSLog(@"[SpotiRust][PiP] AVPictureInPictureController not supported on this device");
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+
+    [self stop];
+    spotirust_activate_playback_session(YES);
+
+    UIView *rootView = [self activeRootView];
+    if (!rootView) return;
+
+    UIView *host = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
+    host.userInteractionEnabled = NO;
+    host.backgroundColor = [UIColor clearColor];
+    host.alpha = 0.01;
+    [rootView addSubview:host];
+    self.hostView = host;
+
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    AVPlayer *pl = [AVPlayer playerWithPlayerItem:item];
+    pl.allowsExternalPlayback = YES;
+    self.player = pl;
+
+    AVPlayerLayer *layer = [AVPlayerLayer playerLayerWithPlayer:pl];
+    layer.frame = host.bounds;
+    layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    [host.layer addSublayer:layer];
+    self.playerLayer = layer;
+
+    AVPictureInPictureController *pip = [[AVPictureInPictureController alloc] initWithPlayerLayer:layer];
+    pip.delegate = self;
+    if (@available(iOS 14.2, *)) {
+        pip.canStartPictureInPictureAutomaticallyFromInline = YES;
+    }
+    self.pipController = pip;
+    self.pendingStartPip = YES;
+    [pip addObserver:self
+          forKeyPath:@"pictureInPicturePossible"
+             options:NSKeyValueObservingOptionNew
+             context:kSpotiRustPipPossibleCtx];
+    self.observingPossible = YES;
+
+    if (posSec > 1.0 && isfinite(posSec)) {
+        CMTime target = CMTimeMakeWithSeconds(posSec, 600);
+        [pl seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
+    [pl play];
+
+    if (pip.isPictureInPicturePossible) {
+        self.pendingStartPip = NO;
+        [pip startPictureInPicture];
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context == kSpotiRustPipPossibleCtx) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.pendingStartPip && self.pipController.isPictureInPicturePossible) {
+                self.pendingStartPip = NO;
+                [self.pipController startPictureInPicture];
+            }
+        });
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)stop {
+    self.pendingStartPip = NO;
+    if (self.observingPossible && self.pipController) {
+        @try {
+            [self.pipController removeObserver:self
+                                    forKeyPath:@"pictureInPicturePossible"
+                                       context:kSpotiRustPipPossibleCtx];
+        } @catch (NSException * _Nullable ex) {
+            (void)ex;
+        }
+        self.observingPossible = NO;
+    }
+    if (self.pipController.isPictureInPictureActive) {
+        [self.pipController stopPictureInPicture];
+    }
+    self.pipController.delegate = nil;
+    self.pipController = nil;
+    [self.player pause];
+    self.player = nil;
+    [self.playerLayer removeFromSuperlayer];
+    self.playerLayer = nil;
+    [self.hostView removeFromSuperview];
+    self.hostView = nil;
+}
+
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    (void)pictureInPictureController;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self stop];
+    });
+}
+
+- (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController
+failedToStartPictureInPictureWithError:(NSError *)error {
+    (void)pictureInPictureController;
+    NSLog(@"[SpotiRust][PiP] failedToStart: %@", error.localizedDescription);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self stop];
+    });
+}
+
+@end
+
+void spotirust_ios_set_cinema_active(int active) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gCinemaActive = (active != 0);
+        if (gCinemaActive) {
+            // Держим AVAudioSession в AVAudioSessionCategoryPlayback активной — требуется iOS для PiP!
+            spotirust_activate_playback_session(NO);
+        } else {
+            [[SpotiRustCinemaPipController shared] stop];
+        }
+    });
+}
+
+void spotirust_ios_cinema_start_native_pip(const char *url_utf8, double position_sec) {
+    if (url_utf8 == NULL) return;
+    NSString *urlStr = [NSString stringWithUTF8String:url_utf8];
+    if (!urlStr || urlStr.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[SpotiRustCinemaPipController shared] startWithURLString:urlStr position:position_sec];
+    });
+}
+
+void spotirust_ios_cinema_stop_native_pip(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[SpotiRustCinemaPipController shared] stop];
+    });
+}
 
 @interface WKWebView (SpotiRustAudio)
 - (instancetype)initWithSpotiRustFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration;
@@ -2497,7 +2706,7 @@ void spotirust_ios_configure_audio(void) {
                                 SpotiRustAVEngine *engine = [SpotiRustAVEngine shared];
                                 BOOL alreadyActivelyPlaying = (engine.player.timeControlStatus == AVPlayerTimeControlStatusPlaying)
                                     || [[SpotiRustDualDeckEngine shared] isActivelyPlaying];
-                                if (!alreadyActivelyPlaying) {
+                                if (!alreadyActivelyPlaying && !gCinemaActive) {
                                     if (!gAudioSessionActivatedOnce) {
                                         spotirust_activate_playback_session(YES);
                                     }
@@ -2516,18 +2725,26 @@ void spotirust_ios_configure_audio(void) {
                         }];
             // Refresh MPNowPlayingInfoCenter on background transition so Dynamic Island shows artwork + wave
             // WITHOUT deactivating or re-configuring AVAudioSession (which would pause active WKWebView audio).
+            // During active Cinema playback, do NOT overwrite NowPlaying or pause video so iOS PiP transitions cleanly.
             void (^onBackgroundTransition)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
                 (void)note;
+                if (gCinemaActive) {
+                    return;
+                }
                 NSString *title = gNowPlayingInfo[MPMediaItemPropertyTitle];
                 if (title && title.length > 0) {
                     spotirust_ios_apply_now_playing_main();
                     spotirust_ios_enforce_remote_commands_main(NO);
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        spotirust_ios_apply_now_playing_main();
-                        spotirust_ios_enforce_remote_commands_main(NO);
+                        if (!gCinemaActive) {
+                            spotirust_ios_apply_now_playing_main();
+                            spotirust_ios_enforce_remote_commands_main(NO);
+                        }
                     });
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        spotirust_ios_apply_now_playing_main();
+                        if (!gCinemaActive) {
+                            spotirust_ios_apply_now_playing_main();
+                        }
                     });
                 }
             };
@@ -2565,17 +2782,96 @@ void spotirust_ios_configure_audio(void) {
     cfg.allowsInlineMediaPlayback = YES;
     cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     cfg.allowsAirPlayForMediaPlayback = YES;
-    if (@available(iOS 15.0, *)) {
-        cfg.allowsPictureInPictureMediaPlayback = YES;
-    }
+    cfg.allowsPictureInPictureMediaPlayback = YES;
     if (cfg.websiteDataStore.isPersistent) {
         static SpotiRustBridgeHandler *sBridgeHandler = nil;
+        static WKUserScript *sPipUserScript = nil;
         static dispatch_once_t bridgeOnce;
         dispatch_once(&bridgeOnce, ^{
             sBridgeHandler = [[SpotiRustBridgeHandler alloc] init];
+            NSString *pipJs =
+                @"(function(){"
+                "if(window.__spPipHelperInstalled)return;"
+                "window.__spPipHelperInstalled=true;"
+                "function unlockVideo(v){"
+                "  if(!v||v.tagName!=='VIDEO')return;"
+                "  try{v.removeAttribute('disablepictureinpicture');}catch(_){}"
+                "  try{v.disablePictureInPicture=false;}catch(_){}"
+                "  try{v.setAttribute('playsinline','');}catch(_){}"
+                "  try{v.setAttribute('webkit-playsinline','true');}catch(_){}"
+                "}"
+                "function scanAll(){"
+                "  try{var list=document.querySelectorAll('video');for(var i=0;i<list.length;i++)unlockVideo(list[i]);}catch(_){}"
+                "}"
+                "scanAll();"
+                "try{"
+                "  var mo=new MutationObserver(function(muts){"
+                "    for(var i=0;i<muts.length;i++){"
+                "      var m=muts[i];"
+                "      if(m.type==='attributes'&&m.target&&m.target.tagName==='VIDEO'){unlockVideo(m.target);}"
+                "      else if(m.addedNodes){"
+                "        for(var j=0;j<m.addedNodes.length;j++){"
+                "          var n=m.addedNodes[j];"
+                "          if(!n||n.nodeType!==1)continue;"
+                "          if(n.tagName==='VIDEO'){unlockVideo(n);}"
+                "          else if(n.querySelectorAll){var sub=n.querySelectorAll('video');for(var k=0;k<sub.length;k++)unlockVideo(sub[k]);}"
+                "        }"
+                "      }"
+                "    }"
+                "  });"
+                "  if(document.documentElement){mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['disablepictureinpicture']});}"
+                "}catch(_){}"
+                "function findBestVideo(){"
+                "  var list=document.querySelectorAll('video');"
+                "  var best=null;"
+                "  for(var i=0;i<list.length;i++){"
+                "    var v=list[i];unlockVideo(v);"
+                "    if(!v.paused&&!v.ended&&v.readyState>=2)return v;"
+                "    if(!best&&(v.currentSrc||v.src||v.readyState>=1))best=v;"
+                "  }"
+                "  return best||(list.length>0?list[0]:null);"
+                "}"
+                "function tryEnterPip(v){"
+                "  if(!v)return false;"
+                "  unlockVideo(v);"
+                "  try{"
+                "    if(typeof v.webkitSupportsPresentationMode==='function'&&v.webkitSupportsPresentationMode('picture-in-picture')&&typeof v.webkitSetPresentationMode==='function'){"
+                "      v.webkitSetPresentationMode(v.webkitPresentationMode==='picture-in-picture'?'inline':'picture-in-picture');"
+                "      return true;"
+                "    }"
+                "  }catch(_){}"
+                "  try{"
+                "    if(typeof v.webkitSetPresentationMode==='function'){"
+                "      v.webkitSetPresentationMode('picture-in-picture');"
+                "      return true;"
+                "    }"
+                "  }catch(_){}"
+                "  try{"
+                "    if(typeof v.webkitEnterFullscreen==='function'){"
+                "      v.webkitEnterFullscreen();"
+                "      return true;"
+                "    }"
+                "  }catch(_){}"
+                "  return false;"
+                "}"
+                "window.addEventListener('message',function(ev){"
+                "  if(!ev)return;"
+                "  var d=ev.data;"
+                "  if(d==='spotirust-enter-pip'||(d&&d.type==='spotirust-enter-pip')){"
+                "    var v=findBestVideo();"
+                "    if(!tryEnterPip(v)){"
+                "      try{var frames=document.querySelectorAll('iframe');for(var i=0;i<frames.length;i++){if(frames[i].contentWindow)frames[i].contentWindow.postMessage('spotirust-enter-pip','*');}}catch(_){}"
+                "    }"
+                "  }"
+                "},false);"
+                "})();";
+            sPipUserScript = [[WKUserScript alloc] initWithSource:pipJs
+                                                    injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                 forMainFrameOnly:NO];
         });
         [cfg.userContentController removeScriptMessageHandlerForName:@"spBridge"];
         [cfg.userContentController addScriptMessageHandler:sBridgeHandler name:@"spBridge"];
+        [cfg.userContentController addUserScript:sPipUserScript];
     }
     self = [self initWithSpotiRustFrame:frame configuration:cfg];
     if (self) {

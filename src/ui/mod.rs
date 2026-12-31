@@ -282,6 +282,7 @@ pub struct AppState {
     pub cinema_provider_url: Signal<String>,
     pub cinema_providers_url: Signal<String>,
     pub cinema_region: Signal<String>,
+    pub cinema_player_open: Signal<bool>,
 
     // 7 продвинутых фич: трей, глобальные хоткеи, визуализатор, перевод текста, локальные файлы
     pub minimize_to_tray: Signal<bool>,

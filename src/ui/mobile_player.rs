@@ -129,6 +129,10 @@ pub fn MobileChrome() -> Element {
     let mut scrub_time = use_signal(|| Option::<f64>::None);
 
     let cur_page = state.current_page();
+    let cinema_player_open = *state.cinema_player_open.read();
+    if cinema_player_open {
+        return rsx! {};
+    }
     let can_back = state.can_go_back()
         && !matches!(cur_page, Page::Home | Page::Search | Page::Library | Page::Cinema | Page::Lyrics);
     let cur_track = state.current_track.read().clone();

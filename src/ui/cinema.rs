@@ -108,6 +108,8 @@ pub fn CinemaView() -> Element {
     let mut failed_ep_stills = use_signal(HashSet::<String>::new);
 
     let mut active_playback = use_signal(|| Option::<ActiveCinemaPlayback>::None);
+    let mut source_sheet_open = use_signal(|| false);
+    let mut pruning_providers = use_signal(|| false);
     let mut resolving_stream = use_signal(|| false);
     let mut resolve_error = use_signal(String::new);
     let mut hls_levels_json = use_signal(String::new);
@@ -119,6 +121,24 @@ pub fn CinemaView() -> Element {
     let tmdb_key = state.tmdb_api_key.read().clone();
     let region = state.cinema_region.read().clone();
     let load_sig_key = format!("{}|{}", tmdb_key.trim(), region);
+
+    // Синхронизируем глобальный флаг открытого видеоплеера (скрытие таббара на iOS + AVAudioSession для PiP)
+    use_effect(move || {
+        let open = active_playback.read().is_some();
+        let mut sig = state.cinema_player_open;
+        if *sig.peek() != open {
+            sig.set(open);
+        }
+        crate::media_controls::set_cinema_active(open);
+        if !open && *source_sheet_open.peek() {
+            source_sheet_open.set(false);
+        }
+    });
+    use_drop(move || {
+        let mut sig = state.cinema_player_open;
+        sig.set(false);
+        crate::media_controls::set_cinema_active(false);
+    });
 
     // Обновляем удалённый список провайдеров при открытии вкладки «Кино»
     use_effect(move || {
@@ -487,10 +507,7 @@ pub fn CinemaView() -> Element {
                         None
                     };
                     let title_line = match (pb.season, pb.episode) {
-                        (Some(s), Some(e)) if !pb.episode_title.is_empty() => {
-                            format!("{} • S{}E{}: {}", pb.item.title, s, e, pb.episode_title)
-                        }
-                        (Some(s), Some(e)) => format!("{} • Сезон {} Серия {}", pb.item.title, s, e),
+                        (Some(s), Some(e)) => format!("{} • S{:02}E{:02}", pb.item.title, s, e),
                         _ => pb.item.title.clone(),
                     };
                     let det_for_next = detail_opt.clone();
@@ -518,6 +535,8 @@ pub fn CinemaView() -> Element {
                         .get(active_src_idx)
                         .map(|s| s.label.clone())
                         .unwrap_or_else(|| pb.stream.source_label.clone());
+                    let alive_sources_cnt = sources.iter().filter(|s| !s.unavailable).count();
+                    let sheet_is_open = *source_sheet_open.read();
                     let auto_lbl = if cur_hls_lvl == -1 && !cur_hls_info.is_empty() {
                         format!("Авто ({cur_hls_info})")
                     } else {
@@ -537,71 +556,62 @@ pub fn CinemaView() -> Element {
                             onclick: move |_| {
                                 let _ = document::eval("window.__spCinemaPlayer?.pokeHud()");
                             },
+                            // Единая верхняя шапка плеера (safe-area-inset-top, без дубля «Назад» и наложений поверх видео)
                             div { class: "cinema-player-topbar",
                                 button {
-                                    class: "imm-pill-btn",
+                                    class: "imm-pill-btn cinema-back-btn",
                                     onclick: move |_| {
+                                        source_sheet_open.set(false);
                                         let _ = document::eval("window.__spCinemaPlayer?.detach()");
                                         active_playback.set(None);
                                     },
                                     ChevronLeft { size: 15 }
-                                    span { "Назад" }
+                                    span { class: "cinema-back-txt", "Назад" }
                                 }
                                 div { class: "cinema-player-title-wrap",
                                     div { class: "cinema-player-title", "{title_line}" }
                                     div { class: "cinema-player-sub", "{source_lbl}" }
                                 }
-                                div { style: "display:flex;align-items:center;gap:8px;",
-                                    if sources.len() > 1 {
-                                        {
-                                            let next_s_idx = (active_src_idx + 1) % sources.len();
-                                            let next_src = sources[next_s_idx].clone();
-                                            rsx! {
-                                                button {
-                                                    class: "imm-pill-btn",
-                                                    title: "Переключить источник / зеркало видеопотока",
-                                                    onclick: move |_| {
-                                                        let cur_opt = { active_playback.read().clone() };
-                                                        let was_iframe = cur_opt.as_ref().map(|p| p.is_iframe_mode).unwrap_or(false);
-                                                        let sub_js: i32 = cur_opt
-                                                            .as_ref()
-                                                            .and_then(|p| p.active_subtitle_idx)
-                                                            .map(|i| i as i32)
-                                                            .unwrap_or(-1);
-                                                        if let Some(mut cur_pb) = cur_opt {
-                                                            cur_pb.active_source_idx = next_s_idx;
-                                                            cur_pb.is_iframe_mode = next_src.is_iframe;
-                                                            cur_pb.player_err = String::new();
-                                                            active_playback.set(Some(cur_pb));
-                                                        }
-                                                        hls_active_level.set(-1);
-                                                        if next_src.is_iframe {
-                                                            let _ = document::eval("window.__spCinemaPlayer?.detach()");
-                                                        } else {
-                                                            let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
-                                                            let h_js = if next_src.is_hls { "true" } else { "false" };
-                                                            if was_iframe {
-                                                                let _ = document::eval(&format!(
-                                                                    "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, {sub_js}); }}, 60);"
-                                                                ));
-                                                            } else {
-                                                                let _ = document::eval(&format!(
-                                                                    "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, {sub_js})"
-                                                                ));
-                                                            }
-                                                        }
-                                                    },
-                                                    SourceSwitchIcon { size: 14 }
-                                                    span { "{source_lbl} ({active_src_idx + 1}/{sources.len()})" }
-                                                }
+                                div { class: "cinema-topbar-actions",
+                                    button {
+                                        class: "icon-btn cinema-pip-btn",
+                                        title: "Картинка в картинке (PiP)",
+                                        onclick: move |ev| {
+                                            ev.stop_propagation();
+                                            let mode_js = if is_iframe { "true" } else { "false" };
+                                            let _ = document::eval(&format!(
+                                                "window.__spCinemaPlayer?.requestPip({mode_js})"
+                                            ));
+                                        },
+                                        PipIcon { size: 16 }
+                                    }
+                                    button {
+                                        class: if sheet_is_open {
+                                            "imm-pill-btn cinema-source-chip active"
+                                        } else {
+                                            "imm-pill-btn cinema-source-chip"
+                                        },
+                                        title: "Выбрать источник видеопотока",
+                                        onclick: move |ev| {
+                                            ev.stop_propagation();
+                                            let next = !*source_sheet_open.read();
+                                            source_sheet_open.set(next);
+                                        },
+                                        SourceSwitchIcon { size: 13 }
+                                        span { class: "cinema-source-chip-txt",
+                                            if sources.len() > 1 {
+                                                "{source_lbl} ({active_src_idx + 1}/{sources.len()})"
+                                            } else {
+                                                "{source_lbl}"
                                             }
                                         }
                                     }
                                     if let (Some(next_ep), Some(det_n)) = (next_ep_opt, det_for_next) {
                                         button {
-                                            class: "green-pill-btn",
-                                            style: "padding:7px 14px;font-size:12px;",
+                                            class: "green-pill-btn cinema-next-ep-btn",
+                                            title: "Следующая серия (E{next_ep.episode_number})",
                                             onclick: move |_| {
+                                                source_sheet_open.set(false);
                                                 let _ = document::eval("window.__spCinemaPlayer?.detach()");
                                                 launch_stream(
                                                     det_n.clone(),
@@ -611,106 +621,46 @@ pub fn CinemaView() -> Element {
                                                     Some(0.0),
                                                 );
                                             },
-                                            span { "Следующая серия (E{next_ep.episode_number})" }
-                                            NextIcon { size: 14 }
+                                            span { "E{next_ep.episode_number}" }
+                                            NextIcon { size: 13 }
                                         }
                                     }
                                     button {
-                                        class: "icon-btn",
-                                        style: "color:#fff;",
+                                        class: "icon-btn cinema-close-btn",
                                         title: "Закрыть плеер (Esc)",
                                         onclick: move |_| {
+                                            source_sheet_open.set(false);
                                             let _ = document::eval("window.__spCinemaPlayer?.detach()");
                                             active_playback.set(None);
                                         },
-                                        CloseIcon { size: 20 }
+                                        CloseIcon { size: 19 }
                                     }
                                 }
                             }
 
                             div { class: "cinema-video-stage",
-                                // Плавающая кнопка «← Назад» поверх видео (z-index выше плеера, появляется при движении мыши / тапе)
-                                button {
-                                    class: "cinema-floating-back",
-                                    title: "Назад (Esc)",
-                                    onclick: move |ev| {
-                                        ev.stop_propagation();
-                                        let _ = document::eval("window.__spCinemaPlayer?.detach()");
-                                        active_playback.set(None);
-                                    },
-                                    ChevronLeft { size: 18 }
-                                    span { "Назад" }
-                                }
-
-                                div { class: "cinema-source-bar",
-                                    onclick: move |ev| ev.stop_propagation(),
-                                    if sources.is_empty() {
-                                        span { class: "cinema-source-status", "Список источников пуст" }
-                                    }
-                                    for (si, s) in sources.iter().enumerate() {
+                                if !p_err.is_empty() {
+                                    div { class: "cinema-error-toast",
+                                        onclick: move |ev| ev.stop_propagation(),
+                                        span { "{p_err}" }
                                         button {
-                                            key: "csrc-{si}",
-                                            class: if si == active_src_idx { "cinema-source-btn active" } else { "cinema-source-btn" },
-                                            title: "{s.url}",
-                                            onclick: move |ev| {
-                                                ev.stop_propagation();
-                                                apply_cinema_source(active_playback, hls_active_level, si, si == active_src_idx);
-                                            },
-                                            span { "Источник {si + 1}" }
-                                            span { class: "cinema-source-host", "{s.label}" }
-                                        }
-                                    }
-                                    if !p_err.is_empty() {
-                                        span { class: "cinema-source-status err", "{p_err}" }
-                                        button {
-                                            class: "cinema-source-btn retry",
+                                            class: "pill",
+                                            style: "padding:5px 10px;font-size:12px;",
                                             onclick: move |ev| {
                                                 ev.stop_propagation();
                                                 apply_cinema_source(active_playback, hls_active_level, active_src_idx, true);
                                             },
                                             "Повторить"
                                         }
-                                    }
-                                }
-                                if !p_err.is_empty() {
-                                    div { class: "cinema-error-toast",
-                                        span { "{p_err}" }
                                         if sources.len() > 1 {
-                                            {
-                                                let next_s_idx = (active_src_idx + 1) % sources.len();
-                                                let next_src = sources[next_s_idx].clone();
-                                                rsx! {
-                                                    button {
-                                                        class: "green-pill-btn",
-                                                        style: "padding:6px 12px;font-size:12px;",
-                                                        onclick: move |_| {
-                                                            let cur_opt = { active_playback.read().clone() };
-                                                            let was_iframe = cur_opt.as_ref().map(|p| p.is_iframe_mode).unwrap_or(false);
-                                                            if let Some(mut cur_pb) = cur_opt {
-                                                                cur_pb.active_source_idx = next_s_idx;
-                                                                cur_pb.is_iframe_mode = next_src.is_iframe;
-                                                                cur_pb.player_err = String::new();
-                                                                active_playback.set(Some(cur_pb));
-                                                            }
-                                                            if next_src.is_iframe {
-                                                                let _ = document::eval("window.__spCinemaPlayer?.detach()");
-                                                            } else {
-                                                                let u_js = serde_json::to_string(&next_src.url).unwrap_or_else(|_| "\"\"".into());
-                                                                let h_js = if next_src.is_hls { "true" } else { "false" };
-                                                                if was_iframe {
-                                                                    let _ = document::eval(&format!(
-                                                                        "setTimeout(function(){{ window.__spCinemaPlayer?.attach('sp-cinema-video', {u_js}, {h_js}, 0, -1); }}, 60);"
-                                                                    ));
-                                                                } else {
-                                                                    let _ = document::eval(&format!(
-                                                                        "window.__spCinemaPlayer?.switchSource({u_js}, {h_js}, -1)"
-                                                                    ));
-                                                                }
-                                                            }
-                                                        },
-                                                        "Сменить источник"
-                                                    }
-                                                }
+                                            button {
+                                                class: "green-pill-btn",
+                                                style: "padding:5px 10px;font-size:12px;",
+                                                onclick: move |ev| {
+                                                    ev.stop_propagation();
+                                                    source_sheet_open.set(true);
+                                                },
+                                                "Источники"
                                             }
                                         }
                                     }
@@ -718,12 +668,13 @@ pub fn CinemaView() -> Element {
 
                                 if is_iframe {
                                     iframe {
+                                        id: "sp-cinema-iframe",
                                         key: "ciframe-{active_src_idx}-{reload_nonce}",
                                         class: "cinema-iframe-el",
                                         style: "flex:1;width:100%;height:100%;min-height:0;border:none;",
                                         src: "{active_iframe_url}",
                                         referrerpolicy: "no-referrer",
-                                        allow: "autoplay; fullscreen; encrypted-media; picture-in-picture",
+                                        allow: "autoplay; fullscreen; picture-in-picture; encrypted-media",
                                         allowfullscreen: true,
                                         onerror: move |_| {
                                             let cur_opt = { active_playback.read().clone() };
@@ -773,6 +724,90 @@ pub fn CinemaView() -> Element {
                                                 srclang: "{sub.lang}",
                                                 src: "{sub.url}",
                                                 default: active_sub == Some(si),
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Выезжающая шторка (mobile) / выпадающее меню (desktop) выбора источников — скрыта по умолчанию
+                                if sheet_is_open {
+                                    div {
+                                        class: "cinema-source-sheet-backdrop",
+                                        onclick: move |ev| {
+                                            ev.stop_propagation();
+                                            source_sheet_open.set(false);
+                                        },
+                                        div {
+                                            class: "cinema-source-sheet",
+                                            onclick: move |ev| ev.stop_propagation(),
+                                            div { class: "cinema-source-sheet-grabber" }
+                                            div { class: "cinema-source-sheet-head",
+                                                div {
+                                                    div { class: "cinema-source-sheet-title", "Источники видео" }
+                                                    div { class: "cinema-source-sheet-sub",
+                                                        if sources.is_empty() {
+                                                            "Список источников пуст"
+                                                        } else {
+                                                            "Доступно: {alive_sources_cnt} из {sources.len()}"
+                                                        }
+                                                    }
+                                                }
+                                                div { style: "display:flex;align-items:center;gap:6px;",
+                                                    button {
+                                                        class: "pill",
+                                                        style: "padding:5px 10px;font-size:12px;",
+                                                        onclick: move |_| {
+                                                            source_sheet_open.set(false);
+                                                            apply_cinema_source(active_playback, hls_active_level, active_src_idx, true);
+                                                        },
+                                                        "Повторить"
+                                                    }
+                                                    button {
+                                                        class: "icon-btn",
+                                                        style: "color:#fff;",
+                                                        onclick: move |_| source_sheet_open.set(false),
+                                                        CloseIcon { size: 17 }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "cinema-source-sheet-list",
+                                                for (si, s) in sources.iter().enumerate() {
+                                                    {
+                                                        let is_cur = si == active_src_idx;
+                                                        let is_dead = s.unavailable;
+                                                        let dead_note = if s.status_note.is_empty() {
+                                                            "недоступен".to_string()
+                                                        } else {
+                                                            format!("недоступен ({})", s.status_note)
+                                                        };
+                                                        let item_cls = match (is_cur, is_dead) {
+                                                            (true, true) => "cinema-source-item active unavailable",
+                                                            (true, false) => "cinema-source-item active",
+                                                            (false, true) => "cinema-source-item unavailable",
+                                                            (false, false) => "cinema-source-item",
+                                                        };
+                                                        rsx! {
+                                                            button {
+                                                                key: "csheet-{si}",
+                                                                class: "{item_cls}",
+                                                                title: "{s.url}",
+                                                                onclick: move |_| {
+                                                                    apply_cinema_source(active_playback, hls_active_level, si, si == active_src_idx);
+                                                                    source_sheet_open.set(false);
+                                                                },
+                                                                div { class: "cinema-source-item-main",
+                                                                    span { class: "cinema-source-item-name", "Источник {si + 1}" }
+                                                                    span { class: "cinema-source-item-host", "{s.label}" }
+                                                                }
+                                                                if is_dead {
+                                                                    span { class: "cinema-source-badge-dead", "{dead_note}" }
+                                                                } else if is_cur {
+                                                                    span { class: "cinema-source-badge-active", "Активен" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1136,6 +1171,49 @@ pub fn CinemaView() -> Element {
                                                         oninput: move |e| modal_providers_list_url.set(e.value()),
                                                     }
                                                     div { style: "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;",
+                                                        button {
+                                                            class: "pill",
+                                                            style: "padding:9px 14px;display:inline-flex;align-items:center;gap:6px;",
+                                                            disabled: *pruning_providers.read(),
+                                                            onclick: move |_| {
+                                                                let cur_custom = modal_provider_urls.read().clone();
+                                                                let cur_list = modal_providers_list_url.read().clone();
+                                                                pruning_providers.set(true);
+                                                                state.show_toast("Проверяю источники (3.5с таймаут)...", false);
+                                                                spawn(async move {
+                                                                    match resolver::prune_dead_providers(&cur_custom, &cur_list).await {
+                                                                        Ok(rep) => {
+                                                                            if rep.alive_count == 0 {
+                                                                                state.show_toast("Ни один источник не ответил — список сохранён без изменений", true);
+                                                                            } else {
+                                                                                if rep.used_custom_list {
+                                                                                    let cleaned = rep.kept_lines.join("\n");
+                                                                                    modal_provider_urls.set(cleaned.clone());
+                                                                                    state.set_cinema_config(
+                                                                                        state.tmdb_api_key.read().clone(),
+                                                                                        cleaned,
+                                                                                        state.cinema_region.read().clone(),
+                                                                                    );
+                                                                                }
+                                                                                state.show_toast(
+                                                                                    format!("Рабочих: {}, удалено мёртвых: {}", rep.alive_count, rep.removed_count),
+                                                                                    false,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        Err(e) => state.show_toast(e, true),
+                                                                    }
+                                                                    pruning_providers.set(false);
+                                                                });
+                                                            },
+                                                            span {
+                                                                if *pruning_providers.read() {
+                                                                    "Проверка..."
+                                                                } else {
+                                                                    "Проверить и убрать мёртвые"
+                                                                }
+                                                            }
+                                                        }
                                                         button {
                                                             class: "pill",
                                                             style: "padding:9px 14px;display:inline-flex;align-items:center;gap:6px;",

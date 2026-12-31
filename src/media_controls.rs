@@ -138,6 +138,17 @@ pub fn end_bg_resolve_task() {
     imp::end_bg_resolve_task();
 }
 
+/// Notifies native iOS audio/PiP layer whether full-screen Cinema video playback is active
+/// so `AVAudioSessionCategoryPlayback` stays active for PiP and background transitions never pause video.
+pub fn set_cinema_active(active: bool) {
+    #[cfg(target_os = "ios")]
+    imp::set_cinema_active(active);
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = active;
+    }
+}
+
 /// Native iOS `AVQueuePlayer` playback controls (no-ops on non-iOS platforms where `window.__spDeck` is used).
 #[allow(dead_code)]
 pub fn av_play(url: &str, play_gen: u64, track_id: &str) {
@@ -634,6 +645,13 @@ mod imp {
         fn spotirust_av_seek(seconds: f64);
         fn spotirust_av_stop();
         fn spotirust_av_set_rate(rate: f64);
+        fn spotirust_ios_set_cinema_active(active: c_int);
+    }
+
+    pub fn set_cinema_active(active: bool) {
+        unsafe {
+            spotirust_ios_set_cinema_active(if active { 1 } else { 0 });
+        }
     }
 
     pub fn init() {

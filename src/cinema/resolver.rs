@@ -22,6 +22,7 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(12);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(3500);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CinemaResolveRequest {
@@ -61,13 +62,25 @@ pub struct CinemaSubtitleTrack {
     pub is_russian: bool,
 }
 
-/// Альтернативный источник/зеркало (для автофолбэка при ошибке и кнопки «Сменить источник» в плеере).
+/// Альтернативный источник/зеркало (для автофолбэка при ошибке и меню выбора источников в плеере).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CinemaSourceEntry {
     pub label: String,
     pub url: String,
     pub is_hls: bool,
     pub is_iframe: bool,
+    #[serde(default)]
+    pub unavailable: bool,
+    #[serde(default)]
+    pub status_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PruneProvidersReport {
+    pub kept_lines: Vec<String>,
+    pub alive_count: usize,
+    pub removed_count: usize,
+    pub used_custom_list: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -554,6 +567,8 @@ pub(crate) fn finalize_translations_and_subtitles(
             url: first_v.url.clone(),
             is_hls: first_v.is_hls,
             is_iframe: false,
+            unavailable: false,
+            status_note: String::new(),
         });
     }
 
@@ -588,6 +603,8 @@ fn build_iframe_only_stream(
         url: embed_url.clone(),
         is_hls: false,
         is_iframe: true,
+        unavailable: false,
+        status_note: String::new(),
     }];
     for s in extra_sources {
         if !sources.iter().any(|x| x.url == s.url) {
@@ -829,6 +846,8 @@ pub(crate) fn parse_iframe_players_array(
             url: norm_url,
             is_hls: false,
             is_iframe: true,
+            unavailable: false,
+            status_note: String::new(),
         });
     }
     out
@@ -1274,6 +1293,8 @@ async fn resolve_via_custom_provider(
             url: first_v.url.clone(),
             is_hls: first_v.is_hls,
             is_iframe: false,
+            unavailable: false,
+            status_note: String::new(),
         });
     }
     if let Some(iframe_u) = iframe_fallback {
@@ -1282,6 +1303,8 @@ async fn resolve_via_custom_provider(
             url: iframe_u,
             is_hls: false,
             is_iframe: true,
+            unavailable: false,
+            status_note: String::new(),
         });
     }
 
@@ -1341,19 +1364,42 @@ fn remote_providers_mem() -> &'static RwLock<Vec<String>> {
     MEM.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Эффективный URL удалённого списка провайдеров: пользовательский из настроек,
-/// иначе дефолтный `CINEMA_PROVIDERS_URL`, зашитый при сборке.
-pub fn providers_list_url(user_url: &str) -> Option<String> {
-    let u = user_url.trim();
-    if !u.is_empty() {
-        return Some(u.to_string());
+fn normalize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if !trimmed.is_empty() && (trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
-    BUILD_PROVIDERS_URL
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty() && (s.starts_with("https://") || s.starts_with("http://"))
-        })
-        .map(str::to_string)
+}
+
+/// Чистая функция выбора эффективного URL списка провайдеров (удобна для unit-тестов):
+/// 1) пользовательский URL из настроек (если непустой);
+/// 2) runtime переменная окружения `CINEMA_PROVIDERS_URL` (если непустая);
+/// 3) compile-time `option_env!("CINEMA_PROVIDERS_URL")` (вшитая в CI при сборке).
+pub fn providers_list_url_from_sources(
+    user_url: &str,
+    runtime_env: Option<&str>,
+    build_env: Option<&str>,
+) -> Option<String> {
+    if let Some(u) = normalize_http_url(user_url) {
+        return Some(u);
+    }
+    if let Some(u) = runtime_env.and_then(normalize_http_url) {
+        return Some(u);
+    }
+    build_env.and_then(normalize_http_url)
+}
+
+/// Эффективный URL удалённого списка провайдеров: пользовательский из настроек,
+/// иначе runtime `CINEMA_PROVIDERS_URL`, иначе дефолтный `CINEMA_PROVIDERS_URL`, зашитый при сборке.
+pub fn providers_list_url(user_url: &str) -> Option<String> {
+    let runtime_env = std::env::var("CINEMA_PROVIDERS_URL").ok();
+    providers_list_url_from_sources(user_url, runtime_env.as_deref(), BUILD_PROVIDERS_URL)
 }
 
 /// Последний успешно загруженный удалённый список провайдеров
@@ -1424,8 +1470,214 @@ fn effective_provider_urls(custom_provider_urls: &str) -> Vec<String> {
     urls
 }
 
+/// Быстрая проверка доступности одного источника (таймаут 3.5с):
+/// домен не отвечает / таймаут / HTTP 403/404/5xx / пустой ответ => `Err(reason)`.
+async fn probe_single_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("пустой URL".to_string());
+    }
+    if trimmed.starts_with("http://127.0.0.1:") && trimmed.contains("/stream") {
+        // Локальный прокси-поток уже проверен на этапе резолва прямого потока.
+        return Ok(());
+    }
+    let resp = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        crate::http_client::fast_search_client()
+            .get(trimmed)
+            .header(USER_AGENT, WEB_UA)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/json,*/*;q=0.8")
+            .send(),
+    )
+    .await
+    .map_err(|_| "таймаут".to_string())?
+    .map_err(|_| "не отвечает".to_string())?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(format!("HTTP {status}"));
+    }
+
+    // Проверяем, что сервер реально отдал непустое тело ответа (читаем только первый чанк).
+    let mut resp = resp;
+    let first_chunk = tokio::time::timeout(Duration::from_millis(2000), resp.chunk())
+        .await
+        .map_err(|_| "таймаут ответа".to_string())?
+        .map_err(|_| "ошибка чтения".to_string())?;
+
+    match first_chunk {
+        Some(bytes) if !bytes.is_empty() => {
+            if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                let next_chunk = tokio::time::timeout(Duration::from_millis(1000), resp.chunk())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten();
+                if next_chunk.map(|b| b.iter().all(|c| c.is_ascii_whitespace())).unwrap_or(true) {
+                    return Err("пустой ответ".to_string());
+                }
+            }
+            Ok(())
+        }
+        _ => Err("пустой ответ".to_string()),
+    }
+}
+
+/// Параллельно проверяет все источники (таймаут 3.5с каждый):
+/// рабочие ставятся в начало списка в исходном порядке, мёртвые помечаются `unavailable = true`
+/// и убираются в конец списка.
+pub async fn probe_and_rank_sources(sources: Vec<CinemaSourceEntry>) -> Vec<CinemaSourceEntry> {
+    if sources.is_empty() {
+        return sources;
+    }
+    let futs = sources.iter().map(|s| probe_single_url(&s.url));
+    let results = join_all(futs).await;
+
+    let mut alive: Vec<CinemaSourceEntry> = Vec::with_capacity(sources.len());
+    let mut dead: Vec<CinemaSourceEntry> = Vec::new();
+    for (mut src, res) in sources.into_iter().zip(results.into_iter()) {
+        match res {
+            Ok(()) => {
+                src.unavailable = false;
+                src.status_note.clear();
+                alive.push(src);
+            }
+            Err(reason) => {
+                eprintln!(
+                    "[Cinema] probe dead label={} url={} reason={reason}",
+                    src.label, src.url
+                );
+                src.unavailable = true;
+                src.status_note = reason;
+                dead.push(src);
+            }
+        }
+    }
+    alive.extend(dead);
+    alive
+}
+
+fn test_movie_request() -> CinemaResolveRequest {
+    CinemaResolveRequest {
+        tmdb_id: 550,
+        imdb_id: Some("tt0137523".to_string()),
+        kp_id: Some("361".to_string()),
+        title: "Бойцовский клуб".to_string(),
+        original_title: "Fight Club".to_string(),
+        year: "1999".to_string(),
+        media_type: CinemaMediaType::Movie,
+        season: None,
+        episode: None,
+    }
+}
+
+fn test_tv_request() -> CinemaResolveRequest {
+    CinemaResolveRequest {
+        tmdb_id: 1396,
+        imdb_id: Some("tt0903747".to_string()),
+        kp_id: Some("404900".to_string()),
+        title: "Во все тяжкие".to_string(),
+        original_title: "Breaking Bad".to_string(),
+        year: "2008".to_string(),
+        media_type: CinemaMediaType::Tv,
+        season: Some(1),
+        episode: Some(1),
+    }
+}
+
+async fn probe_provider_line(line: &str, idx: usize) -> bool {
+    let (media_filter, force_json, base) = strip_entry_prefixes(line);
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return false;
+    }
+    let req = match media_filter {
+        Some(CinemaMediaType::Tv) => test_tv_request(),
+        _ => {
+            if base.contains("{season}") || base.contains("{{season}}") {
+                test_tv_request()
+            } else {
+                test_movie_request()
+            }
+        }
+    };
+    if looks_like_json_api_url(base, force_json) {
+        let Some(stream) = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            resolve_via_custom_provider(&req, line, idx),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return false;
+        };
+        if stream.sources.is_empty() {
+            return false;
+        }
+        // Достаточно, чтобы хотя бы один источник из JSON-ответа реально отвечал.
+        let ranked = probe_and_rank_sources(stream.sources).await;
+        return ranked.iter().any(|s| !s.unavailable);
+    }
+    let Some(expanded) = expand_url_placeholders(line, &req) else {
+        return false;
+    };
+    probe_single_url(&expanded).await.is_ok()
+}
+
+/// Прогоняет текущий список провайдеров на тестовых тайтлах (фильм + сериал) параллельно (таймаут 3.5с),
+/// удаляет нерабочие URL и при работе с кэшем удалённого списка сразу сохраняет очищенный список.
+pub async fn prune_dead_providers(
+    custom_provider_urls: &str,
+    providers_url: &str,
+) -> Result<PruneProvidersReport, String> {
+    let custom = parse_provider_urls(custom_provider_urls);
+    let (lines, used_custom_list) = if !custom.is_empty() {
+        (custom, true)
+    } else {
+        let mut cached = cached_remote_providers();
+        if cached.is_empty() && providers_list_url(providers_url).is_some() {
+            let _ = refresh_remote_providers(providers_url).await;
+            cached = cached_remote_providers();
+        }
+        if cached.is_empty() {
+            return Err("Список провайдеров пуст — сначала обнови список или добавь URL вручную.".to_string());
+        }
+        (cached, false)
+    };
+
+    let total = lines.len();
+    let futs = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| probe_provider_line(line, i));
+    let flags = join_all(futs).await;
+
+    let kept_lines: Vec<String> = lines
+        .into_iter()
+        .zip(flags.into_iter())
+        .filter_map(|(line, ok)| if ok { Some(line) } else { None })
+        .collect();
+    let alive_count = kept_lines.len();
+    let removed_count = total.saturating_sub(alive_count);
+
+    if !used_custom_list && alive_count > 0 {
+        let cleaned_text = kept_lines.join("\n");
+        let _ = std::fs::write(remote_providers_cache_path(), &cleaned_text);
+        if let Ok(mut g) = remote_providers_mem().write() {
+            *g = kept_lines.clone();
+        }
+    }
+
+    Ok(PruneProvidersReport {
+        kept_lines,
+        alive_count,
+        removed_count,
+        used_custom_list,
+    })
+}
+
 /// Главная точка входа модульного резолвера (параллельный опрос всех подключённых провайдеров,
-/// таймаут `12s`, авто-фолбэк на встроенный iframe-плеер провайдера, БЕЗ YouTube и авто-трейлеров).
+/// таймаут `12s`, параллельная проверка доступности источников 3.5с, авто-выбор первого рабочего
+/// источника и скрытие/перенос мёртвых вниз, БЕЗ YouTube и авто-трейлеров).
 pub async fn resolve_cinema_stream(
     req: CinemaResolveRequest,
     custom_provider_urls: &str,
@@ -1455,7 +1707,8 @@ pub async fn resolve_cinema_stream(
     }
 
     // Приоритет отдаём прямому `.m3u8`/`.mp4` потоку; если ни один провайдер не отдал прямой поток —
-    // сразу запускаем встроенный iframe-плеер первого ответившего провайдера, а остальные добавляем в переключатель источников.
+    // собираем все встроенные iframe-источники и проверяем их доступность параллельно (3.5с),
+    // чтобы автоматически открыть первый реально ответивший рабочий источник.
     let best_idx = results
         .iter()
         .position(|r| !r.primary_is_iframe)
@@ -1471,6 +1724,15 @@ pub async fn resolve_cinema_stream(
             }
         }
     }
+
+    primary.sources = probe_and_rank_sources(primary.sources).await;
+    if let Some(first) = primary.sources.first().cloned() {
+        primary.primary_url = first.url;
+        primary.is_hls = first.is_hls;
+        primary.primary_is_iframe = first.is_iframe;
+        primary.source_label = first.label;
+    }
+
     Ok(primary)
 }
 
@@ -1763,6 +2025,96 @@ mod tests {
         .unwrap();
         assert_eq!(res.sources.len(), 2);
         assert_eq!(res.primary_url, "https://m1.example.org/e/603");
+    }
+
+    #[test]
+    fn providers_list_url_falls_back_from_empty_config_to_runtime_and_build_env() {
+        assert_eq!(
+            providers_list_url_from_sources(
+                "  https://user.example.com/list.txt  ",
+                Some("https://runtime.example.com/list.txt"),
+                Some("https://build.example.com/list.txt"),
+            )
+            .as_deref(),
+            Some("https://user.example.com/list.txt")
+        );
+        assert_eq!(
+            providers_list_url_from_sources(
+                "   ",
+                Some("https://runtime.example.com/list.txt"),
+                Some("https://build.example.com/list.txt"),
+            )
+            .as_deref(),
+            Some("https://runtime.example.com/list.txt")
+        );
+        assert_eq!(
+            providers_list_url_from_sources(
+                "",
+                Some("   "),
+                Some(" \"https://build.example.com/list.txt\" "),
+            )
+            .as_deref(),
+            Some("https://build.example.com/list.txt")
+        );
+        assert_eq!(providers_list_url_from_sources("", None, Some("   ")), None);
+    }
+
+    #[tokio::test]
+    async fn probe_and_rank_moves_dead_sources_below_alive_ones() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_one_shot(response: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://127.0.0.1:{port}/embed")
+        }
+
+        let dead_404 = spawn_one_shot("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found").await;
+        let dead_empty = spawn_one_shot("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let alive_ok = spawn_one_shot("HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<html>player</html>").await;
+
+        let sources = vec![
+            CinemaSourceEntry {
+                label: "dead404".into(),
+                url: dead_404,
+                is_hls: false,
+                is_iframe: true,
+                unavailable: false,
+                status_note: String::new(),
+            },
+            CinemaSourceEntry {
+                label: "empty200".into(),
+                url: dead_empty,
+                is_hls: false,
+                is_iframe: true,
+                unavailable: false,
+                status_note: String::new(),
+            },
+            CinemaSourceEntry {
+                label: "alive200".into(),
+                url: alive_ok,
+                is_hls: false,
+                is_iframe: true,
+                unavailable: false,
+                status_note: String::new(),
+            },
+        ];
+
+        let ranked = probe_and_rank_sources(sources).await;
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].label, "alive200");
+        assert!(!ranked[0].unavailable);
+        assert!(ranked[1].unavailable);
+        assert!(ranked[2].unavailable);
     }
     #[tokio::test]
     #[ignore = "live test: keyless Cinemeta catalog filters unreleased items and loads Stranger Things / Squid Game episodes"]

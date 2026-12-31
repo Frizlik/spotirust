@@ -256,6 +256,7 @@ fn App() -> Element {
         cinema_provider_url: use_signal(move || cfg_cinema_provider.clone()),
         cinema_providers_url: use_signal(move || cfg_cinema_providers_url.clone()),
         cinema_region: use_signal(move || cfg_cinema_region.clone()),
+        cinema_player_open: use_signal(|| false),
 
         minimize_to_tray: use_signal(move || cfg_tray),
         global_hotkeys_enabled: use_signal(move || cfg_hk_on),
@@ -4937,6 +4938,7 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
 
         // Всегда ставим музыкальный плеер на паузу (`userPaused = true`), не сбрасывая очередь
         try { window.__spDeck?.pause(); } catch (_) {}
+        try { video.removeAttribute('disablepictureinpicture'); video.disablePictureInPicture = false; } catch (_) {}
         try { console.log('[Cinema] provider=player url=' + url + ' status=loading isHls=' + (!!isHls)); } catch (_) {}
 
         let seekApplied = false;
@@ -5092,8 +5094,68 @@ window.__spCinemaPlayer = window.__spCinemaPlayer || (function() {
             const v = activeVideo || document.getElementById('sp-cinema-video');
             applySubtitleSelection(v, idx);
         },
+        requestPip(isIframe) {
+            if (isIframe) {
+                const fr = document.getElementById('sp-cinema-iframe') || document.querySelector('.cinema-iframe-el');
+                try {
+                    if (fr && fr.contentWindow) {
+                        fr.contentWindow.postMessage('spotirust-enter-pip', '*');
+                    }
+                } catch (_) {}
+                return;
+            }
+            const v = activeVideo || document.getElementById('sp-cinema-video');
+            if (!v) return;
+            try { v.removeAttribute('disablepictureinpicture'); v.disablePictureInPicture = false; } catch (_) {}
+            try {
+                if (typeof v.webkitSupportsPresentationMode === 'function' &&
+                    v.webkitSupportsPresentationMode('picture-in-picture') &&
+                    typeof v.webkitSetPresentationMode === 'function') {
+                    v.webkitSetPresentationMode(
+                        v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'
+                    );
+                    return;
+                }
+            } catch (_) {}
+            try {
+                if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+                    document.exitPictureInPicture().catch(() => {});
+                    return;
+                }
+                if (typeof v.requestPictureInPicture === 'function') {
+                    v.requestPictureInPicture().catch(() => {});
+                    return;
+                }
+            } catch (_) {}
+            if (IS_IOS_C && activeUrlForLog) {
+                try {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.spBridge) {
+                        const pos = isFinite(v.currentTime) ? v.currentTime : 0;
+                        try { v.pause(); } catch (_) {}
+                        window.webkit.messageHandlers.spBridge.postMessage({
+                            type: 'cinemaNativePip',
+                            url: String(activeUrlForLog),
+                            pos: pos
+                        });
+                        return;
+                    }
+                } catch (_) {}
+            }
+            try {
+                if (typeof v.webkitEnterFullscreen === 'function') {
+                    v.webkitEnterFullscreen();
+                }
+            } catch (_) {}
+        },
         detach() {
             if (hudTimer) { clearTimeout(hudTimer); hudTimer = null; }
+            if (IS_IOS_C) {
+                try {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.spBridge) {
+                        window.webkit.messageHandlers.spBridge.postMessage({ type: 'cinemaNativePipStop' });
+                    }
+                } catch (_) {}
+            }
             if (activeVideo) {
                 reportProgress(activeVideo);
                 try {

@@ -630,6 +630,15 @@ pub fn CinemaIcon(#[props(default = 18)] size: u32) -> Element {
 }
 
 #[component]
+pub fn PipIcon(#[props(default = 16)] size: u32) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zm2 0v14h14V5H5zm6 7a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-4z" }
+        }
+    }
+}
+
+#[component]
 pub fn Audio8dIcon(#[props(default = 16)] size: u32) -> Element {
     rsx! {
         svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "currentColor",

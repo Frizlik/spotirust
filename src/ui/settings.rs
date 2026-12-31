@@ -590,6 +590,40 @@ pub fn SettingsView() -> Element {
                                 UpdateArrowIcon { size: 14 }
                                 span { "Обновить список сейчас" }
                             }
+                            button {
+                                class: "pill",
+                                style: "padding:8px 14px;display:inline-flex;align-items:center;gap:6px;",
+                                onclick: move |_| {
+                                    let cur_custom = cinema_prov_input.read().clone();
+                                    let cur_list = cinema_list_url_input.read().clone();
+                                    state.show_toast("Проверяю провайдеры (3.5с таймаут)...", false);
+                                    spawn(async move {
+                                        match crate::cinema::resolver::prune_dead_providers(&cur_custom, &cur_list).await {
+                                            Ok(rep) => {
+                                                if rep.alive_count == 0 {
+                                                    state.show_toast("Ни один провайдер не ответил — список оставлен без изменений", true);
+                                                } else {
+                                                    if rep.used_custom_list {
+                                                        let cleaned = rep.kept_lines.join("\n");
+                                                        cinema_prov_input.set(cleaned.clone());
+                                                        state.set_cinema_config(
+                                                            tmdb_key_input.read().clone(),
+                                                            cleaned,
+                                                            state.cinema_region.read().clone(),
+                                                        );
+                                                    }
+                                                    state.show_toast(
+                                                        format!("Готово: рабочих {}, удалено мёртвых: {}", rep.alive_count, rep.removed_count),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => state.show_toast(e, true),
+                                        }
+                                    });
+                                },
+                                span { "Проверить и убрать мёртвые" }
+                            }
                         }
                         div { class: "settings-row",
                             div { style: "display:flex;gap:8px;align-items:center;",
