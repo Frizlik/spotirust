@@ -211,6 +211,17 @@ input, textarea { -webkit-user-select: text; user-select: text; -webkit-touch-ca
 .shell.cinema-mode .mobile-mini-player { display: none !important; }
 .shell.cinema-mode .workspace { flex: 1; min-height: 0; height: calc(100vh - 64px); height: calc(100dvh - 64px); padding-bottom: 8px; }
 .shell.cinema-mode .sp-toast { bottom: 24px; }
+.shell.cinema-player-open .topbar,
+.shell.cinema-player-open .left-col,
+.shell.cinema-player-open .right-col,
+.shell.cinema-player-open .player-bar,
+.shell.cinema-player-open .mobile-nav,
+.shell.cinema-player-open .mob-mini-shell,
+.shell.cinema-player-open .mob-back-fab,
+.shell.cinema-player-open .mob-status-shield { display: none !important; }
+.shell.cinema-player-open .workspace { position: static !important; z-index: auto !important; padding: 0 !important; gap: 0 !important; height: 100vh; height: 100dvh; }
+.shell.cinema-player-open .center-col { position: static !important; border: none !important; border-radius: 0 !important; overflow: visible !important; }
+.shell.cinema-player-open .center-scroll { animation: none !important; transform: none !important; overflow: visible !important; }
 
 /* === OVERLAY SCROLLBARS (ENCORE SPOTIFY DESKTOP) === */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -1166,24 +1177,25 @@ body.dynamic-theme .home-grad,
 .cinema-ep-desc { font-size: 12.5px; color: var(--text-subdued); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .cinema-ep-play { width: 34px; height: 34px; border-radius: 50%; background: rgba(229,9,20,0.88); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .cinema-ep-play.soon { width: auto; height: auto; padding: 5px 10px; border-radius: 9999px; background: rgba(229,9,20,0.22); border: 1px solid rgba(229,9,20,0.38); color: rgba(255,255,255,0.82); font-size: 11px; font-weight: 700; letter-spacing: 0.2px; }
-.cinema-player-overlay { position: fixed; inset: 0; z-index: 9999; background: #000; display: flex; flex-direction: column; padding-bottom: env(safe-area-inset-bottom); }
-.cinema-player-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: calc(8px + env(safe-area-inset-top)) 14px 8px; background: rgba(8,8,12,0.96); border-bottom: 1px solid rgba(255,255,255,0.08); flex-shrink: 0; z-index: 10; }
+.cinema-player-overlay { position: fixed; inset: 0; z-index: 99999; background: #000; display: flex; flex-direction: column; padding-bottom: env(safe-area-inset-bottom); }
+.cinema-player-header, .cinema-player-topbar { flex: 0 0 auto; position: relative; z-index: 100001; min-height: 52px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: calc(8px + env(safe-area-inset-top)) 14px 8px; background: #0a0a0f; border-bottom: 1px solid rgba(255,255,255,0.1); }
+.cinema-header-left { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .cinema-back-btn { flex-shrink: 0; padding: 7px 11px; gap: 4px; }
-.cinema-player-title-wrap { flex: 1; min-width: 0; text-align: center; overflow: hidden; }
+.cinema-player-title-wrap { flex: 1 1 auto; min-width: 0; text-align: left; overflow: hidden; }
 .cinema-player-title { font-size: 14px; font-weight: 800; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cinema-player-sub { font-size: 11px; color: var(--text-subdued); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-.cinema-topbar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.cinema-topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .cinema-pip-btn { color: #fff; width: 32px; height: 32px; border-radius: 9999px; background: rgba(255,255,255,0.1); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .cinema-pip-btn:hover { background: rgba(255,255,255,0.2); }
-.cinema-source-chip { max-width: 260px; padding: 6px 12px; font-size: 12px; gap: 6px; display: inline-flex; align-items: center; }
+.cinema-source-chip { max-width: 280px; padding: 6px 12px; font-size: 12px; gap: 6px; display: inline-flex; align-items: center; }
 .cinema-source-chip.active { background: rgba(229,9,20,0.88); border-color: rgba(229,9,20,0.95); }
-.cinema-source-chip-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; display: inline-block; }
-.cinema-next-ep-btn { padding: 6px 10px; font-size: 11.5px; gap: 4px; }
+.cinema-source-chip-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 215px; display: inline-block; }
+.cinema-next-ep-btn { padding: 6px 11px; font-size: 11.5px; gap: 4px; }
 .cinema-close-btn { color: #fff; width: 32px; height: 32px; flex-shrink: 0; }
-.cinema-video-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; overflow: hidden; }
+.cinema-player-stage, .cinema-video-stage { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; position: relative; z-index: 1; overflow: hidden; }
 .cinema-video-el, .cinema-iframe-el { flex: 1; min-height: 0; width: 100%; height: 100%; max-height: 100%; object-fit: contain; background: #000; outline: none; border: 0; }
-.cinema-source-sheet-backdrop { position: absolute; inset: 0; z-index: 50; background: rgba(0,0,0,0.62); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); display: flex; align-items: flex-start; justify-content: flex-end; padding: 10px 14px; }
-.cinema-source-sheet { width: min(360px, 100%); max-height: 75%; background: #141418; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; box-shadow: 0 18px 48px rgba(0,0,0,0.68); display: flex; flex-direction: column; overflow: hidden; }
+.cinema-source-sheet-backdrop { position: fixed; inset: 0; z-index: 100001; background: rgba(0,0,0,0.48); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+.cinema-source-sheet { position: fixed; top: calc(56px + env(safe-area-inset-top)); right: 14px; z-index: 100002; width: min(380px, calc(100vw - 28px)); max-height: min(74vh, 540px); background: #141418; border: 1px solid rgba(255,255,255,0.14); border-radius: 14px; box-shadow: 0 18px 48px rgba(0,0,0,0.78); display: flex; flex-direction: column; overflow: hidden; }
 .cinema-source-sheet-grabber { display: none; width: 38px; height: 4px; border-radius: 9999px; background: rgba(255,255,255,0.24); margin: 8px auto 2px; flex-shrink: 0; }
 .cinema-source-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border-bottom: 1px solid rgba(255,255,255,0.08); flex-shrink: 0; }
 .cinema-source-sheet-title { font-size: 14px; font-weight: 800; color: #fff; }
@@ -1225,14 +1237,15 @@ body.dynamic-theme .home-grad,
   .cinema-card { width: 132px; }
   .cinema-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cinema-grid .cinema-card { width: 100%; }
-  .cinema-player-topbar { flex-wrap: nowrap; gap: 6px; padding: calc(8px + env(safe-area-inset-top)) 10px 8px; }
+  .cinema-player-header, .cinema-player-topbar { flex-wrap: nowrap; gap: 6px; padding: calc(8px + env(safe-area-inset-top)) 10px 8px; }
+  .cinema-header-left { gap: 6px; }
   .cinema-back-btn { padding: 6px 9px; font-size: 12px; }
   .cinema-player-title { font-size: 13px; }
   .cinema-player-sub { font-size: 10px; }
-  .cinema-source-chip { max-width: 122px; padding: 5px 8px; font-size: 11px; }
-  .cinema-source-chip-txt { max-width: 88px; }
-  .cinema-source-sheet-backdrop { align-items: flex-end; justify-content: center; padding: 0; }
-  .cinema-source-sheet { width: 100%; max-height: 68vh; border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .cinema-topbar-actions { gap: 5px; }
+  .cinema-source-chip { max-width: 148px; padding: 5px 8px; font-size: 11px; }
+  .cinema-source-chip-txt { max-width: 96px; }
+  .cinema-source-sheet { top: auto; left: 0; right: 0; bottom: 0; width: 100%; max-height: 68vh; border-radius: 18px 18px 0 0; border-left: 0; border-right: 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   .cinema-source-sheet-grabber { display: block; }
   .cinema-player-controls-bar { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
   .cinema-ep-still { width: 106px; height: 62px; }

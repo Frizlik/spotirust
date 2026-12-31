@@ -5755,6 +5755,7 @@ if (!window.__spEscFsBound) {
 
     let cur_page = state.current_page();
     let is_cinema = cur_page == Page::Cinema;
+    let is_cinema_player = *state.cinema_player_open.read();
     let cur_theme = state.ui_theme.read().clone();
     let bg_clip_on = *state.bg_clip_ui_enabled.read();
     let ui_trans = (*state.ui_transparency_pct.read()).min(85);
@@ -5786,6 +5787,9 @@ if (!window.__spEscFsBound) {
     }
     if is_cinema {
         shell_class.push_str(" cinema-mode");
+    }
+    if is_cinema_player {
+        shell_class.push_str(" cinema-player-open");
     }
 
     rsx! {
@@ -5824,8 +5828,10 @@ if (!window.__spEscFsBound) {
                 }
             }
 
-            // 1. ВЕРХНЯЯ ПАНЕЛЬ (64px)
-            Topbar {}
+            // 1. ВЕРХНЯЯ ПАНЕЛЬ (64px) — полностью скрыта при открытом видеоплеере «Кино»
+            if !is_cinema_player {
+                Topbar {}
+            }
 
             // 2. 3-КОЛОНОЧНОЕ РАБОЧЕЕ ПРОСТРАНСТВО (gap 8px на #000000)
             div { class: "workspace",
