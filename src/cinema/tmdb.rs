@@ -913,12 +913,27 @@ pub async fn fetch_detail(api_key: &str, item: &CinemaItem) -> Result<CinemaDeta
                     .to_string();
             }
         }
-        let imdb_id = primary
+        let mut imdb_id = primary
             .pointer("/external_ids/imdb_id")
             .or_else(|| primary.get("imdb_id"))
+            .or_else(|| en_val.as_ref().and_then(|ev| ev.pointer("/external_ids/imdb_id")))
+            .or_else(|| en_val.as_ref().and_then(|ev| ev.get("imdb_id")))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        if imdb_id.is_none() {
+            // Отдельный фолбэк-запрос `/{kind}/{id}/external_ids` (особенно важно для `/tv/{id}`)
+            let ext_ep = format!("/{kind}/{}/external_ids", item.id);
+            if let Ok(ext_val) = tmdb_get_json(api_key, &ext_ep).await {
+                imdb_id = ext_val
+                    .get("imdb_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+        }
         merged_item.imdb_id = imdb_id.clone();
 
         let runtime_min = primary

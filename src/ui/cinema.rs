@@ -105,6 +105,7 @@ pub fn CinemaView() -> Element {
     let mut modal_provider_urls = use_signal(move || state.cinema_provider_url.read().clone());
     let mut modal_providers_list_url =
         use_signal(move || state.cinema_providers_url.read().clone());
+    let mut remote_providers_preview = use_signal(resolver::cached_remote_providers);
     let mut failed_ep_stills = use_signal(HashSet::<String>::new);
 
     let mut active_playback = use_signal(|| Option::<ActiveCinemaPlayback>::None);
@@ -145,6 +146,7 @@ pub fn CinemaView() -> Element {
         let providers_url = state.cinema_providers_url.read().clone();
         spawn(async move {
             let _ = resolver::refresh_remote_providers(&providers_url).await;
+            remote_providers_preview.set(resolver::cached_remote_providers());
         });
     });
 
@@ -258,6 +260,9 @@ pub fn CinemaView() -> Element {
         spawn(async move {
             match resolver::resolve_cinema_stream_ex(req, &prov, &prov_list, ru_only).await {
                 Ok(stream) => {
+                    if let Some(ref warn) = stream.api_warning {
+                        state.show_toast(warn.clone(), true);
+                    }
                     let initial_is_iframe = stream.primary_is_iframe
                         || stream.sources.first().map(|s| s.is_iframe).unwrap_or(false);
                     let url_js = serde_json::to_string(&stream.primary_url)
@@ -1148,6 +1153,7 @@ pub fn CinemaView() -> Element {
                                                 onclick: move |_| {
                                                     modal_provider_urls.set(state.cinema_provider_url.read().clone());
                                                     modal_providers_list_url.set(state.cinema_providers_url.read().clone());
+                                                    remote_providers_preview.set(resolver::cached_remote_providers());
                                                     custom_stream_open.set(true);
                                                 },
                                                 SettingsIcon { size: 15 }
@@ -1185,6 +1191,26 @@ pub fn CinemaView() -> Element {
                                                         placeholder: "URL списка провайдеров (опционально — текстовый файл, по URL на строку)",
                                                         value: "{modal_providers_list_url}",
                                                         oninput: move |e| modal_providers_list_url.set(e.value()),
+                                                    }
+                                                    {
+                                                        let rem_list = remote_providers_preview.read().clone();
+                                                        let api_cnt = rem_list.iter().filter(|l| {
+                                                            let low = l.trim().to_ascii_lowercase();
+                                                            low.starts_with("api:") || low.starts_with("json:")
+                                                        }).count();
+                                                        let preview_txt = rem_list.join("\n");
+                                                        rsx! {
+                                                            div { style: "font-size:11.5px;color:var(--text-subdued);background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px 10px;",
+                                                                div { style: "font-weight:700;color:#d6d6de;margin-bottom:4px;",
+                                                                    "Загруженный список: {rem_list.len()} шт. (RU api: {api_cnt})"
+                                                                }
+                                                                if !rem_list.is_empty() {
+                                                                    pre { style: "margin:0;white-space:pre-wrap;word-break:break-all;font-family:monospace;font-size:11px;max-height:84px;overflow-y:auto;color:#a8b3c2;",
+                                                                        "{preview_txt}"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                     div { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 2px;",
                                                         div {
@@ -1229,6 +1255,7 @@ pub fn CinemaView() -> Element {
                                                                                     format!("Рабочих: {}, удалено мёртвых: {}", rep.alive_count, rep.removed_count),
                                                                                     false,
                                                                                 );
+                                                                                remote_providers_preview.set(resolver::cached_remote_providers());
                                                                             }
                                                                         }
                                                                         Err(e) => state.show_toast(e, true),
@@ -1251,7 +1278,15 @@ pub fn CinemaView() -> Element {
                                                                 let u = modal_providers_list_url.read().clone();
                                                                 spawn(async move {
                                                                     match resolver::refresh_remote_providers(&u).await {
-                                                                        Ok(n) => state.show_toast(format!("Список провайдеров обновлён: {n} шт."), false),
+                                                                        Ok(n) => {
+                                                                            let rem = resolver::cached_remote_providers();
+                                                                            let api_n = rem.iter().filter(|l| {
+                                                                                let low = l.trim().to_ascii_lowercase();
+                                                                                low.starts_with("api:") || low.starts_with("json:")
+                                                                            }).count();
+                                                                            remote_providers_preview.set(rem);
+                                                                            state.show_toast(format!("Список обновлён: {n} шт. (api: {api_n})"), false);
+                                                                        }
                                                                         Err(e) => state.show_toast(e, true),
                                                                     }
                                                                 });

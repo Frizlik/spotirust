@@ -574,6 +574,27 @@ pub fn SettingsView() -> Element {
                             value: "{cinema_list_url_input}",
                             oninput: move |e| cinema_list_url_input.set(e.value()),
                         }
+                        {
+                            let _ = *cache_tick.read();
+                            let rem_list = crate::cinema::resolver::cached_remote_providers();
+                            let api_cnt = rem_list.iter().filter(|l| {
+                                let low = l.trim().to_ascii_lowercase();
+                                low.starts_with("api:") || low.starts_with("json:")
+                            }).count();
+                            let preview_txt = rem_list.join("\n");
+                            rsx! {
+                                div { style: "font-size:11.5px;color:var(--text-subdued);background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px 10px;",
+                                    div { style: "font-weight:700;color:#d6d6de;margin-bottom:4px;",
+                                        "Загруженный удалённый список: {rem_list.len()} шт. (RU api: {api_cnt})"
+                                    }
+                                    if !rem_list.is_empty() {
+                                        pre { style: "margin:0;white-space:pre-wrap;word-break:break-all;font-family:monospace;font-size:11px;max-height:92px;overflow-y:auto;color:#a8b3c2;",
+                                            "{preview_txt}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         div { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;",
                             button {
                                 class: "pill",
@@ -582,7 +603,16 @@ pub fn SettingsView() -> Element {
                                     let u = cinema_list_url_input.read().clone();
                                     spawn(async move {
                                         match crate::cinema::resolver::refresh_remote_providers(&u).await {
-                                            Ok(n) => state.show_toast(format!("Список провайдеров обновлён: {n} шт."), false),
+                                            Ok(n) => {
+                                                let rem = crate::cinema::resolver::cached_remote_providers();
+                                                let api_n = rem.iter().filter(|l| {
+                                                    let low = l.trim().to_ascii_lowercase();
+                                                    low.starts_with("api:") || low.starts_with("json:")
+                                                }).count();
+                                                let next = cache_tick.read().wrapping_add(1);
+                                                cache_tick.set(next);
+                                                state.show_toast(format!("Список обновлён: {n} шт. (api: {api_n})"), false);
+                                            }
                                             Err(e) => state.show_toast(e, true),
                                         }
                                     });
@@ -612,6 +642,8 @@ pub fn SettingsView() -> Element {
                                                             state.cinema_region.read().clone(),
                                                         );
                                                     }
+                                                    let next = cache_tick.read().wrapping_add(1);
+                                                    cache_tick.set(next);
                                                     state.show_toast(
                                                         format!("Готово: рабочих {}, удалено мёртвых: {}", rep.alive_count, rep.removed_count),
                                                         false,
