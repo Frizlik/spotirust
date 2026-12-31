@@ -1075,7 +1075,7 @@ impl AppState {
                                 "[Preload] ready track=\"{} - {}\" id={} dir=next provider={}",
                                 tr.artist, tr.title, tr.id, next_sourced.provider
                             );
-                            state.preload_next_audio(&next_sourced, gen, &tr.id);
+                            state.preload_next_audio(&next_sourced, gen, &tr.id, &tr.album_name);
                         }
 
                         if let Some(seed_tr) = cur_for_tail {
@@ -1163,7 +1163,7 @@ impl AppState {
                         );
                         next_badge_sig.set(badge.to_string());
                         preloaded_id_sig.set(first_more.id.clone());
-                        state.preload_next_audio(&next_sourced, gen, &first_more.id);
+                        state.preload_next_audio(&next_sourced, gen, &first_more.id, &first_more.album_name);
                     }
                 });
                 preload_slot.set(task);
@@ -3131,10 +3131,17 @@ impl AppState {
         {
             let _ = (resolve_ms, tid_json);
             let dur = sourced.duration_sec as f64;
+            let album = self
+                .current_track
+                .read()
+                .as_ref()
+                .map(|t| t.album_name.clone())
+                .unwrap_or_default();
             crate::ios_audio_engine::play_track(
                 sourced.stream_url.clone(),
                 gen,
                 track_id.to_string(),
+                album,
                 dur,
                 resume_sec,
             );
@@ -3173,6 +3180,7 @@ impl AppState {
         sourced: &audio_source::SourcedTrack,
         gen: u64,
         track_id: &str,
+        album_name: &str,
     ) {
         #[cfg(target_os = "ios")]
         {
@@ -3180,11 +3188,13 @@ impl AppState {
             crate::ios_audio_engine::preload_next(
                 sourced.stream_url.clone(),
                 track_id.to_string(),
+                album_name.to_string(),
                 sourced.duration_sec as f64,
             );
         }
         #[cfg(not(target_os = "ios"))]
         {
+            let _ = album_name;
             if let (Ok(njson), Ok(tid_json)) = (
                 serde_json::to_string(sourced),
                 serde_json::to_string(track_id),

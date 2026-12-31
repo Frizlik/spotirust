@@ -19,7 +19,12 @@ pub const MIN_BPM: f32 = 70.0;
 pub const MAX_BPM: f32 = 175.0;
 const HOP_MS: f32 = 10.0;
 const RMS_FRAME_MS: f32 = 20.0;
+const VOCAL_WIN_MS: f32 = 250.0;
 const SILENCE_MIN_SKIP_SEC: f64 = 0.5;
+const VOCAL_INTRO_SCAN_SEC: f64 = 8.0;
+const VOCAL_TAIL_SCAN_SEC: f64 = 10.0;
+const VOCAL_CLEAN_INTRO_MIN_SEC: f64 = 2.5;
+const VOCAL_MID_RATIO_THRESH: f32 = 0.22;
 
 /// Результат анализа PCM-окна (хвоста уходящего или начала входящего трека).
 #[derive(Clone, Debug)]
@@ -34,6 +39,16 @@ pub struct BeatAnalysis {
     pub entry_sec: f64,
     /// Начало тихого аутро (в секундах от начала окна; меньше `window_dur_sec`, если хвост тихий > 0.5 с).
     pub outro_sec: f64,
+    /// Последняя секунда конца 0.25 с окна в хвосте, где активна речь/вокал (`0.0`, если не найдено).
+    pub vocal_end_sec: f64,
+    /// Первая секунда начала 0.25 с окна в первых 8 с с активным вокалом/речью.
+    pub vocal_start_sec: f64,
+    /// `true`, если в начале трека есть чистое инструментальное вступление >= 2.5 с без вокала/речи.
+    pub has_clean_intro: bool,
+    /// `true`, если в последние 5 с до `outro_sec` в хвосте активен вокал/речь.
+    pub tail_has_vocal: bool,
+    /// Средняя доля энергии в речевом диапазоне (300–3400 Гц) по вокально-активным окнам.
+    pub avg_mid_ratio: f32,
     /// Полная длительность проанализированного окна в секундах.
     pub window_dur_sec: f64,
 }
@@ -46,8 +61,240 @@ impl Default for BeatAnalysis {
             beat_timestamps: Vec::new(),
             entry_sec: 0.0,
             outro_sec: 0.0,
+            vocal_end_sec: 0.0,
+            vocal_start_sec: 0.0,
+            has_clean_intro: true,
+            tail_has_vocal: false,
+            avg_mid_ratio: 0.0,
             window_dur_sec: 0.0,
         }
+    }
+}
+
+/// Двухкаскадный полосовой фильтр речевого/вокального диапазона (~300–3400 Гц)
+/// на базе 1-pole HPF (2 каскада на 300 Гц) + 1-pole LPF (2 каскада на 3400 Гц).
+struct VocalBandpassFilter {
+    alpha_hp: f32,
+    alpha_lp: f32,
+    hp1_x: f32,
+    hp1_y: f32,
+    hp2_x: f32,
+    hp2_y: f32,
+    lp1: f32,
+    lp2: f32,
+}
+
+impl VocalBandpassFilter {
+    fn new(sample_rate: f32) -> Self {
+        let dt = 1.0 / sample_rate.max(8_000.0);
+        let rc_hp = 1.0 / (2.0 * PI * 300.0);
+        let alpha_hp = rc_hp / (rc_hp + dt);
+        let rc_lp = 1.0 / (2.0 * PI * 3400.0);
+        let alpha_lp = dt / (rc_lp + dt);
+        Self {
+            alpha_hp,
+            alpha_lp,
+            hp1_x: 0.0,
+            hp1_y: 0.0,
+            hp2_x: 0.0,
+            hp2_y: 0.0,
+            lp1: 0.0,
+            lp2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, m: f32) -> f32 {
+        let hp1 = self.alpha_hp * (self.hp1_y + m - self.hp1_x);
+        self.hp1_x = m;
+        self.hp1_y = hp1;
+
+        let hp2 = self.alpha_hp * (self.hp2_y + hp1 - self.hp2_x);
+        self.hp2_x = hp1;
+        self.hp2_y = hp2;
+
+        self.lp1 += self.alpha_lp * (hp2 - self.lp1);
+        self.lp2 += self.alpha_lp * (self.lp1 - self.lp2);
+        self.lp2
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VocalWindowStat {
+    start_sec: f64,
+    end_sec: f64,
+    rms_full: f32,
+    rms_vocal: f32,
+    mid_ratio: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VocalSummary {
+    vocal_end_sec: f64,
+    vocal_start_sec: f64,
+    has_clean_intro: bool,
+    tail_has_vocal: bool,
+    avg_mid_ratio: f32,
+}
+
+#[inline]
+fn is_vocal_window_active(rms_full: f32, rms_vocal: f32, mid_ratio: f32, ref_rms: f32) -> bool {
+    let full_thresh = (ref_rms * 0.16).max(0.008);
+    let vocal_thresh = (ref_rms * 0.10).max(0.005);
+    rms_full >= full_thresh && rms_vocal >= vocal_thresh && mid_ratio >= VOCAL_MID_RATIO_THRESH
+}
+
+fn summarize_vocal_windows(
+    windows: &[VocalWindowStat],
+    outro_sec: f64,
+    window_dur_sec: f64,
+) -> VocalSummary {
+    let default_start = window_dur_sec.min(VOCAL_INTRO_SCAN_SEC);
+    if windows.is_empty() {
+        return VocalSummary {
+            vocal_end_sec: 0.0,
+            vocal_start_sec: default_start,
+            has_clean_intro: true,
+            tail_has_vocal: false,
+            avg_mid_ratio: 0.0,
+        };
+    }
+
+    let mut non_silent: Vec<f32> = windows
+        .iter()
+        .map(|w| w.rms_full)
+        .filter(|&v| v > 1e-4)
+        .collect();
+    if non_silent.is_empty() {
+        return VocalSummary {
+            vocal_end_sec: 0.0,
+            vocal_start_sec: default_start,
+            has_clean_intro: true,
+            tail_has_vocal: false,
+            avg_mid_ratio: 0.0,
+        };
+    }
+    non_silent.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let ref_idx = ((non_silent.len() as f32) * 0.85) as usize;
+    let ref_rms = non_silent[ref_idx.min(non_silent.len() - 1)];
+
+    let mut active_ratio_sum = 0.0f32;
+    let mut active_count = 0usize;
+    let mut vocal_start_opt: Option<f64> = None;
+    let mut vocal_end_sec = 0.0f64;
+    let tail_scan_start = (window_dur_sec - VOCAL_TAIL_SCAN_SEC).max(0.0);
+
+    for w in windows {
+        let active = is_vocal_window_active(w.rms_full, w.rms_vocal, w.mid_ratio, ref_rms);
+        if active {
+            active_ratio_sum += w.mid_ratio;
+            active_count += 1;
+            if vocal_start_opt.is_none() && w.start_sec < VOCAL_INTRO_SCAN_SEC {
+                vocal_start_opt = Some(w.start_sec);
+            }
+        }
+    }
+
+    for w in windows.iter().rev() {
+        if w.end_sec <= tail_scan_start {
+            break;
+        }
+        if is_vocal_window_active(w.rms_full, w.rms_vocal, w.mid_ratio, ref_rms) {
+            vocal_end_sec = w.end_sec;
+            break;
+        }
+    }
+
+    let vocal_start_sec = vocal_start_opt.unwrap_or(default_start);
+    let has_clean_intro = vocal_start_sec >= VOCAL_CLEAN_INTRO_MIN_SEC;
+    let tail_has_vocal = vocal_end_sec > 0.0 && vocal_end_sec >= (outro_sec - 5.0).max(0.0);
+    let avg_mid_ratio = if active_count > 0 {
+        active_ratio_sum / (active_count as f32)
+    } else {
+        0.0
+    };
+
+    VocalSummary {
+        vocal_end_sec,
+        vocal_start_sec,
+        has_clean_intro,
+        tail_has_vocal,
+        avg_mid_ratio,
+    }
+}
+
+/// Потоковый детектор вокала/речи (300–3400 Гц, окна 0.25 с) для живого мониторинга
+/// финальных ~10–12 с уходящего трека прямо из `stream_decoder_loop` без лишних аллокаций.
+pub struct StreamingVocalDetector {
+    sample_rate: u32,
+    win_samples: usize,
+    filter: VocalBandpassFilter,
+    full_acc: f64,
+    vocal_acc: f64,
+    win_cnt: usize,
+    cur_sec: f64,
+    ref_rms: f32,
+}
+
+impl StreamingVocalDetector {
+    pub fn new(sample_rate: u32, start_sec: f64) -> Self {
+        let sr = sample_rate.max(8_000);
+        let win_samples = ((sr as f32 * (VOCAL_WIN_MS / 1000.0)).round() as usize).max(256);
+        Self {
+            sample_rate: sr,
+            win_samples,
+            filter: VocalBandpassFilter::new(sr as f32),
+            full_acc: 0.0,
+            vocal_acc: 0.0,
+            win_cnt: 0,
+            cur_sec: start_sec.max(0.0),
+            ref_rms: 0.05,
+        }
+    }
+
+    /// Обрабатывает чанк interleaved stereo `f32` PCM.
+    /// При завершении очередного 0.25 с окна возвращает `Some((window_end_sec, is_vocal, mid_ratio))`.
+    pub fn push_stereo(&mut self, interleaved: &[f32]) -> Option<(f64, bool, f32)> {
+        let frames = interleaved.len() / 2;
+        if frames == 0 {
+            return None;
+        }
+        let mut last_event: Option<(f64, bool, f32)> = None;
+        let win_dur = (self.win_samples as f64) / (self.sample_rate as f64);
+
+        for i in 0..frames {
+            let m = 0.5 * (interleaved[i * 2] + interleaved[i * 2 + 1]);
+            let v = self.filter.process(m);
+            self.full_acc += (m as f64) * (m as f64);
+            self.vocal_acc += (v as f64) * (v as f64);
+            self.win_cnt += 1;
+
+            if self.win_cnt == self.win_samples {
+                let e_full = self.full_acc / (self.win_samples as f64);
+                let e_vocal = self.vocal_acc / (self.win_samples as f64);
+                let rms_full = e_full.sqrt() as f32;
+                let rms_vocal = e_vocal.sqrt() as f32;
+                let mid_ratio = (e_vocal / (e_full + 1e-12)) as f32;
+
+                // Скользящий опорный RMS (быстрая атака, медленный спад; пол 0.05)
+                if rms_full > self.ref_rms {
+                    self.ref_rms = 0.35 * rms_full + 0.65 * self.ref_rms;
+                } else if rms_full > 0.005 {
+                    self.ref_rms = (0.04 * rms_full + 0.96 * self.ref_rms).max(0.05);
+                }
+
+                let is_vocal = is_vocal_window_active(rms_full, rms_vocal, mid_ratio, self.ref_rms);
+                self.cur_sec += win_dur;
+                self.full_acc = 0.0;
+                self.vocal_acc = 0.0;
+                self.win_cnt = 0;
+
+                if is_vocal || last_event.is_none() {
+                    last_event = Some((self.cur_sec, is_vocal, mid_ratio));
+                }
+            }
+        }
+        last_event
     }
 }
 
@@ -157,6 +404,14 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
     let num_rms_frames = total_frames / rms_frame_samples;
     let mut rms_vals = Vec::with_capacity(num_rms_frames);
 
+    let vocal_win_samples = ((sr * (VOCAL_WIN_MS / 1000.0)).round() as usize).max(256);
+    let mut vocal_filter = VocalBandpassFilter::new(sr);
+    let mut vocal_windows = Vec::with_capacity((total_frames / vocal_win_samples) + 1);
+    let mut vocal_full_acc = 0.0f64;
+    let mut vocal_band_acc = 0.0f64;
+    let mut vocal_cnt = 0usize;
+    let mut vocal_win_idx = 0usize;
+
     let mut log_energy = Vec::with_capacity(num_hops);
     let mut hp_prev_x = 0.0f32;
     let mut hp_prev_y = 0.0f32;
@@ -183,8 +438,12 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
         lp1 += alpha_lp * (hp - lp1);
         lp2 += alpha_lp * (lp1 - lp2);
 
+        // Vocal/speech bandpass 300–3400 Hz
+        let v_band = vocal_filter.process(m);
+
         let m_sq = (m as f64) * (m as f64);
         let lp_sq = (lp2 as f64) * (lp2 as f64);
+        let vb_sq = (v_band as f64) * (v_band as f64);
 
         hop_low_acc += lp_sq;
         hop_full_acc += m_sq;
@@ -206,10 +465,32 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
             rms_acc = 0.0;
             rms_cnt = 0;
         }
+
+        vocal_full_acc += m_sq;
+        vocal_band_acc += vb_sq;
+        vocal_cnt += 1;
+        if vocal_cnt == vocal_win_samples {
+            let e_full = vocal_full_acc / (vocal_win_samples as f64);
+            let e_vocal = vocal_band_acc / (vocal_win_samples as f64);
+            let start_sec = (vocal_win_idx * vocal_win_samples) as f64 / (sr as f64);
+            let end_sec = ((vocal_win_idx + 1) * vocal_win_samples) as f64 / (sr as f64);
+            vocal_windows.push(VocalWindowStat {
+                start_sec,
+                end_sec,
+                rms_full: e_full.sqrt() as f32,
+                rms_vocal: e_vocal.sqrt() as f32,
+                mid_ratio: (e_vocal / (e_full + 1e-12)) as f32,
+            });
+            vocal_full_acc = 0.0;
+            vocal_band_acc = 0.0;
+            vocal_cnt = 0;
+            vocal_win_idx += 1;
+        }
     }
 
-    // 2. Детекция тихого интро (`entry_sec`) и тихого аутро (`outro_sec`) по RMS
+    // 2. Детекция тихого интро (`entry_sec`), тихого аутро (`outro_sec`) и речевой/вокальной активности
     let (entry_sec, outro_sec) = detect_intro_outro(&rms_vals, RMS_FRAME_MS / 1000.0, window_dur_sec);
+    let vocal = summarize_vocal_windows(&vocal_windows, outro_sec, window_dur_sec);
 
     // 3. Сглаживание energy-огибающей (2 прохода [0.25, 0.5, 0.25]) подавляет алиасинг
     //    бинауральных биений устойчивых аккордов/пэдов (> 25 Гц), сохраняя ритмические атаки (1–5 Гц).
@@ -254,6 +535,11 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
             beat_timestamps: Vec::new(),
             entry_sec,
             outro_sec,
+            vocal_end_sec: vocal.vocal_end_sec,
+            vocal_start_sec: vocal.vocal_start_sec,
+            has_clean_intro: vocal.has_clean_intro,
+            tail_has_vocal: vocal.tail_has_vocal,
+            avg_mid_ratio: vocal.avg_mid_ratio,
             window_dur_sec,
         };
     }
@@ -268,6 +554,11 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
             beat_timestamps: Vec::new(),
             entry_sec,
             outro_sec,
+            vocal_end_sec: vocal.vocal_end_sec,
+            vocal_start_sec: vocal.vocal_start_sec,
+            has_clean_intro: vocal.has_clean_intro,
+            tail_has_vocal: vocal.tail_has_vocal,
+            avg_mid_ratio: vocal.avg_mid_ratio,
             window_dur_sec,
         };
     }
@@ -402,6 +693,11 @@ pub fn analyze_pcm_stereo(interleaved_stereo: &[f32], sample_rate: u32) -> BeatA
         beat_timestamps,
         entry_sec,
         outro_sec,
+        vocal_end_sec: vocal.vocal_end_sec,
+        vocal_start_sec: vocal.vocal_start_sec,
+        has_clean_intro: vocal.has_clean_intro,
+        tail_has_vocal: vocal.tail_has_vocal,
+        avg_mid_ratio: vocal.avg_mid_ratio,
         window_dur_sec,
     }
 }
@@ -585,5 +881,78 @@ mod tests {
         let (adj2, ratio2) = match_bpm_ratio(120.0, 128.0);
         assert!((adj2 - 128.0).abs() < 1e-4);
         assert!((ratio2 - (120.0 / 128.0)).abs() < 1e-4);
+    }
+
+    fn overlay_vocal_band(pcm: &mut [f32], sr: u32, start_sec: f32, end_sec: f32, amp: f32) {
+        let total = pcm.len() / 2;
+        let s_idx = ((start_sec * sr as f32) as usize).min(total);
+        let e_idx = ((end_sec * sr as f32) as usize).min(total);
+        for i in s_idx..e_idx {
+            let t = (i as f32) / (sr as f32);
+            // Модуляция огибающей речи (~4 Гц слогов) в речевом диапазоне 600–2100 Гц
+            let env = 0.55 + 0.45 * (2.0 * PI * 4.0 * t).sin().abs();
+            let v = amp
+                * env
+                * (0.45 * (2.0 * PI * 600.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 1200.0 * t).sin()
+                    + 0.20 * (2.0 * PI * 2100.0 * t).sin());
+            pcm[i * 2] += v;
+            pcm[i * 2 + 1] += v;
+        }
+    }
+
+    #[test]
+    fn detects_vocal_speech_in_tail_and_short_vocal_intro() {
+        let sr = 44_100u32;
+
+        // 1. Хвост: 12 с трек с бочкой 120 BPM + речевой диапазон 7.0..11.0 с, тишина 11.0..12.0 с
+        let mut tail_pcm = make_click_track(120.0, 12.0, 0.0, 0.0, 1.0, sr);
+        overlay_vocal_band(&mut tail_pcm, sr, 7.0, 11.0, 0.45);
+        let tail_an = analyze_pcm_stereo(&tail_pcm, sr);
+        assert!(tail_an.tail_has_vocal, "expected tail_has_vocal=true, got {tail_an:?}");
+        assert!(
+            (10.5..=11.5).contains(&tail_an.vocal_end_sec),
+            "expected vocal_end_sec near 11.0s, got {:.2}s",
+            tail_an.vocal_end_sec
+        );
+        assert!(tail_an.avg_mid_ratio >= VOCAL_MID_RATIO_THRESH);
+
+        // 2. Короткое вокальное интро: голос/эдлиб начинается на 0.5 с
+        let mut short_intro = make_click_track(120.0, 12.0, 0.0, 0.0, 0.0, sr);
+        overlay_vocal_band(&mut short_intro, sr, 0.5, 8.0, 0.45);
+        let short_an = analyze_pcm_stereo(&short_intro, sr);
+        assert!(
+            short_an.vocal_start_sec < 2.5,
+            "expected vocal_start_sec < 2.5s, got {:.2}s",
+            short_an.vocal_start_sec
+        );
+        assert!(!short_an.has_clean_intro, "expected has_clean_intro=false");
+
+        // 3. Чистое инструментальное интро: только бочка 0.0..4.5 с, вокал с 4.5 с
+        let mut clean_intro = make_click_track(120.0, 12.0, 0.0, 0.0, 0.0, sr);
+        overlay_vocal_band(&mut clean_intro, sr, 4.5, 10.0, 0.45);
+        let clean_an = analyze_pcm_stereo(&clean_intro, sr);
+        assert!(
+            clean_an.vocal_start_sec >= 3.5,
+            "expected vocal_start_sec >= 3.5s, got {:.2}s",
+            clean_an.vocal_start_sec
+        );
+        assert!(clean_an.has_clean_intro, "expected has_clean_intro=true");
+
+        // 4. Разговорное аутро/скит без ударных (500–2500 Гц, без бочки)
+        let mut skit_pcm = vec![0.0f32; (sr as usize) * 12 * 2];
+        overlay_vocal_band(&mut skit_pcm, sr, 1.0, 10.5, 0.40);
+        let skit_an = analyze_pcm_stereo(&skit_pcm, sr);
+        assert!(
+            skit_an.confidence < 0.45,
+            "spoken skit without beat should have low confidence, got {:.2}",
+            skit_an.confidence
+        );
+        assert!(skit_an.tail_has_vocal, "spoken skit must mark tail_has_vocal=true");
+        assert!(
+            skit_an.vocal_end_sec > 8.0,
+            "expected vocal_end_sec > 8.0s, got {:.2}s",
+            skit_an.vocal_end_sec
+        );
     }
 }

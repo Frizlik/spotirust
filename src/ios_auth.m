@@ -353,6 +353,7 @@ void spotirust_ios_media_set_track_playback_ex(
     _Atomic float _deckVolume[2];
     _Atomic float _deckRate[2];
     _Atomic float _deckLowEqDb[2];
+    _Atomic float _deckMidEqDb[2];
     _Atomic int _primaryDeck;
     _Atomic uint64_t _seekGen;
     _Atomic double _seekGuardUntil;
@@ -366,6 +367,7 @@ void spotirust_ios_media_set_track_playback_ex(
 - (void)setVolume:(float)vol forDeck:(int)deck;
 - (void)setRate:(float)rate forDeck:(int)deck;
 - (void)setLowEq:(float)gainDb forDeck:(int)deck;
+- (void)setMidEq:(float)gainDb forDeck:(int)deck;
 - (void)pauseEngineByUser:(BOOL)byUser;
 - (void)resumeEngine;
 - (void)stopDeck:(int)deck;
@@ -413,6 +415,7 @@ void spotirust_ios_media_set_track_playback_ex(
             atomic_init(&_deckVolume[i], 1.0f);
             atomic_init(&_deckRate[i], 1.0f);
             atomic_init(&_deckLowEqDb[i], 0.0f);
+            atomic_init(&_deckMidEqDb[i], 0.0f);
         }
     }
     return self;
@@ -458,13 +461,20 @@ void spotirust_ios_media_set_track_playback_ex(
             tp.rate = atomic_load_explicit(&self->_deckRate[i], memory_order_acquire);
             tp.pitch = 0.0f;
 
-            AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
+            AVAudioUnitEQ *eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:2];
             AVAudioUnitEQFilterParameters *lowBand = eq.bands[0];
             lowBand.filterType = AVAudioUnitEQFilterTypeLowShelf;
             lowBand.frequency = 150.0f;
             lowBand.bandwidth = 1.0f;
             lowBand.gain = atomic_load_explicit(&self->_deckLowEqDb[i], memory_order_acquire);
             lowBand.bypass = NO;
+
+            AVAudioUnitEQFilterParameters *midBand = eq.bands[1];
+            midBand.filterType = AVAudioUnitEQFilterTypeParametric;
+            midBand.frequency = 1500.0f;
+            midBand.bandwidth = 1.2f;
+            midBand.gain = atomic_load_explicit(&self->_deckMidEqDb[i], memory_order_acquire);
+            midBand.bypass = NO;
 
             [self->_engine attachNode:player];
             [self->_engine attachNode:tp];
@@ -525,6 +535,7 @@ void spotirust_ios_media_set_track_playback_ex(
                     self->_timePitches[(NSUInteger)i].rate = atomic_load_explicit(&self->_deckRate[i], memory_order_acquire);
                     self->_timePitches[(NSUInteger)i].pitch = 0.0f;
                     self->_eqs[(NSUInteger)i].bands[0].gain = atomic_load_explicit(&self->_deckLowEqDb[i], memory_order_acquire);
+                    self->_eqs[(NSUInteger)i].bands[1].gain = atomic_load_explicit(&self->_deckMidEqDb[i], memory_order_acquire);
                     if (!p.isPlaying) {
                         [p play];
                     }
@@ -573,10 +584,12 @@ void spotirust_ios_media_set_track_playback_ex(
     float vol = atomic_load_explicit(&_deckVolume[deck], memory_order_acquire);
     float rate = atomic_load_explicit(&_deckRate[deck], memory_order_acquire);
     float lowDb = atomic_load_explicit(&_deckLowEqDb[deck], memory_order_acquire);
+    float midDb = atomic_load_explicit(&_deckMidEqDb[deck], memory_order_acquire);
     player.volume = vol;
     _timePitches[(NSUInteger)deck].rate = rate;
     _timePitches[(NSUInteger)deck].pitch = 0.0f;
     _eqs[(NSUInteger)deck].bands[0].gain = lowDb;
+    _eqs[(NSUInteger)deck].bands[1].gain = midDb;
 
     atomic_store_explicit(&_deckActive[deck], YES, memory_order_release);
 
@@ -721,6 +734,15 @@ void spotirust_ios_media_set_track_playback_ex(
     }
 }
 
+- (void)setMidEq:(float)gainDb forDeck:(int)deck {
+    if (deck < 0 || deck > 1) return;
+    float clamped = gainDb < -24.0f ? -24.0f : (gainDb > 12.0f ? 12.0f : gainDb);
+    atomic_store_explicit(&_deckMidEqDb[deck], clamped, memory_order_release);
+    if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
+        _eqs[(NSUInteger)deck].bands[1].gain = clamped;
+    }
+}
+
 - (void)pauseEngineByUser:(BOOL)byUser {
     if (byUser) {
         atomic_store_explicit(&_userPaused, YES, memory_order_release);
@@ -784,10 +806,12 @@ void spotirust_ios_media_set_track_playback_ex(
     atomic_store_explicit(&_pendingBuffers[deck], 0, memory_order_release);
     atomic_store_explicit(&_queuedFrames[deck], 0, memory_order_release);
     atomic_store_explicit(&_playedFrames[deck], 0, memory_order_release);
+    atomic_store_explicit(&_deckMidEqDb[deck], 0.0f, memory_order_release);
     if (![self hasAnyActiveDeck]) {
         atomic_store_explicit(&_shouldBeRunning, NO, memory_order_release);
     }
     if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
+        _eqs[(NSUInteger)deck].bands[1].gain = 0.0f;
         [_players[(NSUInteger)deck] stop];
     }
 }
@@ -799,11 +823,13 @@ void spotirust_ios_media_set_track_playback_ex(
         atomic_store_explicit(&_pendingBuffers[i], 0, memory_order_release);
         atomic_store_explicit(&_queuedFrames[i], 0, memory_order_release);
         atomic_store_explicit(&_playedFrames[i], 0, memory_order_release);
+        atomic_store_explicit(&_deckMidEqDb[i], 0.0f, memory_order_release);
     }
     atomic_store_explicit(&_shouldBeRunning, NO, memory_order_release);
     atomic_store_explicit(&_wasPlayingBeforeInterruption, NO, memory_order_release);
     if (atomic_load_explicit(&_graphBuilt, memory_order_acquire)) {
         for (int i = 0; i < 2; i++) {
+            _eqs[(NSUInteger)i].bands[1].gain = 0.0f;
             [_players[(NSUInteger)i] stop];
         }
     }
@@ -1481,6 +1507,10 @@ void spotirust_engine_set_rate(int deck, float rate) {
 
 void spotirust_engine_set_low_eq(int deck, float gain_db) {
     [[SpotiRustDualDeckEngine shared] setLowEq:gain_db forDeck:deck];
+}
+
+void spotirust_engine_set_mid_eq(int deck, float gain_db) {
+    [[SpotiRustDualDeckEngine shared] setMidEq:gain_db forDeck:deck];
 }
 
 void spotirust_engine_pause(void) {

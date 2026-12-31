@@ -141,6 +141,7 @@ mod ffi {
         fn spotirust_engine_set_volume(deck: c_int, vol: f32);
         fn spotirust_engine_set_rate(deck: c_int, rate: f32);
         fn spotirust_engine_set_low_eq(deck: c_int, gain_db: f32);
+        fn spotirust_engine_set_mid_eq(deck: c_int, gain_db: f32);
         fn spotirust_engine_pause();
         fn spotirust_engine_resume();
         fn spotirust_engine_stop_deck(deck: c_int);
@@ -219,6 +220,17 @@ mod ffi {
         #[cfg(target_os = "ios")]
         unsafe {
             spotirust_engine_set_low_eq(deck as c_int, gain_db.clamp(-24.0, 12.0));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (deck, gain_db);
+        }
+    }
+
+    pub fn set_mid_eq(deck: usize, gain_db: f32) {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            spotirust_engine_set_mid_eq(deck as c_int, gain_db.clamp(-24.0, 12.0));
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -316,19 +328,43 @@ mod ffi {
     }
 }
 
-/// Вычисляет кривые equal-power кроссфейда (`cos`/`sin`) и мягкого bass-swap (`0..-12 dB`)
-/// для прогресса перехода `t` в `[0.0, 1.0]`.
-pub fn crossfade_curve(t: f32) -> (f32, f32, f32, f32) {
-    crossfade_curve_with_swap(t, 0.5, false)
+/// Параметры кривых кроссфейда на текущем шаге `t` в `[0.0, 1.0]`.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossfadeParams {
+    pub out_vol: f32,
+    pub in_vol: f32,
+    pub out_low_db: f32,
+    pub in_low_db: f32,
+    pub out_mid_db: f32,
 }
 
-/// Equal-power громкость (`cos`/`sin`) + переключение НЧ-фильтра (`bass-swap`):
-/// при `beat_focused == true` (режим AutoMix) переключение баса происходит сфокусированно
-/// вокруг сильной доли в середине перехода (`swap_center_t`), чтобы бочки менялись чисто в бит.
-pub fn crossfade_curve_with_swap(t: f32, swap_center_t: f32, beat_focused: bool) -> (f32, f32, f32, f32) {
+/// Проверяет, принадлежат ли два трека одному альбому (без учёта регистра и пробелов).
+pub fn is_same_album(a: &str, b: &str) -> bool {
+    let ca = a.trim();
+    let cb = b.trim();
+    !ca.is_empty() && ca.chars().count() >= 2 && ca.eq_ignore_ascii_case(cb)
+}
+
+/// Вычисляет кривые кроссфейда (`cos^2` спад уходящего, `sin` подъём входящего) и bass-swap (`0..-12 dB`).
+pub fn crossfade_curve(t: f32) -> (f32, f32, f32, f32) {
+    let p = crossfade_curve_full(t, 0.5, false, true);
+    (p.out_vol, p.in_vol, p.out_low_db, p.in_low_db)
+}
+
+/// Расширенная кривая кроссфейда:
+/// - `in_vol`: плавный `sin(t * pi/2)` подъём входящей деки;
+/// - `out_vol`: ускоренный `cos^2(t * pi/2)` спад уходящей деки (гарантированно уводит старые слова в тишину во второй половине);
+/// - `out_low_db` / `in_low_db`: мягкий или beat-focused bass-swap (`0 <-> -12 dB`);
+/// - `out_mid_db`: вокальный dip (`1500 Гц`) во второй половине перехода (`0 -> -12 dB` на `t = 0.35..=0.90`).
+pub fn crossfade_curve_full(
+    t: f32,
+    swap_center_t: f32,
+    beat_focused: bool,
+    enable_vocal_dip: bool,
+) -> CrossfadeParams {
     let x = t.clamp(0.0, 1.0);
     let angle = x * std::f32::consts::FRAC_PI_2;
-    let out_vol = angle.cos();
+    let out_vol = angle.cos().powi(2);
     let in_vol = angle.sin();
 
     let eq_phase = if beat_focused {
@@ -341,7 +377,27 @@ pub fn crossfade_curve_with_swap(t: f32, swap_center_t: f32, beat_focused: bool)
     let smooth = eq_phase * eq_phase * (3.0 - 2.0 * eq_phase);
     let out_low_db = -12.0 * smooth;
     let in_low_db = -12.0 * (1.0 - smooth);
-    (out_vol, in_vol, out_low_db, in_low_db)
+
+    let out_mid_db = if enable_vocal_dip {
+        let m_phase = ((x - 0.35) / (0.90 - 0.35)).clamp(0.0, 1.0);
+        let m_smooth = m_phase * m_phase * (3.0 - 2.0 * m_phase);
+        -12.0 * m_smooth
+    } else {
+        0.0
+    };
+
+    CrossfadeParams {
+        out_vol,
+        in_vol,
+        out_low_db,
+        in_low_db,
+        out_mid_db,
+    }
+}
+
+pub fn crossfade_curve_with_swap(t: f32, swap_center_t: f32, beat_focused: bool) -> (f32, f32, f32, f32) {
+    let p = crossfade_curve_full(t, swap_center_t, beat_focused, true);
+    (p.out_vol, p.in_vol, p.out_low_db, p.in_low_db)
 }
 
 /// Непрерывный потоковый ресэмплер с линейной интерполяцией -> stereo `f32` `44100 Гц`.
@@ -1188,6 +1244,7 @@ enum DeferredFfiOp {
     StopDeck(usize),
     SetVolume(usize, f32),
     SetLowEq(usize, f32),
+    SetMidEq(usize, f32),
     SetRate(i32, f32),
     StartDeck {
         deck: usize,
@@ -1214,6 +1271,7 @@ fn execute_ffi_ops(ops: Vec<DeferredFfiOp>) {
             DeferredFfiOp::StopDeck(d) => ffi::stop_deck(d),
             DeferredFfiOp::SetVolume(d, v) => ffi::set_volume(d, v),
             DeferredFfiOp::SetLowEq(d, db) => ffi::set_low_eq(d, db),
+            DeferredFfiOp::SetMidEq(d, db) => ffi::set_mid_eq(d, db),
             DeferredFfiOp::SetRate(d, r) => ffi::set_rate(d, r),
             DeferredFfiOp::StartDeck {
                 deck,
@@ -1245,9 +1303,32 @@ fn execute_ffi_ops(ops: Vec<DeferredFfiOp>) {
     }
 }
 
+/// Выбранный режим перехода между двумя треками на iOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionMode {
+    AlbumGapless,
+    Beatmatch,
+    ShortVocalSafe,
+    Crossfade,
+    Gapless,
+}
+
+impl TransitionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransitionMode::AlbumGapless => "album_gapless",
+            TransitionMode::Beatmatch => "beatmatch",
+            TransitionMode::ShortVocalSafe => "short_vocal_safe",
+            TransitionMode::Crossfade => "crossfade",
+            TransitionMode::Gapless => "gapless",
+        }
+    }
+}
+
 struct DeckSlot {
     gen: u64,
     track_id: String,
+    album_name: String,
     url: String,
     duration_sec: f64,
     base_offset_sec: f64,
@@ -1262,6 +1343,10 @@ struct DeckSlot {
     out_analysis: Option<BeatAnalysis>,
     /// Анализ начала (резервная входящая дека — таймкоды в секундах от начала трека).
     in_analysis: Option<BeatAnalysis>,
+    /// Живая оценка конца речи/вокала в финале трека из `StreamingVocalDetector`.
+    live_vocal_end_sec: f64,
+    /// `true`, если потоковый детектор зафиксировал голос/речь в последние ~5.5 с трека.
+    live_tail_has_vocal: bool,
 }
 
 impl Default for DeckSlot {
@@ -1269,6 +1354,7 @@ impl Default for DeckSlot {
         Self {
             gen: 0,
             track_id: String::new(),
+            album_name: String::new(),
             url: String::new(),
             duration_sec: 0.0,
             base_offset_sec: 0.0,
@@ -1281,6 +1367,8 @@ impl Default for DeckSlot {
             standby_tx: None,
             out_analysis: None,
             in_analysis: None,
+            live_vocal_end_sec: 0.0,
+            live_tail_has_vocal: false,
         }
     }
 }
@@ -1289,6 +1377,7 @@ impl Default for DeckSlot {
 struct PendingNextTrack {
     url: String,
     track_id: String,
+    album_name: String,
     duration_sec: f64,
     preparing: bool,
     prepared_deck: Option<usize>,
@@ -1300,6 +1389,7 @@ struct ActiveCrossfade {
     started_at: Instant,
     duration_sec: f32,
     beat_focused: bool,
+    enable_vocal_dip: bool,
     bass_swap_center_t: f32,
     /// После завершения кроссфейда плавно вернуть `rate` входящей деки с `from_rate` до `to_rate`.
     post_tempo_recovery: Option<(f32, f32)>,
@@ -1384,13 +1474,17 @@ impl ControllerState {
         slot.preloaded_pcm.clear();
         slot.gen = 0;
         slot.track_id.clear();
+        slot.album_name.clear();
         slot.url.clear();
         slot.duration_sec = 0.0;
         slot.base_offset_sec = 0.0;
         slot.out_analysis = None;
         slot.in_analysis = None;
+        slot.live_vocal_end_sec = 0.0;
+        slot.live_tail_has_vocal = false;
         ffi_ops.push(DeferredFfiOp::StopDeck(deck));
         ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
+        ffi_ops.push(DeferredFfiOp::SetMidEq(deck, 0.0));
         ffi_ops.push(DeferredFfiOp::SetVolume(deck, self.master_volume));
         ffi_ops.push(DeferredFfiOp::SetRate(deck as i32, self.playback_rate));
         new_gen
@@ -1444,7 +1538,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
 
     let mut ffi_ops: Vec<DeferredFfiOp> = Vec::new();
     let mut wake_standby_tx: Option<mpsc::SyncSender<StandbyCmd>> = None;
-    let mut spawn_standby_args: Option<(usize, String, String, f64, bool, tokio::runtime::Handle)> =
+    let mut spawn_standby_args: Option<(usize, String, String, String, f64, bool, bool, tokio::runtime::Handle)> =
         None;
 
     {
@@ -1453,7 +1547,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
             return;
         }
 
-        // 1. Активный кроссфейд (~33 Гц -> суперплавный фейд и точный bass-swap)
+        // 1. Активный кроссфейд (~33 Гц -> суперплавный фейд, bass-swap и vocal dip на 1500 Гц)
         if let Some(xf) = &st.crossfade {
             if !st.paused {
                 let elapsed = xf.started_at.elapsed().as_secs_f32();
@@ -1462,8 +1556,12 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                 } else {
                     1.0
                 };
-                let (out_vol, in_vol, out_low_db, in_low_db) =
-                    crossfade_curve_with_swap(t, xf.bass_swap_center_t, xf.beat_focused);
+                let params = crossfade_curve_full(
+                    t,
+                    xf.bass_swap_center_t,
+                    xf.beat_focused,
+                    xf.enable_vocal_dip,
+                );
                 let master = st.master_volume;
                 let from_d = xf.from_deck;
                 let to_d = xf.to_deck;
@@ -1474,6 +1572,7 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                 if from_done {
                     ffi_ops.push(DeferredFfiOp::SetVolume(to_d, master));
                     ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, 0.0));
+                    ffi_ops.push(DeferredFfiOp::SetMidEq(to_d, 0.0));
                     st.reset_deck_slot_pure(from_d, &mut ffi_ops);
                     st.crossfade = None;
                     if let Some((from_rate, to_rate)) = recovery {
@@ -1488,10 +1587,11 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                         }
                     }
                 } else {
-                    ffi_ops.push(DeferredFfiOp::SetVolume(from_d, out_vol * master));
-                    ffi_ops.push(DeferredFfiOp::SetLowEq(from_d, out_low_db));
-                    ffi_ops.push(DeferredFfiOp::SetVolume(to_d, in_vol * master));
-                    ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, in_low_db));
+                    ffi_ops.push(DeferredFfiOp::SetVolume(from_d, params.out_vol * master));
+                    ffi_ops.push(DeferredFfiOp::SetLowEq(from_d, params.out_low_db));
+                    ffi_ops.push(DeferredFfiOp::SetMidEq(from_d, params.out_mid_db));
+                    ffi_ops.push(DeferredFfiOp::SetVolume(to_d, params.in_vol * master));
+                    ffi_ops.push(DeferredFfiOp::SetLowEq(to_d, params.in_low_db));
                 }
             }
         }
@@ -1543,11 +1643,12 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
             }
 
             if !st.paused {
-                // 3. За 22 секунды до конца трека — подготавливаем второй декодер + BPM-анализ интро
+                // 3. За 22 секунды до конца трека — подготавливаем второй декодер + BPM/вокальный анализ интро
                 let standby = 1 - active;
                 let standby_inactive = !st.decks[standby].active;
                 let rt_opt = st.rt_handle.clone();
                 let automix_on = st.automix_enabled;
+                let active_album = st.decks[active].album_name.clone();
                 if st.crossfade.is_none()
                     && remaining <= PRELOAD_TRIGGER_REMAINING_SEC
                     && standby_inactive
@@ -1555,23 +1656,27 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                     if let (Some(rt), Some(ref mut next)) = (rt_opt, &mut st.pending_next) {
                         if !next.preparing && next.prepared_deck.is_none() {
                             next.preparing = true;
+                            let same_alb = is_same_album(&active_album, &next.album_name);
                             spawn_standby_args = Some((
                                 standby,
                                 next.url.clone(),
                                 next.track_id.clone(),
+                                next.album_name.clone(),
                                 next.duration_sec,
                                 automix_on,
+                                same_alb,
                                 rt,
                             ));
                         }
                     }
                 }
 
-                // 4. Триггер AutoMix / Crossfade / Gapless перехода
+                // 4. Умный выбор режима перехода (Album Gapless / Vocal Clash Protection / AutoMix / Crossfade / Gapless)
                 let mut transitioned = false;
                 if st.crossfade.is_none() && st.decks[standby].preloaded_ready {
                     let out_an = st.decks[active].out_analysis.clone();
                     let in_an = st.decks[standby].in_analysis.clone();
+                    let same_album = is_same_album(&active_album, &st.decks[standby].album_name);
 
                     // Учитываем тихое аутро уходящего трека, чтобы не сводить в пустоту
                     let effective_end = out_an
@@ -1595,21 +1700,61 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                         .unwrap_or((0.0, 0.0));
                     let (adj_in_bpm, bpm_ratio) = beatmatch::match_bpm_ratio(out_bpm, in_bpm);
 
-                    let can_beatmatch = st.automix_enabled
-                        && st.crossfade_secs > 0.25
-                        && out_conf >= 0.45
-                        && in_conf >= 0.45
-                        && (0.90..=1.10).contains(&bpm_ratio)
-                        && effective_end > 12.0;
+                    let vocal_end_sec = st.decks[active]
+                        .live_vocal_end_sec
+                        .max(out_an.as_ref().map(|a| a.vocal_end_sec).unwrap_or(0.0));
+                    let out_vocal_in_last_5s = st.decks[active].live_tail_has_vocal
+                        || out_an.as_ref().map(|a| a.tail_has_vocal).unwrap_or(false)
+                        || (vocal_end_sec > 0.0
+                            && vocal_end_sec >= (effective_end - 5.0).max(0.0))
+                        || (out_an.is_some() && out_conf < 0.45);
+                    let in_vocal_start = in_an.as_ref().map(|a| a.vocal_start_sec).unwrap_or(8.0);
+                    let in_has_clean_intro = in_an
+                        .as_ref()
+                        .map(|a| a.has_clean_intro && a.vocal_start_sec >= 2.5)
+                        .unwrap_or(true);
+                    let vocal_clash_risk = out_vocal_in_last_5s || !in_has_clean_intro;
 
-                    let (cf_dur, use_beatmatch, target_in_rate, beat_offset_ms, swap_center_t, should_fire) =
-                        if can_beatmatch {
-                            // AutoMix: 6–8 с (или пользовательская длина, если > 8 с)
-                            let desired_cf = if st.crossfade_secs >= 6.0 {
-                                st.crossfade_secs.min(12.0)
-                            } else {
-                                6.5f32
-                            };
+                    let (mode, cf_dur, target_in_rate, beat_offset_ms, swap_center_t, enable_vocal_dip, should_fire) =
+                        if same_album {
+                            // 1. Один альбом -> короткий бесшовный album_gapless (0.28 с), чтобы не резать скиты и аутро
+                            let fire = remaining <= 0.30
+                                || (eof_reached && queued <= (CHUNK_FRAMES as i64));
+                            (
+                                TransitionMode::AlbumGapless,
+                                0.28f32,
+                                st.playback_rate,
+                                0.0,
+                                0.5,
+                                false,
+                                fire,
+                            )
+                        } else if st.crossfade_secs > 0.25 && vocal_clash_risk {
+                            // 2. Защита от наложения слов (Vocal Clash Protection):
+                            //    ждём конца речи/вокала или последних ~1.2 с и делаем короткий чистый переход 0.8–1.2 с
+                            let safe_cf = st.crossfade_secs.clamp(0.8, 1.5).min(1.2);
+                            let fire = (vocal_end_sec <= cur_sec + 0.15
+                                && rem_to_end <= (safe_cf as f64).max(1.2))
+                                || rem_to_end <= 1.2
+                                || (eof_reached && queued <= (CHUNK_FRAMES as i64));
+                            (
+                                TransitionMode::ShortVocalSafe,
+                                safe_cf,
+                                st.playback_rate,
+                                0.0,
+                                0.5,
+                                true,
+                                fire,
+                            )
+                        } else if st.automix_enabled
+                            && st.crossfade_secs > 0.25
+                            && out_conf >= 0.45
+                            && in_conf >= 0.45
+                            && (0.90..=1.10).contains(&bpm_ratio)
+                            && effective_end > 12.0
+                        {
+                            // 3. Полноценный AutoMix (4–8 с в бит): оба трека ритмичные, близкий BPM и без vocal clash
+                            let desired_cf = st.crossfade_secs.clamp(4.0, 8.0);
                             let beat_period = if out_bpm >= 60.0 {
                                 60.0 / (out_bpm as f64)
                             } else {
@@ -1627,7 +1772,6 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                                 });
                                 let (fire, offset_ms, mid_swap_t) = match beat_opt {
                                     Some(b) if cur_sec >= b - 0.022 => {
-                                        // Попали ровно в сильную долю!
                                         let off_ms = (cur_sec - b) * 1000.0;
                                         let mid_sec = cur_sec + (desired_cf as f64) * 0.5;
                                         let mid_beat = out_an
@@ -1647,44 +1791,63 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                                         (true, off_ms, swap_t)
                                     }
                                     _ if rem_to_end <= (desired_cf as f64) - 0.35 => {
-                                        // Предохранитель, чтобы не пропустить окно перехода
                                         (true, 0.0, 0.5)
                                     }
                                     _ => (false, 0.0, 0.5),
                                 };
                                 (
+                                    TransitionMode::Beatmatch,
                                     desired_cf,
-                                    true,
                                     (bpm_ratio * st.playback_rate).clamp(0.5, 2.0),
                                     offset_ms,
                                     mid_swap_t,
+                                    true,
                                     fire,
                                 )
                             } else {
-                                (desired_cf, true, st.playback_rate, 0.0, 0.5, false)
+                                (
+                                    TransitionMode::Beatmatch,
+                                    desired_cf,
+                                    st.playback_rate,
+                                    0.0,
+                                    0.5,
+                                    true,
+                                    false,
+                                )
                             }
-                        } else {
-                            // Несовместимые BPM / низкая уверенность (эмбиент, подкаст) либо AutoMix выкл
-                            let desired_cf = if st.crossfade_secs > 0.25 && effective_end > 8.0 {
-                                if st.automix_enabled {
-                                    // Мягкий короткий кроссфейд 3–4 с с учётом entry_sec / outro_sec
-                                    st.crossfade_secs.clamp(3.0, 4.0)
-                                } else if effective_end > (st.crossfade_secs as f64) + 3.0 {
-                                    st.crossfade_secs
-                                } else {
-                                    0.0
-                                }
+                        } else if st.crossfade_secs > 0.25 && effective_end > 8.0 {
+                            // 4. Обычный короткий кроссфейд (когда зона стыка чистая, но BPM не совпали или AutoMix выкл)
+                            let desired_cf = if st.automix_enabled {
+                                st.crossfade_secs.clamp(3.0, 4.0)
                             } else {
-                                0.0
+                                st.crossfade_secs
                             };
-                            let fire = if desired_cf > 0.25 {
-                                rem_to_end <= (desired_cf as f64)
-                            } else if st.gapless_enabled {
-                                rem_to_end <= 0.18 || (eof_reached && queued <= (CHUNK_FRAMES as i64))
+                            let fire = rem_to_end <= (desired_cf as f64);
+                            (
+                                TransitionMode::Crossfade,
+                                desired_cf,
+                                st.playback_rate,
+                                0.0,
+                                0.5,
+                                true,
+                                fire,
+                            )
+                        } else {
+                            let fire = if st.gapless_enabled {
+                                rem_to_end <= 0.18
+                                    || (eof_reached && queued <= (CHUNK_FRAMES as i64))
                             } else {
                                 eof_reached && queued <= 0
                             };
-                            (desired_cf, false, st.playback_rate, 0.0, 0.5, fire)
+                            (
+                                TransitionMode::Gapless,
+                                0.0,
+                                st.playback_rate,
+                                0.0,
+                                0.5,
+                                false,
+                                fire,
+                            )
                         };
 
                     if should_fire {
@@ -1695,20 +1858,25 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                         let pre_pcm = std::mem::take(&mut st.decks[standby].preloaded_pcm);
                         let master = st.master_volume;
                         let user_rate = st.playback_rate;
+                        let use_beatmatch = mode == TransitionMode::Beatmatch;
 
                         eprintln!(
-                            "[iOS-AutoMix] out_bpm={:.1} in_bpm={:.1} adj_in={:.1} ratio={:.4} mode={} beat_offset_ms={:.0} cf={:.1}s out_conf={:.2} in_conf={:.2} entry={:.2}s outro={:.2}s",
+                            "[iOS-AutoMix] mode={} out_bpm={:.1} in_bpm={:.1} adj_in={:.1} ratio={:.4} beat_offset_ms={:.0} crossfade_dur={:.2}s vocal_end_sec={:.2}s in_vocal_start={:.2}s has_clean_intro={} out_conf={:.2} in_conf={:.2} entry={:.2}s outro={:.2}s same_album={}",
+                            mode.as_str(),
                             out_bpm,
                             in_bpm,
                             adj_in_bpm,
                             bpm_ratio,
-                            if use_beatmatch { "beatmatch" } else { "crossfade" },
                             beat_offset_ms,
                             cf_dur,
+                            vocal_end_sec,
+                            in_vocal_start,
+                            in_has_clean_intro,
                             out_conf,
                             in_conf,
                             entry_off,
-                            effective_end
+                            effective_end,
+                            same_album
                         );
 
                         st.decks[standby].gen = next_gen;
@@ -1717,13 +1885,17 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                         st.tempo_ramp = None;
                         wake_standby_tx = st.decks[standby].standby_tx.take();
 
-                        if cf_dur > 0.25 {
+                        if cf_dur > 0.20 {
                             ffi_ops.push(DeferredFfiOp::SetVolume(standby, 0.0));
-                            ffi_ops.push(DeferredFfiOp::SetLowEq(standby, -12.0));
+                            ffi_ops.push(DeferredFfiOp::SetLowEq(
+                                standby,
+                                if enable_vocal_dip { -12.0 } else { 0.0 },
+                            ));
                         } else {
                             ffi_ops.push(DeferredFfiOp::SetVolume(standby, master));
                             ffi_ops.push(DeferredFfiOp::SetLowEq(standby, 0.0));
                         }
+                        ffi_ops.push(DeferredFfiOp::SetMidEq(standby, 0.0));
                         ffi_ops.push(DeferredFfiOp::SetRate(standby as i32, target_in_rate));
                         ffi_ops.push(DeferredFfiOp::StartDeck {
                             deck: standby,
@@ -1750,18 +1922,20 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
                             track_id: next_tid,
                         });
 
-                        if cf_dur > 0.25 {
-                            let post_rec = if use_beatmatch && (target_in_rate - user_rate).abs() > 0.004 {
-                                Some((target_in_rate, user_rate))
-                            } else {
-                                None
-                            };
+                        if cf_dur > 0.20 {
+                            let post_rec =
+                                if use_beatmatch && (target_in_rate - user_rate).abs() > 0.004 {
+                                    Some((target_in_rate, user_rate))
+                                } else {
+                                    None
+                                };
                             st.crossfade = Some(ActiveCrossfade {
                                 from_deck: active,
                                 to_deck: standby,
                                 started_at: Instant::now(),
                                 duration_sec: cf_dur,
                                 beat_focused: use_beatmatch,
+                                enable_vocal_dip,
                                 bass_swap_center_t: swap_center_t,
                                 post_tempo_recovery: post_rec,
                             });
@@ -1787,19 +1961,23 @@ fn tick_controller(ctrl: &Arc<Mutex<ControllerState>>) {
         let _ = tx.try_send(StandbyCmd::Start);
     }
 
-    if let Some((standby_deck, url, tid, dur_sec, automix_on, rt)) = spawn_standby_args {
-        spawn_standby_decoder(ctrl, standby_deck, url, tid, dur_sec, automix_on, rt);
+    if let Some((standby_deck, url, tid, alb, dur_sec, automix_on, same_alb, rt)) =
+        spawn_standby_args
+    {
+        spawn_standby_decoder(ctrl, standby_deck, url, tid, alb, dur_sec, automix_on, same_alb, rt);
     }
 }
 
-/// Поток подготовки второго декодера на неактивную деку + фоновый BPM/BeatGrid/Intro анализ (~18 с).
+/// Поток подготовки второго декодера на неактивную деку + фоновый BPM/BeatGrid/Vocal анализ (~18 с).
 fn spawn_standby_decoder(
     ctrl: &Arc<Mutex<ControllerState>>,
     deck: usize,
     url: String,
     track_id: String,
+    album_name: String,
     duration_sec: f64,
     automix_enabled: bool,
+    same_album: bool,
     rt: tokio::runtime::Handle,
 ) {
     let (tx, rx) = mpsc::sync_channel::<StandbyCmd>(1);
@@ -1810,6 +1988,7 @@ fn spawn_standby_decoder(
         let tok = st.arm_new_token(deck);
         st.decks[deck].url = url.clone();
         st.decks[deck].track_id = track_id.clone();
+        st.decks[deck].album_name = album_name;
         st.decks[deck].duration_sec = duration_sec;
         st.decks[deck].standby_tx = Some(tx);
         tok
@@ -1845,7 +2024,7 @@ fn spawn_standby_decoder(
                 }
             };
 
-            let target_decode_frames = if automix_enabled {
+            let target_decode_frames = if automix_enabled && !same_album {
                 INTRO_ANALYSIS_FRAMES
             } else {
                 STANDBY_PREBUFFER_FRAMES
@@ -1869,8 +2048,10 @@ fn spawn_standby_decoder(
                 return;
             }
 
-            // Фоновый BPM + Beat Grid + тихое интро анализ (занимает ~10–18 мс, не блокирует UI/аудио)
-            let (in_analysis, start_sec) = if automix_enabled {
+            // Фоновый BPM + Beat Grid + вокальный анализ интро (при одном альбоме НЕ обрезаем интро/интерлюдию!)
+            let (in_analysis, start_sec) = if same_album {
+                (None, 0.0)
+            } else if automix_enabled {
                 let an = beatmatch::analyze_pcm_stereo(&intro_pcm, TARGET_SAMPLE_RATE);
                 let start = beatmatch::incoming_start_point(&an);
                 (Some(an), start)
@@ -1919,8 +2100,8 @@ fn spawn_standby_decoder(
                 }
                 if let Some(ref a) = in_analysis {
                     eprintln!(
-                        "[iOS-AutoMix] standby deck {deck} analyzed track={track_id} bpm={:.1} conf={:.2} entry={:.2}s",
-                        a.bpm, a.confidence, actual_entry_sec
+                        "[iOS-AutoMix] standby deck {deck} analyzed track={track_id} bpm={:.1} conf={:.2} entry={:.2}s in_vocal_start={:.2}s clean_intro={}",
+                        a.bpm, a.confidence, actual_entry_sec, a.vocal_start_sec, a.has_clean_intro
                     );
                 }
             }
@@ -1982,6 +2163,12 @@ fn stream_decoder_loop(
     let mut tail_buf: Vec<f32> = Vec::new();
     let mut tail_start_sec: Option<f64> = None;
     let mut tail_dispatched = false;
+    let vocal_monitor_start = if dur_sec >= 12.0 {
+        (dur_sec - 12.0).max(0.0)
+    } else {
+        0.0
+    };
+    let mut vocal_det: Option<beatmatch::StreamingVocalDetector> = None;
 
     while !cancel.is_cancelled() {
         while !cancel.is_cancelled() && ffi::queued_frames(deck) >= TARGET_BUFFER_FRAMES {
@@ -1995,6 +2182,24 @@ fn stream_decoder_loop(
         match dec.decode_frames(&mut pcm_buf, CHUNK_FRAMES) {
             Ok(true) if !pcm_buf.is_empty() => {
                 let chunk_frames = pcm_buf.len() / TARGET_CHANNELS;
+                // Живой мониторинг речи/вокала в финальных ~12 с (опережает воспроизведение на ~1.8 с)
+                if decoded_sec >= vocal_monitor_start {
+                    let det = vocal_det.get_or_insert_with(|| {
+                        beatmatch::StreamingVocalDetector::new(TARGET_SAMPLE_RATE, decoded_sec)
+                    });
+                    if let Some((win_end_sec, true, _mid_ratio)) = det.push_stereo(&pcm_buf) {
+                        let tail_thresh = (dur_sec - 5.5).max(0.0);
+                        let mut st = ctrl.lock().unwrap();
+                        if !cancel.is_cancelled() {
+                            if win_end_sec > st.decks[deck].live_vocal_end_sec {
+                                st.decks[deck].live_vocal_end_sec = win_end_sec;
+                            }
+                            if win_end_sec >= tail_thresh {
+                                st.decks[deck].live_tail_has_vocal = true;
+                            }
+                        }
+                    }
+                }
                 // Собираем окно хвоста трека для фонового BPM-анализа AutoMix
                 if !tail_dispatched && dur_sec >= 14.0 && decoded_sec >= tail_capture_start {
                     if tail_start_sec.is_none() {
@@ -2073,23 +2278,42 @@ fn spawn_tail_bpm_analysis(
             }
             an.entry_sec += tail_start_sec;
             an.outro_sec += tail_start_sec;
+            an.vocal_start_sec += tail_start_sec;
+            if an.vocal_end_sec > 0.0 {
+                an.vocal_end_sec += tail_start_sec;
+            }
 
             eprintln!(
-                "[iOS-AutoMix] tail analyzed deck={deck} bpm={:.1} conf={:.2} beats={} outro={:.2}s",
+                "[iOS-AutoMix] tail analyzed deck={deck} bpm={:.1} conf={:.2} beats={} outro={:.2}s vocal_end={:.2}s tail_vocal={}",
                 an.bpm,
                 an.confidence,
                 an.beat_timestamps.len(),
-                an.outro_sec
+                an.outro_sec,
+                an.vocal_end_sec,
+                an.tail_has_vocal
             );
             let mut st = ctrl_bg.lock().unwrap();
             if !cancel.is_cancelled() {
+                if an.vocal_end_sec > st.decks[deck].live_vocal_end_sec {
+                    st.decks[deck].live_vocal_end_sec = an.vocal_end_sec;
+                }
+                if an.tail_has_vocal {
+                    st.decks[deck].live_tail_has_vocal = true;
+                }
                 st.decks[deck].out_analysis = Some(an);
             }
         });
 }
 
 /// Запускает воспроизведение трека на iOS (высший приоритет — мгновенно отменяет кроссфейд и обе деки).
-pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, resume_sec: f64) {
+pub fn play_track(
+    url: String,
+    gen: u64,
+    track_id: String,
+    album_name: String,
+    duration_sec: f64,
+    resume_sec: f64,
+) {
     let ctrl = controller();
     ensure_ticker_running(ctrl);
     let rt = tokio::runtime::Handle::current();
@@ -2109,6 +2333,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
         let tok = st.arm_new_token(0);
         st.decks[0].gen = gen;
         st.decks[0].track_id = track_id.clone();
+        st.decks[0].album_name = album_name;
         st.decks[0].url = url.clone();
         st.decks[0].duration_sec = duration_sec;
         st.decks[0].base_offset_sec = if resume_sec > 1.0 { resume_sec } else { 0.0 };
@@ -2213,6 +2438,7 @@ pub fn play_track(url: String, gen: u64, track_id: String, duration_sec: f64, re
             }
             ffi::set_volume(deck, master);
             ffi::set_low_eq(deck, 0.0);
+            ffi::set_mid_eq(deck, 0.0);
             ffi::set_rate(deck as i32, rate);
             ffi::start_deck(
                 deck,
@@ -2280,7 +2506,7 @@ fn activate_avqueue_fallback(
     }
 }
 
-pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
+pub fn preload_next(url: String, track_id: String, album_name: String, duration_sec: f64) {
     let ctrl = controller();
     let rt_opt = tokio::runtime::Handle::try_current().ok();
     let mut ffi_ops = Vec::new();
@@ -2299,6 +2525,7 @@ pub fn preload_next(url: String, track_id: String, duration_sec: f64) {
             st.pending_next = Some(PendingNextTrack {
                 url: url.clone(),
                 track_id: track_id.clone(),
+                album_name,
                 duration_sec,
                 preparing: false,
                 prepared_deck: None,
@@ -2406,6 +2633,7 @@ pub fn seek(target_sec: f64) {
                 st.reset_deck_slot_pure(xf.from_deck, &mut ffi_ops);
                 ffi_ops.push(DeferredFfiOp::SetVolume(deck, st.master_volume));
                 ffi_ops.push(DeferredFfiOp::SetLowEq(deck, 0.0));
+                ffi_ops.push(DeferredFfiOp::SetMidEq(deck, 0.0));
             }
             st.tempo_ramp = None;
             let gen = st.decks[deck].gen;
@@ -2500,6 +2728,7 @@ pub fn seek(target_sec: f64) {
             }
             ffi::set_volume(deck, master);
             ffi::set_low_eq(deck, 0.0);
+            ffi::set_mid_eq(deck, 0.0);
             ffi::set_rate(deck as i32, rate);
             ffi::start_deck(
                 deck,
@@ -2588,32 +2817,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crossfade_curve_is_equal_power_and_swaps_bass() {
-        let (ov0, iv0, oe0, ie0) = crossfade_curve(0.0);
-        assert!((ov0 - 1.0).abs() < 1e-5);
-        assert!(iv0.abs() < 1e-5);
-        assert!(oe0.abs() < 1e-5);
-        assert!((ie0 + 12.0).abs() < 1e-5);
+    fn crossfade_curve_is_steeper_cos2_with_bass_swap_and_vocal_dip() {
+        let p0 = crossfade_curve_full(0.0, 0.5, false, true);
+        assert!((p0.out_vol - 1.0).abs() < 1e-5);
+        assert!(p0.in_vol.abs() < 1e-5);
+        assert!(p0.out_low_db.abs() < 1e-5);
+        assert!((p0.in_low_db + 12.0).abs() < 1e-5);
+        assert!(p0.out_mid_db.abs() < 1e-5);
+
+        // В середине перехода: cos^2(pi/4) = 0.50 (быстрее гасит старый трек), sin(pi/4) = 0.707
+        let pm = crossfade_curve_full(0.5, 0.5, false, true);
+        assert!((pm.out_vol - 0.5).abs() < 1e-4, "out_vol mid={}", pm.out_vol);
+        assert!(
+            (pm.in_vol - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+            "in_vol mid={}",
+            pm.in_vol
+        );
+        assert!((pm.out_low_db + 6.0).abs() < 1e-4);
+        assert!((pm.in_low_db + 6.0).abs() < 1e-4);
+        assert!(
+            pm.out_mid_db < -1.5 && pm.out_mid_db > -12.0,
+            "expected active vocal dip at mid, got {} dB",
+            pm.out_mid_db
+        );
+
+        // Во второй половине (t = 0.75): старый трек сильно затух (~0.146), вокальный вырез глубокий
+        let p75 = crossfade_curve_full(0.75, 0.5, false, true);
+        assert!(
+            p75.out_vol < 0.16,
+            "expected steep cos^2 fade at t=0.75, got {}",
+            p75.out_vol
+        );
+        assert!(
+            p75.out_mid_db < -8.0,
+            "expected deep vocal dip at t=0.75, got {} dB",
+            p75.out_mid_db
+        );
+
+        let p1 = crossfade_curve_full(1.0, 0.5, false, true);
+        assert!(p1.out_vol.abs() < 1e-5);
+        assert!((p1.in_vol - 1.0).abs() < 1e-5);
+        assert!((p1.out_low_db + 12.0).abs() < 1e-5);
+        assert!(p1.in_low_db.abs() < 1e-5);
+        assert!((p1.out_mid_db + 12.0).abs() < 1e-5);
+
+        // При album_gapless (enable_vocal_dip = false) середина остаётся 0 dB
+        let pg = crossfade_curve_full(0.75, 0.5, false, false);
+        assert!(pg.out_mid_db.abs() < 1e-5);
 
         for i in 0..=20 {
             let t = (i as f32) / 20.0;
-            let (ov, iv, oe, ie) = crossfade_curve(t);
-            let power = ov * ov + iv * iv;
-            assert!((power - 1.0).abs() < 1e-5, "power={power} at t={t}");
+            let (_, _, oe, ie) = crossfade_curve(t);
             assert!((oe + ie + 12.0).abs() < 1e-4, "bass sum mismatch at t={t}");
         }
+    }
 
-        let (ov_mid, iv_mid, oe_mid, ie_mid) = crossfade_curve(0.5);
-        assert!((ov_mid - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
-        assert!((iv_mid - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
-        assert!((oe_mid + 6.0).abs() < 1e-4);
-        assert!((ie_mid + 6.0).abs() < 1e-4);
-
-        let (ov1, iv1, oe1, ie1) = crossfade_curve(1.0);
-        assert!(ov1.abs() < 1e-5);
-        assert!((iv1 - 1.0).abs() < 1e-5);
-        assert!((oe1 + 12.0).abs() < 1e-5);
-        assert!(ie1.abs() < 1e-5);
+    #[test]
+    fn same_album_helper_compares_trimmed_case_insensitive() {
+        assert!(is_same_album("Utopia", "  utopia "));
+        assert!(is_same_album("Random Access Memories", "RANDOM ACCESS MEMORIES"));
+        assert!(!is_same_album("", ""));
+        assert!(!is_same_album("A", "a"));
+        assert!(!is_same_album("Utopia", "Astroworld"));
     }
 
     #[test]
